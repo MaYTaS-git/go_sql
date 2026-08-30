@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
@@ -34,6 +35,26 @@ func StartInteractiveConsole(cfg *config.Config, cat *catalog.Catalog, engine *s
 			switch cmd {
 			case "h", "help", "?":
 				printHelp()
+
+			case "cli", "shell", "repl", "psql":
+				logger.Info("Spawning new interactive GoSQL CLI terminal window...")
+				exePath, err := os.Executable()
+				if err != nil {
+					exePath = "gosql.exe"
+				}
+				if runtime.GOOS == "windows" {
+					c := exec.Command("cmd.exe", "/c", "start", "GoSQL Interactive SQL Shell", exePath, "cli")
+					if err := c.Start(); err != nil {
+						logger.Warn("Could not auto-spawn window: %v. Run '%s cli' in another terminal.", err, exePath)
+					} else {
+						logger.Info("GoSQL Interactive CLI window opened.")
+					}
+				} else {
+					c := exec.Command("x-terminal-emulator", "-e", exePath, "cli")
+					if err := c.Start(); err != nil {
+						logger.Info("Run '%s cli' in a new terminal window to connect.", exePath)
+					}
+				}
 
 			case "s", "stats", "status":
 				printStats(cfg)
@@ -123,7 +144,7 @@ func StartInteractiveConsole(cfg *config.Config, cat *catalog.Catalog, engine *s
 }
 
 func printShortcutPrompt() {
-	fmt.Println(" [Tip: Press 'h' + Enter anytime for shortcuts, 's' for stats, 'l debug' for debug logs]")
+	fmt.Println(" [Tip: Type 'cli' + Enter to open interactive SQL shell, 'h' for shortcuts, 's' for stats]")
 }
 
 func printHelp() {
@@ -131,6 +152,7 @@ func printHelp() {
 =====================================================================
                  GoSQL Interactive Console Shortcuts
 =====================================================================
+  cli, shell           : Open a new interactive SQL terminal window
   h, help              : Show this help cheat sheet
   s, stats             : Live engine stats, memory, QPS & uptime
   t, tables            : List database tables, schema & column types

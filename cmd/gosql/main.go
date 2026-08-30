@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"gosql/internal/catalog"
+	"gosql/internal/cli"
 	"gosql/internal/config"
 	"gosql/internal/console"
 	"gosql/internal/pgwire"
@@ -19,6 +20,22 @@ import (
 )
 
 func main() {
+	// Fast Subcommand Check: ./gosql.exe cli
+	if len(os.Args) > 1 && (os.Args[1] == "cli" || os.Args[1] == "shell" || os.Args[1] == "psql") {
+		host := "127.0.0.1"
+		port := 5432
+		if cfg, err := config.LoadConfig(""); err == nil {
+			if cfg.Host != "0.0.0.0" && cfg.Host != "" {
+				host = cfg.Host
+			}
+			if cfg.Port > 0 {
+				port = cfg.Port
+			}
+		}
+		cli.StartREPL(host, port, "postgres", "postgres", "postgres")
+		return
+	}
+
 	configPath := flag.String("config", "", "Path to GoSQL configuration file (auto-detected if omitted)")
 	port := flag.Int("port", 0, "Server port (overrides config)")
 	host := flag.String("host", "", "Server host (overrides config)")

@@ -115,4 +115,16 @@
   - `internal/pgwire/executor.go`
   - `gosql.exe`, `gosql-bench.exe`, `performance.txt`
 - **Summary:** Implemented 10-bit LSM Bloom Filters, 64MB write buffer scaling, compiled zero-box typed vector filter kernels, reusable row decoding buffers, zero-allocation pgwire serialization, and plan cache integration. Verified 100% test pass rate and achieved 2.26M rows/s filter throughput (+61%) and 1.42M point reads/s (+77%).
+- **Resumption State:** Ready.
+
+### [2026-08-30 12:03:00] - Interactive SQL REPL CLI Tool & In-Server Auto-Spawn
+- **Agent Action:** Created / Updated / Tested
+- **Files Affected:**
+  - `internal/cli/client.go`
+  - `internal/cli/repl.go`
+  - `cmd/cli/main.go`
+  - `internal/console/console.go`
+  - `cmd/gosql/main.go`
+  - `Makefile`, `README.md`, `gosql.exe`, `gosql-cli.exe`
+- **Summary:** Implemented built-in interactive SQL REPL (`gosql=# `) with ASCII table pretty-printing, meta-commands (`\dt`, `\d`, `\h`, `\q`), multi-line queries, query execution duration timing, and added the `cli` in-server terminal shortcut that automatically spawns an interactive CLI window on Windows and Linux.
 - **Resumption State:** Production & Dev Ready.

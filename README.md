@@ -74,10 +74,28 @@ You can run it directly without any flags—it will **automatically detect** `co
 ./gosql.exe -config my_custom_config.txt
 ```
 
-### 3. Connect with `psql` or any Postgres Client
+### 3. Connect via GoSQL Built-in Interactive CLI
 
-```bash
-psql "host=127.0.0.1 port=5432 sslmode=disable user=postgres"
+You can launch the interactive SQL shell in several seamless ways:
+
+- **Inside the Running Server:** Type `cli` + Enter directly in the GoSQL server terminal window to automatically pop up a new interactive shell window!
+- **Via Subcommand:** Run `./gosql.exe cli` in any terminal.
+- **Via Standalone Binary:** Run `./gosql-cli.exe`.
+- **Or via standard `psql`:** `psql -h 127.0.0.1 -p 5432 -U postgres`
+
+```text
+gosql=# CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR, salary DOUBLE);
+CREATE TABLE (1.20ms)
+
+gosql=# INSERT INTO users VALUES (1, 'Alice', 95000.0), (2, 'Bob', 72000.0);
+INSERT 0 2 (2.40ms)
+
+gosql=# SELECT * FROM users;
+id | name  | salary  
+---+-------+---------
+1  | Alice | 95000.00
+2  | Bob   | 72000.00
+(2 rows, 0.45ms)
 ```
 
 ### 4. Run SQL Queries

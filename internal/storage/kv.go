@@ -8,6 +8,7 @@ import (
 
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/bloom"
+	"github.com/cockroachdb/pebble/vfs"
 	"gosql/pkg/logger"
 	"gosql/pkg/util"
 )
@@ -73,6 +74,39 @@ func OpenEngine(dataDir string, cacheSizeMB int, maxOpenFiles int, syncWAL bool)
 	}, nil
 }
 
+// OpenMemEngine initializes a 100% pure in-memory Pebble storage instance without disk dependency.
+func OpenMemEngine(cacheSizeMB int) (*Engine, error) {
+	memFS := vfs.NewMem()
+	cache := pebble.NewCache(int64(cacheSizeMB) * 1024 * 1024)
+	opts := &pebble.Options{
+		FS:                          memFS,
+		Cache:                       cache,
+		MemTableSize:                64 << 20,
+		MemTableStopWritesThreshold: 8,
+		L0CompactionFileThreshold:   4,
+		L0StopWritesThreshold:       12,
+		Logger:                      &pebbleLogger{},
+	}
+	opts.EnsureDefaults()
+
+	for i := range opts.Levels {
+		opts.Levels[i].FilterPolicy = bloom.FilterPolicy(10)
+		opts.Levels[i].BlockSize = 32 << 10
+	}
+
+	db, err := pebble.Open("", opts)
+	if err != nil {
+		cache.Unref()
+		return nil, fmt.Errorf("failed to open in-memory pebble db: %w", err)
+	}
+
+	return &Engine{
+		db:      db,
+		cache:   cache,
+		syncWAL: false,
+	}, nil
+}
+
 // Close gracefully flushes and shuts down the storage engine.
 func (e *Engine) Close() error {
 	e.mu.Lock()
@@ -93,7 +127,7 @@ func (e *Engine) Close() error {
 	return err
 }
 
-// Get retrieves the value for a given key.
+// Get retrieves a key from Pebble storage.
 func (e *Engine) Get(key []byte) ([]byte, io.Closer, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -101,15 +135,10 @@ func (e *Engine) Get(key []byte) ([]byte, io.Closer, error) {
 	if e.closed {
 		return nil, nil, fmt.Errorf("storage engine is closed")
 	}
-
-	val, closer, err := e.db.Get(key)
-	if err == pebble.ErrNotFound {
-		return nil, nil, nil
-	}
-	return val, closer, err
+	return e.db.Get(key)
 }
 
-// Set stores a key-value pair.
+// Set writes a key-value pair to Pebble storage.
 func (e *Engine) Set(key, value []byte) error {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -118,15 +147,14 @@ func (e *Engine) Set(key, value []byte) error {
 		return fmt.Errorf("storage engine is closed")
 	}
 
-	writeOpts := pebble.NoSync
+	opts := pebble.NoSync
 	if e.syncWAL {
-		writeOpts = pebble.Sync
+		opts = pebble.Sync
 	}
-
-	return e.db.Set(key, value, writeOpts)
+	return e.db.Set(key, value, opts)
 }
 
-// Delete removes a key.
+// Delete removes a key from Pebble storage.
 func (e *Engine) Delete(key []byte) error {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -135,37 +163,14 @@ func (e *Engine) Delete(key []byte) error {
 		return fmt.Errorf("storage engine is closed")
 	}
 
-	writeOpts := pebble.NoSync
+	opts := pebble.NoSync
 	if e.syncWAL {
-		writeOpts = pebble.Sync
+		opts = pebble.Sync
 	}
-
-	return e.db.Delete(key, writeOpts)
+	return e.db.Delete(key, opts)
 }
 
-// ApplyBatch atomically writes a batch of operations.
-func (e *Engine) ApplyBatch(batch *pebble.Batch) error {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-
-	if e.closed {
-		return fmt.Errorf("storage engine is closed")
-	}
-
-	writeOpts := pebble.NoSync
-	if e.syncWAL {
-		writeOpts = pebble.Sync
-	}
-
-	return batch.Commit(writeOpts)
-}
-
-// NewBatch returns a new Pebble write batch.
-func (e *Engine) NewBatch() *pebble.Batch {
-	return e.db.NewBatch()
-}
-
-// NewIter creates a new iterator with optional lower/upper bounds.
+// NewIter creates a new range iterator over the Pebble storage.
 func (e *Engine) NewIter(opts *pebble.IterOptions) (*pebble.Iterator, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -173,6 +178,32 @@ func (e *Engine) NewIter(opts *pebble.IterOptions) (*pebble.Iterator, error) {
 	if e.closed {
 		return nil, fmt.Errorf("storage engine is closed")
 	}
-
 	return e.db.NewIter(opts)
+}
+
+// NewBatch creates a new atomic write batch.
+func (e *Engine) NewBatch() *pebble.Batch {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	if e.closed {
+		return nil
+	}
+	return e.db.NewBatch()
+}
+
+// ApplyBatch commits a write batch to storage atomically.
+func (e *Engine) ApplyBatch(b *pebble.Batch) error {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	if e.closed {
+		return fmt.Errorf("storage engine is closed")
+	}
+
+	opts := pebble.NoSync
+	if e.syncWAL {
+		opts = pebble.Sync
+	}
+	return b.Commit(opts)
 }

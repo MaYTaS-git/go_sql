@@ -54,6 +54,75 @@ func HandleCreateTable(w io.Writer, stmt *parser.CreateTableStmt, dbName string,
 	return WriteCommandComplete(w, "CREATE TABLE")
 }
 
+// HandleCreateIndex processes CREATE INDEX statements.
+func HandleCreateIndex(w io.Writer, stmt *parser.CreateIndexStmt, dbName string, cat *catalog.Catalog, engine *storage.Engine) error {
+	if err := cat.CreateIndex(dbName, stmt.TableName, stmt.IndexName, stmt.Columns, stmt.IsUnique); err != nil {
+		return err
+	}
+	if engine != nil {
+		_ = cat.SaveToStorage(engine)
+	}
+	return WriteCommandComplete(w, "CREATE INDEX")
+}
+
+// HandleDropIndex processes DROP INDEX statements.
+func HandleDropIndex(w io.Writer, stmt *parser.DropIndexStmt, dbName string, cat *catalog.Catalog, engine *storage.Engine) error {
+	// Remove index from table metadata
+	tables, _ := cat.ListTables(dbName)
+	for _, tName := range tables {
+		tbl, err := cat.GetTable(dbName, tName)
+		if err != nil {
+			continue
+		}
+		for i, idx := range tbl.Indexes {
+			if strings.EqualFold(idx.Name, stmt.IndexName) {
+				tbl.Indexes = append(tbl.Indexes[:i], tbl.Indexes[i+1:]...)
+				if engine != nil {
+					_ = cat.SaveToStorage(engine)
+				}
+				return WriteCommandComplete(w, "DROP INDEX")
+			}
+		}
+	}
+	if stmt.IfExists {
+		return WriteCommandComplete(w, "DROP INDEX")
+	}
+	return fmt.Errorf("index %q does not exist", stmt.IndexName)
+}
+
+// HandleAlterTable processes ALTER TABLE statements.
+func HandleAlterTable(w io.Writer, stmt *parser.AlterTableStmt, dbName string, cat *catalog.Catalog, engine *storage.Engine) error {
+	tbl, err := cat.GetTable(dbName, stmt.TableName)
+	if err != nil {
+		return err
+	}
+
+	if stmt.Action == "ADD_COLUMN" {
+		dt, err := catalog.ParseDataType(stmt.Column.Type)
+		if err != nil {
+			return err
+		}
+		newCol := catalog.Column{
+			Name:         strings.ToLower(stmt.Column.Name),
+			Type:         dt,
+			IsPrimaryKey: stmt.Column.IsPrimaryKey,
+			Nullable:     stmt.Column.Nullable,
+		}
+		if err := tbl.AddColumn(newCol); err != nil {
+			return err
+		}
+	} else if stmt.Action == "DROP_COLUMN" {
+		if err := tbl.DropColumn(stmt.DropColumnName); err != nil {
+			return err
+		}
+	}
+
+	if engine != nil {
+		_ = cat.SaveToStorage(engine)
+	}
+	return WriteCommandComplete(w, "ALTER TABLE")
+}
+
 // HandleDropTable processes DROP TABLE statements and updates catalog storage.
 func HandleDropTable(w io.Writer, stmt *parser.DropTableStmt, dbName string, cat *catalog.Catalog, engine *storage.Engine) error {
 	if err := cat.DropTable(dbName, stmt.TableName); err != nil {
@@ -110,7 +179,6 @@ func HandleInsert(w io.Writer, stmt *parser.InsertStmt, dbName string, cat *cata
 			}
 		}
 		if len(pkBytes) == 0 {
-			// Auto-generated monotonic PK if none specified
 			pkBytes = storage.EncodeUint64(nil, tx.ID+uint64(count))
 		}
 
@@ -127,6 +195,75 @@ func HandleInsert(w io.Writer, stmt *parser.InsertStmt, dbName string, cat *cata
 	}
 
 	return WriteCommandComplete(w, fmt.Sprintf("INSERT 0 %d", count))
+}
+
+// HandleUpdate processes UPDATE statements.
+func HandleUpdate(w io.Writer, stmt *parser.UpdateStmt, dbName string, cat *catalog.Catalog, tx *storage.Txn, engine *storage.Engine, isImplicitTxn bool) error {
+	table, err := cat.GetTable(dbName, stmt.TableName)
+	if err != nil {
+		return err
+	}
+
+	scan := executor.NewScanExecutor(table, tx, engine)
+	var exec executor.Executor = scan
+	if stmt.Where != nil {
+		exec = executor.NewFilterExecutor(scan, stmt.Where)
+	}
+
+	if err := exec.Init(); err != nil {
+		return err
+	}
+	defer exec.Close()
+
+	count := 0
+	rowBuf := make([]any, len(table.Columns))
+
+	for {
+		chunk, err := exec.Next()
+		if err != nil {
+			return err
+		}
+		if chunk == nil {
+			break
+		}
+		for i := 0; i < chunk.Length; i++ {
+			chunk.GetRow(i, rowBuf)
+			updatedRow := make([]any, len(rowBuf))
+			copy(updatedRow, rowBuf)
+
+			// Apply assignments: col = expr
+			for _, assign := range stmt.Assignments {
+				col, colIdx, ok := table.GetColumn(assign.Column)
+				if !ok {
+					return fmt.Errorf("column %q does not exist in table %q", assign.Column, table.Name)
+				}
+				newVal, err := executor.EvalRow(assign.Value, table.Columns, rowBuf)
+				if err != nil {
+					return err
+				}
+				_ = col
+				updatedRow[colIdx] = newVal
+			}
+
+			var pkBytes []byte
+			if len(table.PrimaryKey) > 0 {
+				pkIdx := int(table.PrimaryKey[0] - 1)
+				pkBytes = encodePK(rowBuf[pkIdx])
+			}
+			if err := tx.PutRow(table.ID, pkBytes, updatedRow); err != nil {
+				return err
+			}
+			count++
+		}
+	}
+
+	if isImplicitTxn {
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+
+	return WriteCommandComplete(w, fmt.Sprintf("UPDATE %d", count))
 }
 
 // HandleDelete processes DELETE statements.

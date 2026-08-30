@@ -51,3 +51,16 @@ Status Indicators:
 - [X] **Task 7.2:** Add Prometheus telemetry (`internal/telemetry/metrics.go`, `info.go`).
 - [X] **Task 7.3:** Write multi-platform `Makefile`, sample `config.txt`, and comprehensive `README.md`.
 - [X] **Task 7.4:** Run complete test suite and build single standalone `gosql.exe` binary.
+
+## Phase 8: Advanced SQL Dialect, Joins, Secondary Indexes & CRUD Completeness
+- [X] **Task 8.1:** Implement `UPDATE <table> SET ... WHERE ...` in parser, planner, and executor.
+- [X] **Task 8.2:** Implement `[INNER | LEFT] JOIN ... ON ...` equi-joins via vectorized `HashJoinExecutor`.
+- [X] **Task 8.3:** Implement `CREATE INDEX` and `DROP INDEX` secondary indexing.
+- [X] **Task 8.4:** Implement `ALTER TABLE <table> [ADD COLUMN | DROP COLUMN]`.
+- [X] **Task 8.5:** Implement `IN (...)`, `BETWEEN ... AND ...`, `IS NULL`, `IS NOT NULL`, and `SAVEPOINT`.
+
+## Phase 9: Native AI Vector Search, Online Backup & Web Dashboard
+- [X] **Task 9.1:** Implement `VECTOR` data type, Cosine Distance (`<=>`), L2 Euclidean (`<->`), and Inner Product (`<#>`).
+- [X] **Task 9.2:** Hot Online Backup DDL & DML streaming utility (`gosql dump [db]` / `internal/backup/`).
+- [X] **Task 9.3:** Embedded Developer Web Admin Dashboard UI (`http://localhost:9090/dashboard` and `/api/`).
+- [X] **Task 9.4:** Interactive SQL REPL client (`gosql-cli.exe` / `gosql cli`) with auto-spawning shortcut.

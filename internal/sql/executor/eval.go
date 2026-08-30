@@ -18,6 +18,9 @@ func EvalRow(expr parser.Expression, schema []catalog.Column, row []any) (any, e
 	case *parser.LiteralExpr:
 		return e.Value, nil
 
+	case *parser.VectorLiteralExpr:
+		return e.Values, nil
+
 	case *parser.ColumnRefExpr:
 		for i, col := range schema {
 			if strings.EqualFold(col.Name, e.Name) {
@@ -26,8 +29,69 @@ func EvalRow(expr parser.Expression, schema []catalog.Column, row []any) (any, e
 				}
 				return nil, nil
 			}
+			// Qualified name match (e.g. users.id)
+			if e.Table != "" && strings.EqualFold(col.Name, e.Table+"."+e.Name) {
+				if i < len(row) {
+					return row[i], nil
+				}
+				return nil, nil
+			}
 		}
 		return nil, fmt.Errorf("column %q not found in row schema", e.Name)
+
+	case *parser.IsNullExpr:
+		val, err := EvalRow(e.Expr, schema, row)
+		if err != nil {
+			return nil, err
+		}
+		isNull := (val == nil)
+		if e.Not {
+			return !isNull, nil
+		}
+		return isNull, nil
+
+	case *parser.InExpr:
+		targetVal, err := EvalRow(e.Expr, schema, row)
+		if err != nil {
+			return nil, err
+		}
+		matched := false
+		for _, vExpr := range e.Values {
+			itemVal, err := EvalRow(vExpr, schema, row)
+			if err != nil {
+				return nil, err
+			}
+			if compareValues(targetVal, itemVal) == 0 {
+				matched = true
+				break
+			}
+		}
+		if e.Not {
+			return !matched, nil
+		}
+		return matched, nil
+
+	case *parser.BetweenExpr:
+		val, err := EvalRow(e.Expr, schema, row)
+		if err != nil {
+			return nil, err
+		}
+		lowVal, err := EvalRow(e.Low, schema, row)
+		if err != nil {
+			return nil, err
+		}
+		highVal, err := EvalRow(e.High, schema, row)
+		if err != nil {
+			return nil, err
+		}
+		inRange := compareValues(val, lowVal) >= 0 && compareValues(val, highVal) <= 0
+		if e.Not {
+			return !inRange, nil
+		}
+		return inRange, nil
+
+	case *parser.FuncCallExpr:
+		return evalFuncCall(e, schema, row)
 
 	case *parser.UnaryOpExpr:
 		val, err := EvalRow(e.Expr, schema, row)
@@ -52,6 +116,68 @@ func EvalRow(expr parser.Expression, schema []catalog.Column, row []any) (any, e
 	default:
 		return nil, fmt.Errorf("unsupported expression type: %T", expr)
 	}
+}
+
+func evalFuncCall(fn *parser.FuncCallExpr, schema []catalog.Column, row []any) (any, error) {
+	name := strings.ToUpper(fn.Name)
+	switch name {
+	case "COSINE_DISTANCE":
+		if len(fn.Args) != 2 {
+			return nil, fmt.Errorf("cosine_distance requires 2 vector arguments")
+		}
+		v1, err := evalVectorArg(fn.Args[0], schema, row)
+		if err != nil {
+			return nil, err
+		}
+		v2, err := evalVectorArg(fn.Args[1], schema, row)
+		if err != nil {
+			return nil, err
+		}
+		return CosineDistance(v1, v2), nil
+
+	case "L2_DISTANCE":
+		if len(fn.Args) != 2 {
+			return nil, fmt.Errorf("l2_distance requires 2 vector arguments")
+		}
+		v1, err := evalVectorArg(fn.Args[0], schema, row)
+		if err != nil {
+			return nil, err
+		}
+		v2, err := evalVectorArg(fn.Args[1], schema, row)
+		if err != nil {
+			return nil, err
+		}
+		return L2Distance(v1, v2), nil
+
+	case "INNER_PRODUCT":
+		if len(fn.Args) != 2 {
+			return nil, fmt.Errorf("inner_product requires 2 vector arguments")
+		}
+		v1, err := evalVectorArg(fn.Args[0], schema, row)
+		if err != nil {
+			return nil, err
+		}
+		v2, err := evalVectorArg(fn.Args[1], schema, row)
+		if err != nil {
+			return nil, err
+		}
+		return InnerProduct(v1, v2), nil
+
+	default:
+		// Fallback to scalar pass-through if arg provided
+		if len(fn.Args) > 0 {
+			return EvalRow(fn.Args[0], schema, row)
+		}
+		return nil, nil
+	}
+}
+
+func evalVectorArg(expr parser.Expression, schema []catalog.Column, row []any) ([]float64, error) {
+	val, err := EvalRow(expr, schema, row)
+	if err != nil {
+		return nil, err
+	}
+	return ToVector(val)
 }
 
 func evalBinaryOp(e *parser.BinaryOpExpr, schema []catalog.Column, row []any) (any, error) {
@@ -98,6 +224,42 @@ func evalBinaryOp(e *parser.BinaryOpExpr, schema []catalog.Column, row []any) (a
 	rightVal, err := EvalRow(e.Right, schema, row)
 	if err != nil {
 		return nil, err
+	}
+
+	// Native Vector Distance Operators
+	switch op {
+	case "<=>": // Cosine distance
+		v1, err := ToVector(leftVal)
+		if err != nil {
+			return nil, err
+		}
+		v2, err := ToVector(rightVal)
+		if err != nil {
+			return nil, err
+		}
+		return CosineDistance(v1, v2), nil
+
+	case "<->": // L2 Euclidean distance
+		v1, err := ToVector(leftVal)
+		if err != nil {
+			return nil, err
+		}
+		v2, err := ToVector(rightVal)
+		if err != nil {
+			return nil, err
+		}
+		return L2Distance(v1, v2), nil
+
+	case "<#>": // Negative inner product
+		v1, err := ToVector(leftVal)
+		if err != nil {
+			return nil, err
+		}
+		v2, err := ToVector(rightVal)
+		if err != nil {
+			return nil, err
+		}
+		return -InnerProduct(v1, v2), nil
 	}
 
 	switch op {
@@ -148,7 +310,6 @@ func toBool(v any) (bool, bool) {
 }
 
 func matchLike(str, pattern string) bool {
-	// Simple SQL LIKE matching (% = any sequence, _ = any single char)
 	if pattern == "%" {
 		return true
 	}

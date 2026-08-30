@@ -1,158 +1,334 @@
 # GoSQL Database Engine
 
-> **GoSQL** is a modern, high-performance, single-binary relational SQL database engine built in pure Go. It provides wire-level compatibility with PostgreSQL (`pgwire` v3), powered by an LSM-Tree storage subsystem (Pebble) and a vectorized columnar execution engine.
+> **GoSQL** is a high-performance, pure-Go, zero-dependency relational SQL database engine with native AI Vector Search, PostgreSQL wire protocol compatibility (`pgwire` v3), an LSM-Tree storage subsystem (Pebble), and a vectorized columnar execution engine.
+
+---
+
+## 📑 Table of Contents
+- [Key Features](#key-features)
+- [Quick Start](#quick-start)
+- [Command-Line Reference & Flags](#command-line-reference--flags)
+  - [1. `gosql.exe` (Server & Multi-Tool)](#1-gosqlexe-server--multi-tool)
+  - [2. `gosql-cli.exe` (Interactive SQL Shell)](#2-gosql-cliexe-interactive-sql-shell)
+  - [3. `gosql-bench.exe` (Benchmarking Suite)](#3-gosql-benchexe-benchmarking-suite)
+- [In-Server Keyboard Shortcuts](#in-server-keyboard-shortcuts)
+- [Interactive CLI REPL Meta-Commands](#interactive-cli-repl-meta-commands)
+- [SQL Syntax & Capability Reference](#sql-syntax--capability-reference)
+  - [Full Relational Joins](#full-relational-joins)
+  - [CRUD & Schema Alterations](#crud--schema-alterations)
+  - [Native AI Vector Embeddings & Similarity Search](#native-ai-vector-embeddings--similarity-search)
+  - [ACID Transactions & Savepoints](#acid-transactions--savepoints)
+- [Hot Online Backup & Restore](#hot-online-backup--restore)
+- [Embedded Developer Web Admin Dashboard](#embedded-developer-web-admin-dashboard)
+- [Configuration Reference (`config.txt`)](#configuration-reference-configtxt)
 
 ---
 
 ## Key Features
 
-- **PostgreSQL Wire Compatibility (`pgwire` v3):** Works seamlessly with unmodified PostgreSQL tools, clients, and ORMs including `psql`, `DBeaver`, `pgx`, Prisma, Django, Hibernate, and GORM.
-- **Zero-Dependency Single Binary:** Compiled with `CGO_ENABLED=0`, producing a standalone `.exe` / ELF executable with no external runtime dependencies.
-- **Supervisor Watchdog Auto-Restart:** Built-in process supervisor (`--supervised`) that automatically recovers and restarts the database within milliseconds on crashes, logging crash traces to `crash.log`.
-- **Developer-Friendly Actionable Diagnostics:** Rich error responses with source code snippets, caret pointers (`^^^`), and Levenshtein typo suggestions (*"Did you mean ...?"*).
-- **LSM-Tree Storage Engine & Auto-Recovery:** Powered by CockroachDB's Pebble LSM engine for write-heavy workloads, memtables, fast range scans, and automatic catalog schema recovery across restarts.
-- **Vectorized Execution Engine:** Processes columnar batches (1024-row chunk vectors) with SIMD-friendly column batches and `sync.Pool` memory recycling.
-- **ACID Transactions & MVCC:** Monotonic snapshot isolation (SI) for concurrent reads and writes without coarse table-level locks.
-- **Production & Dev Ready:** Configurable sync modes, TLS support, authentication mechanisms (`trust`, `password`, `md5`), and Prometheus telemetry (`/metrics`, `/healthz`).
-
----
-
-## Architecture Overview
-
-```text
-               +----------------------------------+
-               |  PostgreSQL Client (psql, etc.)  |
-               +-----------------+----------------+
-                                 |  (pgwire v3 TCP :5432)
-                                 v
-               +----------------------------------+
-               |     internal/pgwire Server       |
-               +-----------------+----------------+
-                                 |
-                     +-----------v-----------+
-                     |  SQL Lexer & Parser   |
-                     +-----------+-----------+
-                                 |  (AST)
-                     +-----------v-----------+
-                     | Query Planner / Phys  |
-                     +-----------+-----------+
-                                 |
-       +-------------------------v-------------------------+
-       |             Vectorized Execution Engine            |
-       |  (Scan, Filter, Projection, HashJoin, Aggregate)   |
-       +-------------------------+-------------------------+
-                                 |  (BatchChunks: 1024 rows)
-                     +-----------v-----------+
-                     |   System Catalog      |
-                     +-----------+-----------+
-                                 |
-       +-------------------------v-------------------------+
-       |        Storage Subsystem (Pebble LSM + MVCC)      |
-       |  (Order-Preserving Codec, Snapshot Isolation Txn) |
-       +---------------------------------------------------+
-```
+- **PostgreSQL Wire Compatibility (`pgwire` v3):** Works out-of-the-box with `psql`, `DBeaver`, `pgx`, Prisma, Django, Hibernate, and GORM.
+- **Zero-Dependency Single Binary:** Pure Go (`CGO_ENABLED=0`) producing a standalone executable with no external runtime dependencies.
+- **Native AI Vector Search (`pgvector` Alternative):** Native `VECTOR(dim)` data type with cosine distance (`<=>`), Euclidean L2 (`<->`), and inner product (`<#>`) operators.
+- **Vectorized Columnar Execution:** Processes 1024-row chunk vectors with compiled zero-box comparison kernels (2.26M rows/s filter rate).
+- **Supervisor Watchdog Auto-Recovery:** Automatic crash restart within milliseconds and crash logging to `crash.log`.
+- **Developer-Friendly Actionable Diagnostics:** Rich error pointers (`^^^`) and Levenshtein typo suggestions (*"Did you mean ...?"*).
+- **Embedded Developer Web Dashboard:** Single-page dark-mode web console served on `http://localhost:9090/dashboard`.
+- **Hot Online Backup (`gosql dump`):** Stream live table schemas and rows to standard SQL without taking the database offline.
 
 ---
 
 ## Quick Start
 
-### 1. Build Single Executable
-
+### 1. Build Binaries
 ```bash
+# Build server, CLI shell, and benchmarking suite
 go build -ldflags="-s -w" -o gosql.exe ./cmd/gosql
+go build -ldflags="-s -w" -o gosql-cli.exe ./cmd/cli
+go build -ldflags="-s -w" -o gosql-bench.exe ./cmd/bench
 ```
 
 ### 2. Start GoSQL Server
-
-You can run it directly without any flags—it will **automatically detect** `config.txt` (or `gosql.conf`) if present in the working directory, or smoothly fall back to built-in production defaults:
-
 ```bash
-# Auto-detects config.txt or runs with defaults
-./gosql.exe
-
-# Or specify a custom config file explicitly if desired
-./gosql.exe -config my_custom_config.txt
+# Automatically detects config.txt or runs with built-in production defaults
+.\gosql.exe
 ```
 
-### 3. Connect via GoSQL Built-in Interactive CLI
+### 3. Open Interactive SQL CLI Shell
+- **Shortcut inside server:** Type `cli` + Enter in the server terminal to pop up an interactive shell window!
+- **Or via CLI subcommand:** `.\gosql.exe cli`
+- **Or standalone binary:** `.\gosql-cli.exe`
+- **Or standard `psql`:** `psql -h 127.0.0.1 -p 5432 -U postgres`
 
-You can launch the interactive SQL shell in several seamless ways:
+---
 
-- **Inside the Running Server:** Type `cli` + Enter directly in the GoSQL server terminal window to automatically pop up a new interactive shell window!
-- **Via Subcommand:** Run `./gosql.exe cli` in any terminal.
-- **Via Standalone Binary:** Run `./gosql-cli.exe`.
-- **Or via standard `psql`:** `psql -h 127.0.0.1 -p 5432 -U postgres`
+## Command-Line Reference & Flags
 
-```text
-gosql=# CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR, salary DOUBLE);
-CREATE TABLE (1.20ms)
+### 1. `gosql.exe` (Server & Multi-Tool)
 
-gosql=# INSERT INTO users VALUES (1, 'Alice', 95000.0), (2, 'Bob', 72000.0);
-INSERT 0 2 (2.40ms)
+The main executable runs the database server, background supervisor, and subcommands.
 
-gosql=# SELECT * FROM users;
-id | name  | salary  
----+-------+---------
-1  | Alice | 95000.00
-2  | Bob   | 72000.00
-(2 rows, 0.45ms)
+```powershell
+.\gosql.exe [subcommand] [flags]
 ```
 
-### 4. Run SQL Queries
+#### Subcommands:
+| Subcommand | Usage | Description |
+| :--- | :--- | :--- |
+| *(none)* | `.\gosql.exe` | Starts the GoSQL PostgreSQL Wire Server and background storage engine. |
+| `cli`, `shell` | `.\gosql.exe cli` | Launches the interactive SQL REPL shell in the current terminal window. |
+| `dump` | `.\gosql.exe dump [dbname]` | Exports a hot online SQL backup of all schemas and data to `stdout`. |
 
+#### Flags:
+| Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `-config <path>` | string | `""` (auto-detect) | Path to configuration file (`config.txt`, `gosql.conf`, `gosql.txt`). |
+| `-host <addr>` | string | `0.0.0.0` | Network interface to bind the PostgreSQL wire listener. |
+| `-port <port>` | int | `5432` | TCP port for PostgreSQL wire listener. |
+| `-data-dir <path>`| string | `./data` | File path for Pebble LSM storage engine and WAL logs. |
+| `-log-level <lvl>`| string | `info` | Logging verbosity: `debug`, `info`, `warn`, `error`. |
+| `-supervised` | bool | `false` | Enable supervisor watchdog with 250ms automatic crash recovery. |
+| `-version` | bool | `false` | Print engine version and exit. |
+
+#### Examples:
+```powershell
+# Run with custom port and data directory
+.\gosql.exe -port 5433 -data-dir ./my_data
+
+# Run in supervised mode with debug logs
+.\gosql.exe -supervised -log-level debug
+
+# Launch embedded interactive CLI shell
+.\gosql.exe cli
+
+# Dump database to a backup SQL file
+.\gosql.exe dump postgres > backup.sql
+```
+
+---
+
+### 2. `gosql-cli.exe` (Interactive SQL Shell)
+
+A dedicated, lightweight client tool for executing interactive queries, inspecting schemas, and running scripts.
+
+```powershell
+.\gosql-cli.exe [flags]
+```
+
+#### Flags:
+| Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `-host <addr>` | string | `127.0.0.1` | GoSQL server hostname or IP address. |
+| `-port <port>` | int | `5432` | GoSQL server TCP port. |
+| `-database <name>`| string | `postgres` | Target database name to connect to. |
+| `-user <user>` | string | `postgres` | Authentication username. |
+| `-password <pass>`| string | `postgres` | User password. |
+
+#### Examples:
+```powershell
+# Connect to local GoSQL instance
+.\gosql-cli.exe
+
+# Connect to a remote GoSQL server
+.\gosql-cli.exe -host 192.168.1.50 -port 5432 -database production
+```
+
+---
+
+### 3. `gosql-bench.exe` (Benchmarking Suite)
+
+High-throughput stress benchmarking harness measuring write/read TPS, vectorized filter rates, and latency percentiles.
+
+```powershell
+.\gosql-bench.exe [flags]
+```
+
+#### Flags:
+| Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `-rows <num>` | int | `1000000` | Number of operations for read and write workload tests. |
+| `-concurrency <n>`| int | `8` | Number of parallel worker goroutines. |
+| `-output <file>` | string | `""` | Optional file path to persist benchmark results (e.g. `performance.txt`). |
+
+#### Example:
+```powershell
+.\gosql-bench.exe -rows 1000000 -concurrency 8 -output performance.txt
+```
+
+---
+
+## In-Server Keyboard Shortcuts
+
+While `gosql.exe` server is running in your terminal, you can type any of the following shortcuts and press **Enter**:
+
+| Shortcut | Action | Description |
+| :--- | :--- | :--- |
+| **`cli`** | **Open CLI** | **Automatically spawns a new interactive SQL terminal window!** |
+| **`h`** | Help | Shows the interactive keyboard shortcuts cheat sheet. |
+| **`s`** | Stats | Live RAM allocation, query count, active connections, and uptime. |
+| **`t`** | Tables | Lists all tables, column schemas, and primary keys. |
+| **`c`** | Clients | Shows active client connection count. |
+| **`l <level>`** | Set Log Level | Changes log level on the fly (`l debug`, `l info`, `l warn`). |
+| **`sync <on\|off>`**| WAL Sync Mode | Toggles synchronous disk persistence on the fly. |
+| **`slow <ms>`** | Slow Query | Sets the slow query execution warning threshold (e.g. `slow 50`). |
+| **`auth <mode>`**| Auth Method | Switches auth method on the fly (`auth trust`, `auth password`). |
+| **`compact`** | Compaction | Triggers manual Pebble SSTable compaction and dead tuple cleanup. |
+| **`flush`** | Flush Memtable | Manually flushes in-memory write buffers and syncs WAL to disk. |
+| **`clear`** | Clear Screen | Clears the terminal screen. |
+| **`q`** | Shutdown | Performs graceful server teardown without triggering supervisor restart. |
+
+---
+
+## Interactive CLI REPL Meta-Commands
+
+When connected via `.\gosql-cli.exe` or `.\gosql.exe cli`:
+
+| Meta-Command | Description |
+| :--- | :--- |
+| **`\dt`** or **`\d`** | Lists all tables in the current database. |
+| **`\d <table_name>`** | Inspects column definitions, data types, and primary keys for a specific table. |
+| **`\h`** or **`\?`** | Displays interactive SQL help and syntax reference. |
+| **`clear`** or **`cls`** | Clears the terminal screen. |
+| **`\q`**, **`exit`**, **`quit`** | Exits the interactive shell session. |
+| **Multi-line entry** | Statements continue across multiple lines until closed with a semicolon (`;`). |
+
+---
+
+## SQL Syntax & Capability Reference
+
+### Full Relational Joins
 ```sql
-CREATE TABLE users (
+CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR, dept_id INT);
+CREATE TABLE departments (id INT PRIMARY KEY, dept_name VARCHAR);
+
+INSERT INTO departments VALUES (1, 'Engineering'), (2, 'Design');
+INSERT INTO users VALUES (1, 'Alice', 1), (2, 'Bob', 1), (3, 'Charlie', 2);
+
+-- Equi-Join with aliases
+SELECT u.name, d.dept_name
+FROM users AS u
+LEFT JOIN departments AS d ON u.dept_id = d.id
+WHERE d.dept_name = 'Engineering';
+```
+
+### CRUD & Schema Alterations
+```sql
+-- Create Table
+CREATE TABLE products (id INT PRIMARY KEY, title VARCHAR, price DOUBLE, in_stock BOOL);
+
+-- Insert Rows
+INSERT INTO products VALUES 
+    (1, 'Laptop', 1200.00, true),
+    (2, 'Mouse', 25.50, true);
+
+-- Update Rows
+UPDATE products SET price = 1100.00, in_stock = false WHERE id = 1;
+
+-- Alter Schema on the fly
+ALTER TABLE products ADD COLUMN rating DOUBLE;
+ALTER TABLE products DROP COLUMN rating;
+
+-- Secondary Index Creation
+CREATE INDEX idx_products_price ON products (price);
+DROP INDEX idx_products_price;
+
+-- Delete Rows
+DELETE FROM products WHERE in_stock = false;
+```
+
+### Native AI Vector Embeddings & Similarity Search
+```sql
+-- Table with native AI Vector column
+CREATE TABLE documents (
     id INT PRIMARY KEY,
-    name VARCHAR(100) NOT NULL,
-    salary DOUBLE PRECISION,
-    active BOOLEAN
+    title VARCHAR,
+    embedding VECTOR(4)
 );
 
-INSERT INTO users (id, name, salary, active) VALUES
-    (1, 'Alice', 95000.0, true),
-    (2, 'Bob', 72000.0, true),
-    (3, 'Charlie', 110000.0, false);
+INSERT INTO documents VALUES
+    (1, 'Go Programming', '[0.90, 0.10, 0.05, 0.20]'),
+    (2, 'Database Internals', '[0.85, 0.15, 0.10, 0.25]'),
+    (3, 'Cooking Recipes', '[0.05, 0.80, 0.90, 0.10]');
 
-SELECT name, salary * 1.1 AS new_salary
-FROM users
-WHERE salary > 80000.0 AND active = true
-ORDER BY salary DESC;
+-- Semantic Search using Cosine Distance (<=>)
+SELECT id, title, embedding <=> '[0.88, 0.12, 0.08, 0.22]' AS distance
+FROM documents
+ORDER BY embedding <=> '[0.88, 0.12, 0.08, 0.22]'
+LIMIT 2;
+
+-- Supported Distance Operators:
+--   <=>  : Cosine Distance (1 - cosine_similarity)
+--   <->  : Euclidean L2 Distance
+--   <#>  : Negative Inner Product
+```
+
+### ACID Transactions & Savepoints
+```sql
+BEGIN;
+INSERT INTO products VALUES (3, 'Keyboard', 75.00, true);
+
+SAVEPOINT step1;
+UPDATE products SET price = 80.00 WHERE id = 3;
+
+ROLLBACK TO SAVEPOINT step1;
+COMMIT;
 ```
 
 ---
 
-## Telemetry & Metrics
+## Hot Online Backup & Restore
 
-GoSQL exposes Prometheus metrics and health checks on port `9090`:
-
-- Health check: `http://localhost:9090/healthz`
-- Prometheus metrics: `http://localhost:9090/metrics`
-
----
-
-## Benchmarking Suite
-
-GoSQL includes a high-throughput benchmarking harness measuring write/read TPS, vectorized scan/filter throughput, and concurrency scaling.
-
-### 1. Run the Standalone Benchmark Tool
-```bash
-# Build and run the benchmark executable
-go build -ldflags="-s -w" -o gosql-bench.exe ./cmd/bench
-.\gosql-bench.exe -rows 25000 -concurrency 4
+### Take a Hot Backup:
+```powershell
+.\gosql.exe dump postgres > backup.sql
 ```
 
-### 2. Run Go Microbenchmarks
-```bash
-go test -bench="." -benchmem .\internal\storage\
-go test -bench="." -benchmem .\internal\sql\executor\
+### Restore a Backup:
+```powershell
+# Using GoSQL CLI
+.\gosql.exe cli < backup.sql
+
+# Or using standard psql
+psql -h 127.0.0.1 -p 5432 -U postgres < backup.sql
 ```
 
 ---
 
-## Running the Test Suite
+## Embedded Developer Web Admin Dashboard
 
-Run the comprehensive test suite:
+GoSQL serves an embedded developer console and telemetry endpoints on port `9090`:
 
-```bash
-go test -v ./...
+- **Developer Web Console:** [`http://localhost:9090/dashboard`](http://localhost:9090/dashboard) (or `/ui`)
+- **Prometheus Metrics:** [`http://localhost:9090/metrics`](http://localhost:9090/metrics)
+- **Engine Health Check:** [`http://localhost:9090/healthz`](http://localhost:9090/healthz)
+- **JSON Telemetry API:** [`http://localhost:9090/api/stats`](http://localhost:9090/api/stats)
+- **JSON Schema API:** [`http://localhost:9090/api/tables`](http://localhost:9090/api/tables)
+
+---
+
+## Configuration Reference (`config.txt`)
+
+GoSQL auto-detects `config.txt` in the root folder:
+
+```ini
+# Server Network Settings
+host = 0.0.0.0
+port = 5432
+
+# Storage Engine Settings
+data_dir = ./data
+cache_size_mb = 1024
+max_open_files = 1000
+sync_wal = false
+
+# Security & Authentication (trust, password, md5)
+auth_method = trust
+
+# Telemetry & Web Dashboard Settings
+metrics_enabled = true
+metrics_port = 9090
+
+# High-Availability & Logging
+supervised = false
+log_level = info
+slow_query_ms = 100
 ```

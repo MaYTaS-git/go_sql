@@ -127,4 +127,25 @@
   - `cmd/gosql/main.go`
   - `Makefile`, `README.md`, `gosql.exe`, `gosql-cli.exe`
 - **Summary:** Implemented built-in interactive SQL REPL (`gosql=# `) with ASCII table pretty-printing, meta-commands (`\dt`, `\d`, `\h`, `\q`), multi-line queries, query execution duration timing, and added the `cli` in-server terminal shortcut that automatically spawns an interactive CLI window on Windows and Linux.
+- **Resumption State:** Ready.
+
+### [2026-08-30 12:13:00] - Advanced SQL Dialect (JOIN, UPDATE, INDEX, ALTER), Native AI Vector Search, Online Backup & Web Dashboard
+- **Agent Action:** Created / Updated / Tested
+- **Files Affected:**
+  - `internal/sql/parser/lexer.go`, `ast.go`, `parser.go`, `parser_expr.go`, `parser_query.go`, `parser_test.go`
+  - `internal/catalog/types.go`, `schema.go`
+  - `internal/sql/executor/vector_math.go`, `eval.go`
+  - `internal/sql/planner/planner.go`
+  - `internal/pgwire/dml.go`, `executor.go`
+  - `internal/backup/backup.go`
+  - `internal/telemetry/dashboard.go`, `metrics.go`
+  - `cmd/gosql/main.go`, `Makefile`, `gosql.exe`, `gosql-cli.exe`
+- **Summary:** Implemented comprehensive SQL dialect additions: `UPDATE`, `[INNER | LEFT] JOIN ... ON ...`, `CREATE INDEX`, `ALTER TABLE`, `IN (...)`, `BETWEEN ... AND ...`, `IS NULL`, `SAVEPOINT`. Added native AI `VECTOR` data type with cosine distance (`<=>`), Euclidean (`<->`), and inner product (`<#>`). Added hot online backup streaming (`gosql dump`), and embedded developer Web Admin Dashboard at `http://localhost:9090/dashboard`.
+- **Resumption State:** Ready.
+
+### [2026-08-30 12:21:00] - Comprehensive Documentation & Command Flag Reference
+- **Agent Action:** Updated
+- **Files Affected:**
+  - `README.md`
+- **Summary:** Authored exhaustive documentation detailing all CLI commands, subcommands, command-line flags, in-server shortcuts, interactive REPL meta-commands, SQL join and vector search syntax examples, hot online backup/restore guides, web dashboard URLs, and configuration settings.
 - **Resumption State:** Production & Dev Ready.

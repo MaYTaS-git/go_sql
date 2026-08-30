@@ -30,7 +30,7 @@ func (p *Parser) parseSelect() (Statement, error) {
 				if err != nil {
 					return nil, err
 				}
-			} else if p.cur.Type == TokenIdent {
+			} else if p.cur.Type == TokenIdent && !isReservedKeyword(p.cur.Value) {
 				alias = p.cur.Value
 				p.nextToken()
 			}
@@ -45,6 +45,7 @@ func (p *Parser) parseSelect() (Statement, error) {
 	}
 
 	fromTable := ""
+	fromAlias := ""
 	if p.cur.Type == TokenKeyword && p.cur.Value == "FROM" {
 		p.nextToken()
 		var err error
@@ -52,6 +53,60 @@ func (p *Parser) parseSelect() (Statement, error) {
 		if err != nil {
 			return nil, err
 		}
+		if p.cur.Type == TokenKeyword && p.cur.Value == "AS" {
+			p.nextToken()
+			fromAlias, _ = p.expectIdent()
+		} else if p.cur.Type == TokenIdent && !isReservedKeyword(p.cur.Value) {
+			fromAlias = p.cur.Value
+			p.nextToken()
+		}
+	}
+
+	// Parse JOIN clauses: [INNER | LEFT | RIGHT | CROSS] JOIN table [AS alias] ON expr
+	var joins []JoinClause
+	for {
+		joinType := "INNER"
+		if p.cur.Type == TokenKeyword && (p.cur.Value == "INNER" || p.cur.Value == "LEFT" || p.cur.Value == "RIGHT" || p.cur.Value == "CROSS") {
+			joinType = p.cur.Value
+			p.nextToken()
+			if p.cur.Type == TokenKeyword && p.cur.Value == "OUTER" {
+				p.nextToken()
+			}
+		}
+
+		if p.cur.Type == TokenKeyword && p.cur.Value == "JOIN" {
+			p.nextToken()
+			jTable, err := p.expectIdent()
+			if err != nil {
+				return nil, err
+			}
+			jAlias := ""
+			if p.cur.Type == TokenKeyword && p.cur.Value == "AS" {
+				p.nextToken()
+				jAlias, _ = p.expectIdent()
+			} else if p.cur.Type == TokenIdent && !isReservedKeyword(p.cur.Value) {
+				jAlias = p.cur.Value
+				p.nextToken()
+			}
+
+			var onExpr Expression
+			if p.cur.Type == TokenKeyword && p.cur.Value == "ON" {
+				p.nextToken()
+				onExpr, err = p.ParseExpression()
+				if err != nil {
+					return nil, err
+				}
+			}
+
+			joins = append(joins, JoinClause{
+				Type:  joinType,
+				Table: jTable,
+				Alias: jAlias,
+				On:    onExpr,
+			})
+			continue
+		}
+		break
 	}
 
 	var whereExpr Expression
@@ -81,6 +136,16 @@ func (p *Parser) parseSelect() (Statement, error) {
 				continue
 			}
 			break
+		}
+	}
+
+	var havingExpr Expression
+	if p.cur.Type == TokenKeyword && p.cur.Value == "HAVING" {
+		p.nextToken()
+		var err error
+		havingExpr, err = p.ParseExpression()
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -132,14 +197,17 @@ func (p *Parser) parseSelect() (Statement, error) {
 	}
 
 	return &SelectStmt{
-		Distinct: distinct,
-		Items:    items,
-		From:     fromTable,
-		Where:    whereExpr,
-		GroupBy:  groupBy,
-		OrderBy:  orderBy,
-		Limit:    limitExpr,
-		Offset:   offsetExpr,
+		Distinct:  distinct,
+		Items:     items,
+		From:      fromTable,
+		FromAlias: fromAlias,
+		Joins:     joins,
+		Where:     whereExpr,
+		GroupBy:   groupBy,
+		Having:    havingExpr,
+		OrderBy:   orderBy,
+		Limit:     limitExpr,
+		Offset:    offsetExpr,
 	}, nil
 }
 
@@ -154,7 +222,7 @@ func (p *Parser) parseUpdate() (Statement, error) {
 		return nil, err
 	}
 
-	setList := make(map[string]Expression)
+	var assignments []Assignment
 	for {
 		colName, err := p.expectIdent()
 		if err != nil {
@@ -169,7 +237,10 @@ func (p *Parser) parseUpdate() (Statement, error) {
 		if err != nil {
 			return nil, err
 		}
-		setList[strings.ToLower(colName)] = valExpr
+		assignments = append(assignments, Assignment{
+			Column: strings.ToLower(colName),
+			Value:  valExpr,
+		})
 
 		if p.cur.Type == TokenSymbol && p.cur.Value == "," {
 			p.nextToken()
@@ -188,9 +259,9 @@ func (p *Parser) parseUpdate() (Statement, error) {
 	}
 
 	return &UpdateStmt{
-		TableName: tblName,
-		SetList:   setList,
-		Where:     whereExpr,
+		TableName:   tblName,
+		Assignments: assignments,
+		Where:       whereExpr,
 	}, nil
 }
 
@@ -218,4 +289,13 @@ func (p *Parser) parseDelete() (Statement, error) {
 		TableName: tblName,
 		Where:     whereExpr,
 	}, nil
+}
+
+func isReservedKeyword(val string) bool {
+	upper := strings.ToUpper(val)
+	switch upper {
+	case "WHERE", "JOIN", "INNER", "LEFT", "RIGHT", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "SET", "VALUES", "FROM", "ON":
+		return true
+	}
+	return false
 }

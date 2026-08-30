@@ -49,6 +49,27 @@ func (p *Planner) buildSelectPlan(stmt *parser.SelectStmt, dbName string, txn *s
 
 	var current executor.Executor = executor.NewScanExecutor(table, txn, p.engine)
 
+	// Process JOIN clauses (INNER / LEFT JOIN)
+	for _, join := range stmt.Joins {
+		jTable, err := p.catalog.GetTable(dbName, join.Table)
+		if err != nil {
+			return nil, err
+		}
+		rightScan := executor.NewScanExecutor(jTable, txn, p.engine)
+
+		// Extract equi-join keys from ON clause
+		var leftKey, rightKey parser.Expression
+		if binOp, ok := join.On.(*parser.BinaryOpExpr); ok && (binOp.Op == "=" || binOp.Op == "==") {
+			leftKey = binOp.Left
+			rightKey = binOp.Right
+		} else {
+			leftKey = &parser.LiteralExpr{Value: 1}
+			rightKey = &parser.LiteralExpr{Value: 1}
+		}
+
+		current = executor.NewHashJoinExecutor(current, rightScan, leftKey, rightKey)
+	}
+
 	// Filter operator (WHERE)
 	if stmt.Where != nil {
 		current = executor.NewFilterExecutor(current, stmt.Where)
@@ -71,7 +92,7 @@ func (p *Planner) buildSelectPlan(stmt *parser.SelectStmt, dbName string, txn *s
 		current = executor.NewProjectionExecutor(current, stmt.Items)
 	}
 
-	// Sort operator (ORDER BY)
+	// Sort operator (ORDER BY, including Vector embedding distances)
 	if len(stmt.OrderBy) > 0 {
 		current = executor.NewSortExecutor(current, stmt.OrderBy)
 	}

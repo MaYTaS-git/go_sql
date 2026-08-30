@@ -17,7 +17,7 @@ build-bench:
 	@go build -ldflags="-s -w" -o $(BENCH_BINARY).exe ./cmd/bench
 
 bench: build-bench
-	./$(BENCH_BINARY).exe -rows 25000 -concurrency 4
+	./$(BENCH_BINARY).exe -rows 1000000 -concurrency 8 -output performance.txt
 
 test:
 	@go test -v ./...

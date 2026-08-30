@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"sync/atomic"
 	"time"
+
+	"gosql/internal/catalog"
 )
 
 var (
@@ -15,19 +17,25 @@ var (
 	StartTime      = time.Now()
 )
 
-// Server exposes Prometheus-compatible metrics and health checks.
+// Server exposes Prometheus-compatible metrics, Web Dashboard, and health checks.
 type Server struct {
 	httpServer *http.Server
 	port       int
 }
 
-// NewServer creates a new telemetry server.
-func NewServer(port int) *Server {
+// NewServer creates a new telemetry server with Web UI and metrics.
+func NewServer(port int, cat *catalog.Catalog) *Server {
 	s := &Server{port: port}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	mux.HandleFunc("/metrics", s.handleMetrics)
+	mux.HandleFunc("/dashboard", HandleDashboardUI)
+	mux.HandleFunc("/ui", HandleDashboardUI)
+	mux.HandleFunc("/api/stats", HandleAPIStats)
+	if cat != nil {
+		mux.HandleFunc("/api/tables", HandleAPITables(cat))
+	}
 
 	s.httpServer = &http.Server{
 		Addr:    fmt.Sprintf(":%d", port),

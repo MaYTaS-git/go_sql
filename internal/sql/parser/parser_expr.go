@@ -58,28 +58,74 @@ func (p *Parser) parseNotExpr() (Expression, error) {
 }
 
 func (p *Parser) parseComparisonExpr() (Expression, error) {
-	left, err := p.parseAddSubExpr()
+	left, err := p.parseVectorDistExpr()
 	if err != nil {
 		return nil, err
 	}
 
+	// IS [NOT] NULL
 	if p.cur.Type == TokenKeyword && p.cur.Value == "IS" {
 		p.nextToken()
+		isNot := false
 		if p.cur.Type == TokenKeyword && p.cur.Value == "NOT" {
+			isNot = true
 			p.nextToken()
-			if p.cur.Type == TokenKeyword && p.cur.Value == "NULL" {
-				p.nextToken()
-				return &BinaryOpExpr{Left: left, Op: "IS NOT", Right: &LiteralExpr{Value: nil}}, nil
-			}
-			return nil, fmt.Errorf("expected NULL after IS NOT")
 		}
 		if p.cur.Type == TokenKeyword && p.cur.Value == "NULL" {
 			p.nextToken()
-			return &BinaryOpExpr{Left: left, Op: "IS", Right: &LiteralExpr{Value: nil}}, nil
+			return &IsNullExpr{Expr: left, Not: isNot}, nil
 		}
-		return nil, fmt.Errorf("expected NULL or NOT NULL after IS")
+		return nil, fmt.Errorf("expected NULL after IS [NOT]")
 	}
 
+	// [NOT] IN (val1, val2, ...)
+	isNot := false
+	if p.cur.Type == TokenKeyword && p.cur.Value == "NOT" {
+		isNot = true
+		p.nextToken()
+	}
+	if p.cur.Type == TokenKeyword && p.cur.Value == "IN" {
+		p.nextToken()
+		if err := p.expectSymbol("("); err != nil {
+			return nil, err
+		}
+		var vals []Expression
+		for {
+			v, err := p.ParseExpression()
+			if err != nil {
+				return nil, err
+			}
+			vals = append(vals, v)
+			if p.cur.Type == TokenSymbol && p.cur.Value == "," {
+				p.nextToken()
+				continue
+			}
+			break
+		}
+		if err := p.expectSymbol(")"); err != nil {
+			return nil, err
+		}
+		return &InExpr{Expr: left, Values: vals, Not: isNot}, nil
+	}
+
+	// [NOT] BETWEEN low AND high
+	if p.cur.Type == TokenKeyword && p.cur.Value == "BETWEEN" {
+		p.nextToken()
+		low, err := p.parseAddSubExpr()
+		if err != nil {
+			return nil, err
+		}
+		if err := p.expectKeyword("AND"); err != nil {
+			return nil, err
+		}
+		high, err := p.parseAddSubExpr()
+		if err != nil {
+			return nil, err
+		}
+		return &BetweenExpr{Expr: left, Low: low, High: high, Not: isNot}, nil
+	}
+
+	// LIKE
 	if p.cur.Type == TokenKeyword && p.cur.Value == "LIKE" {
 		p.nextToken()
 		right, err := p.parseAddSubExpr()
@@ -89,6 +135,7 @@ func (p *Parser) parseComparisonExpr() (Expression, error) {
 		return &BinaryOpExpr{Left: left, Op: "LIKE", Right: right}, nil
 	}
 
+	// Standard comparison operators (=, !=, <, <=, >, >=)
 	if p.cur.Type == TokenSymbol {
 		op := p.cur.Value
 		if op == "=" || op == "!=" || op == "<>" || op == "<" || op == "<=" || op == ">" || op == ">=" {
@@ -101,6 +148,25 @@ func (p *Parser) parseComparisonExpr() (Expression, error) {
 		}
 	}
 
+	return left, nil
+}
+
+// parseVectorDistExpr handles vector operators: <=> (cosine), <-> (L2), <#> (inner product)
+func (p *Parser) parseVectorDistExpr() (Expression, error) {
+	left, err := p.parseAddSubExpr()
+	if err != nil {
+		return nil, err
+	}
+
+	for p.cur.Type == TokenSymbol && (p.cur.Value == "<=>" || p.cur.Value == "<->" || p.cur.Value == "<#>") {
+		op := p.cur.Value
+		p.nextToken()
+		right, err := p.parseAddSubExpr()
+		if err != nil {
+			return nil, err
+		}
+		left = &BinaryOpExpr{Left: left, Op: op, Right: right}
+	}
 	return left, nil
 }
 
@@ -154,10 +220,41 @@ func (p *Parser) parsePrimaryExpr() (Expression, error) {
 		return expr, nil
 	}
 
+	// Vector literal: '[0.1, 0.2, 0.3]' or [0.1, 0.2, 0.3]
+	if p.cur.Type == TokenSymbol && p.cur.Value == "[" {
+		p.nextToken()
+		var vals []float64
+		for {
+			if p.cur.Type == TokenNumber {
+				f, err := strconv.ParseFloat(p.cur.Value, 64)
+				if err != nil {
+					return nil, err
+				}
+				vals = append(vals, f)
+				p.nextToken()
+			}
+			if p.cur.Type == TokenSymbol && p.cur.Value == "," {
+				p.nextToken()
+				continue
+			}
+			break
+		}
+		if err := p.expectSymbol("]"); err != nil {
+			return nil, err
+		}
+		return &VectorLiteralExpr{Values: vals}, nil
+	}
+
 	// Literals
 	if p.cur.Type == TokenString {
 		val := p.cur.Value
 		p.nextToken()
+		// Check if string is a vector literal format '[0.1, 0.2, 0.3]'
+		if strings.HasPrefix(val, "[") && strings.HasSuffix(val, "]") {
+			if vec, ok := parseVectorString(val); ok {
+				return &VectorLiteralExpr{Values: vec}, nil
+			}
+		}
 		return &LiteralExpr{Value: val}, nil
 	}
 	if p.cur.Type == TokenNumber {
@@ -190,10 +287,20 @@ func (p *Parser) parsePrimaryExpr() (Expression, error) {
 		}
 	}
 
-	// Function call or column identifier
+	// Function call or column identifier (supports table.column qualification)
 	if p.cur.Type == TokenIdent || p.cur.Type == TokenKeyword {
 		name := p.cur.Value
 		p.nextToken()
+
+		// Check if qualified identifier: table.column
+		if p.cur.Type == TokenSymbol && p.cur.Value == "." {
+			p.nextToken()
+			colName, err := p.expectIdent()
+			if err != nil {
+				return nil, err
+			}
+			return &ColumnRefExpr{Table: name, Name: colName}, nil
+		}
 
 		// Check if function call: name(...)
 		if p.cur.Type == TokenSymbol && p.cur.Value == "(" {
@@ -204,6 +311,20 @@ func (p *Parser) parsePrimaryExpr() (Expression, error) {
 	}
 
 	return nil, fmt.Errorf("unexpected token in expression: %s (%q)", p.cur.Value, p.cur.Value)
+}
+
+func parseVectorString(s string) ([]float64, bool) {
+	trimmed := strings.Trim(s, "[]")
+	parts := strings.Split(trimmed, ",")
+	res := make([]float64, 0, len(parts))
+	for _, p := range parts {
+		f, err := strconv.ParseFloat(strings.TrimSpace(p), 64)
+		if err != nil {
+			return nil, false
+		}
+		res = append(res, f)
+	}
+	return res, true
 }
 
 func (p *Parser) parseFuncCall(name string) (Expression, error) {

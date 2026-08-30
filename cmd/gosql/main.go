@@ -8,6 +8,7 @@ import (
 	"syscall"
 	"time"
 
+	"gosql/internal/backup"
 	"gosql/internal/catalog"
 	"gosql/internal/cli"
 	"gosql/internal/config"
@@ -20,7 +21,7 @@ import (
 )
 
 func main() {
-	// Fast Subcommand Check: ./gosql.exe cli
+	// Subcommand Check: ./gosql.exe cli
 	if len(os.Args) > 1 && (os.Args[1] == "cli" || os.Args[1] == "shell" || os.Args[1] == "psql") {
 		host := "127.0.0.1"
 		port := 5432
@@ -33,6 +34,30 @@ func main() {
 			}
 		}
 		cli.StartREPL(host, port, "postgres", "postgres", "postgres")
+		return
+	}
+
+	// Subcommand Check: ./gosql.exe dump [dbname]
+	if len(os.Args) > 1 && os.Args[1] == "dump" {
+		dbName := "postgres"
+		if len(os.Args) > 2 {
+			dbName = os.Args[2]
+		}
+		cfg, _ := config.LoadConfig("")
+		engine, err := storage.OpenEngine(cfg.DataDir, cfg.CacheSizeMB, cfg.MaxOpenFiles, false)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error opening storage: %v\n", err)
+			os.Exit(1)
+		}
+		defer engine.Close()
+
+		cat := catalog.NewCatalog()
+		_ = cat.LoadFromStorage(engine)
+
+		if err := backup.DumpDatabase(cat, engine, dbName, os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "Error dumping database: %v\n", err)
+			os.Exit(1)
+		}
 		return
 	}
 
@@ -74,10 +99,9 @@ func main() {
 		cfg.Supervised = true
 	}
 
-	// Apply configured log level
 	logger.SetLevel(logger.ParseLevel(cfg.LogLevel))
 
-	// 2. Supervisor Watchdog Mode (Configurable via config.txt or CLI)
+	// 2. Supervisor Watchdog Mode
 	if cfg.Supervised && !*isChild {
 		logger.Info("Starting GoSQL under Supervisor Watchdog (Auto-Crash-Recovery Enabled)...")
 		watchdog := supervisor.NewWatchdog(10, 30*time.Second)
@@ -115,14 +139,14 @@ func main() {
 		}
 	}
 
-	// 5. Start Telemetry Metrics Server
+	// 5. Start Telemetry & Web Dashboard Server
 	var metricsServer *telemetry.Server
 	if cfg.MetricsEnabled {
-		metricsServer = telemetry.NewServer(cfg.MetricsPort)
+		metricsServer = telemetry.NewServer(cfg.MetricsPort, cat)
 		if err := metricsServer.Start(); err != nil {
 			logger.Warn("Failed to start metrics server on :%d: %v", cfg.MetricsPort, err)
 		} else {
-			logger.Info("Telemetry & metrics active at http://localhost:%d/metrics", cfg.MetricsPort)
+			logger.Info("Telemetry & Web Dashboard active at http://localhost:%d/dashboard", cfg.MetricsPort)
 		}
 	}
 

@@ -24,6 +24,7 @@ const (
 	OIDTimestamptz OID = 1184
 	OIDNumeric     OID = 1700
 	OIDVoid        OID = 2278
+	OIDVector      OID = 16384 // Native AI Vector embedding type
 )
 
 // DataType represents the internal column data type.
@@ -40,6 +41,7 @@ const (
 	TypeString
 	TypeBytes
 	TypeTimestamp
+	TypeVector
 )
 
 // String returns human readable type name.
@@ -63,6 +65,8 @@ func (d DataType) String() string {
 		return "BYTEA"
 	case TypeTimestamp:
 		return "TIMESTAMP"
+	case TypeVector:
+		return "VECTOR"
 	default:
 		return "UNKNOWN"
 	}
@@ -89,6 +93,8 @@ func (d DataType) OID() OID {
 		return OIDBytea
 	case TypeTimestamp:
 		return OIDTimestamp
+	case TypeVector:
+		return OIDVector
 	default:
 		return OIDText
 	}
@@ -112,7 +118,7 @@ func (d DataType) TypeSize() int16 {
 	case TypeTimestamp:
 		return 8
 	default:
-		return -1 // variable length (text, bytes)
+		return -1 // variable length (text, bytes, vector)
 	}
 }
 
@@ -121,6 +127,9 @@ func ParseDataType(sqlType string) (DataType, error) {
 	upper := strings.ToUpper(strings.TrimSpace(sqlType))
 	if strings.HasPrefix(upper, "VARCHAR") || strings.HasPrefix(upper, "CHAR") || upper == "TEXT" || upper == "STRING" {
 		return TypeString, nil
+	}
+	if strings.HasPrefix(upper, "VECTOR") || upper == "FLOAT[]" {
+		return TypeVector, nil
 	}
 	switch upper {
 	case "BOOL", "BOOLEAN":

@@ -49,7 +49,7 @@ func (l *Lexer) NextToken() (Token, error) {
 	ch := l.input[l.pos]
 	start := l.pos
 
-	// Single/Double character symbols
+	// Single/Double/Triple character symbols (including vector operators <=> <-> <#>)
 	if l.isSymbol(ch) {
 		return l.scanSymbol()
 	}
@@ -101,7 +101,7 @@ func (l *Lexer) skipWhitespace() {
 }
 
 func (l *Lexer) isSymbol(ch rune) bool {
-	return strings.ContainsRune("(),;.*+-/%<>=!:", ch)
+	return strings.ContainsRune("(),;.*+-/%<>=!:[#]", ch)
 }
 
 func (l *Lexer) scanSymbol() (Token, error) {
@@ -109,7 +109,16 @@ func (l *Lexer) scanSymbol() (Token, error) {
 	ch := l.input[l.pos]
 	l.pos++
 
-	// Multi-char symbols: !=, <=, >=, <>
+	// 3-char symbols: <=>, <->, <#> (Vector Distance Operators)
+	if l.pos+1 < len(l.input) {
+		three := string([]rune{ch, l.input[l.pos], l.input[l.pos+1]})
+		if three == "<=>" || three == "<->" || three == "<#>" {
+			l.pos += 2
+			return Token{Type: TokenSymbol, Value: three, Pos: start}, nil
+		}
+	}
+
+	// 2-char symbols: !=, <=, >=, <>, ::
 	if l.pos < len(l.input) {
 		next := l.input[l.pos]
 		two := string([]rune{ch, next})
@@ -219,6 +228,11 @@ var keywords = map[string]bool{
 	"PRIMARY": true, "KEY": true, "NULL": true, "TRUE": true, "FALSE": true,
 	"IS": true, "LIKE": true, "BEGIN": true, "COMMIT": true, "ROLLBACK": true,
 	"START": true, "TRANSACTION": true, "SHOW": true, "IF": true, "EXISTS": true,
+	"JOIN": true, "INNER": true, "LEFT": true, "RIGHT": true, "FULL": true,
+	"OUTER": true, "ON": true, "CROSS": true, "INDEX": true, "ALTER": true,
+	"ADD": true, "COLUMN": true, "IN": true, "BETWEEN": true, "UNIQUE": true,
+	"SAVEPOINT": true, "RELEASE": true, "TO": true, "VECTOR": true,
+	"MIN": true, "MAX": true, "AVG": true, "SUM": true, "COUNT": true,
 }
 
 func isKeyword(s string) bool {

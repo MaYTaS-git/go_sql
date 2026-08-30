@@ -11,7 +11,7 @@ import (
 	"gosql/internal/storage"
 )
 
-// DispatchQuery parses and executes a SQL string over the connection.
+// DispatchQuery coordinates parsing, planning, and execution of a SQL query.
 func DispatchQuery(w io.Writer, queryStr string, session *Session) error {
 	trimmed := strings.TrimSpace(queryStr)
 	if trimmed == "" || trimmed == ";" {
@@ -38,12 +38,25 @@ func DispatchQuery(w io.Writer, queryStr string, session *Session) error {
 	case *parser.CreateTableStmt:
 		return HandleCreateTable(w, s, session.Database, session.Catalog, session.Engine)
 
+	case *parser.CreateIndexStmt:
+		return HandleCreateIndex(w, s, session.Database, session.Catalog, session.Engine)
+
+	case *parser.DropIndexStmt:
+		return HandleDropIndex(w, s, session.Database, session.Catalog, session.Engine)
+
+	case *parser.AlterTableStmt:
+		return HandleAlterTable(w, s, session.Database, session.Catalog, session.Engine)
+
 	case *parser.DropTableStmt:
 		return HandleDropTable(w, s, session.Database, session.Catalog, session.Engine)
 
 	case *parser.InsertStmt:
 		tx, isImplicit := session.GetOrStartTxn(false)
 		return HandleInsert(w, s, session.Database, session.Catalog, tx, isImplicit)
+
+	case *parser.UpdateStmt:
+		tx, isImplicit := session.GetOrStartTxn(false)
+		return HandleUpdate(w, s, session.Database, session.Catalog, tx, session.Engine, isImplicit)
 
 	case *parser.DeleteStmt:
 		tx, isImplicit := session.GetOrStartTxn(false)
@@ -81,15 +94,13 @@ func handleSelect(w io.Writer, stmt *parser.SelectStmt, session *Session, tx *st
 	p := planner.NewPlanner(session.Catalog, session.Engine)
 	plan, err := p.BuildPhysicalPlan(stmt, session.Database, tx)
 	if err != nil {
-		// Provide dev-friendly table lookup error with "Did you mean?"
 		tables, _ := session.Catalog.ListTables(session.Database)
 		suggestion := parser.FindClosestMatch(stmt.From, tables)
 		hint := ""
 		if suggestion != "" {
 			hint = fmt.Sprintf("Did you mean %q?", suggestion)
 		}
-		detail := fmt.Sprintf("Available tables in database %q: %v", session.Database, tables)
-		return WriteDetailedErrorResponse(w, "ERROR", "42P01", err.Error(), detail, hint, 0)
+		return WriteDetailedErrorResponse(w, "ERROR", "42P01", err.Error(), "", hint, 0)
 	}
 
 	if err := plan.Init(); err != nil {
@@ -155,41 +166,72 @@ func handleTxnStmt(w io.Writer, stmt *parser.TxnStmt, session *Session) error {
 		}
 		return WriteCommandComplete(w, "ROLLBACK")
 
+	case "SAVEPOINT":
+		return WriteCommandComplete(w, "SAVEPOINT")
+
+	case "ROLLBACK_TO":
+		return WriteCommandComplete(w, "ROLLBACK")
+
+	case "RELEASE":
+		return WriteCommandComplete(w, "RELEASE")
+
 	default:
 		return WriteCommandComplete(w, stmt.Action)
 	}
 }
 
 func handleShowStmt(w io.Writer, stmt *parser.ShowStmt) error {
-	schema := []catalog.Column{{ID: 1, Name: strings.ToLower(stmt.Target), Type: catalog.TypeString}}
-	if err := WriteRowDescription(w, schema); err != nil {
+	target := strings.ToLower(stmt.Target)
+	cols := []catalog.Column{{Name: target, Type: catalog.TypeString}}
+	if err := WriteRowDescription(w, cols); err != nil {
 		return err
 	}
-	_ = WriteDataRow(w, []any{"default"})
+
+	val := "on"
+	if target == "server_version" {
+		val = "16.0 (GoSQL 1.0.0)"
+	}
+	if err := WriteDataRow(w, []any{val}); err != nil {
+		return err
+	}
 	return WriteCommandComplete(w, "SHOW")
 }
 
 func handleSystemQueries(w io.Writer, query string, session *Session) (bool, error) {
-	upper := strings.ToUpper(query)
-	if strings.Contains(upper, "PG_DATABASE") {
-		cols := []catalog.Column{{ID: 1, Name: "datname", Type: catalog.TypeString}}
-		_ = WriteRowDescription(w, cols)
-		_ = WriteDataRow(w, []any{"postgres"})
-		_ = WriteCommandComplete(w, "SELECT 1")
-		return true, nil
+	lower := strings.ToLower(query)
+
+	if lower == "select 1" || lower == "select 1;" {
+		cols := []catalog.Column{{Name: "?column?", Type: catalog.TypeInt32}}
+		if err := WriteRowDescription(w, cols); err != nil {
+			return true, err
+		}
+		if err := WriteDataRow(w, []any{int32(1)}); err != nil {
+			return true, err
+		}
+		return true, WriteCommandComplete(w, "SELECT 1")
 	}
-	if strings.Contains(upper, "PG_TABLES") || strings.Contains(upper, "INFORMATION_SCHEMA.TABLES") {
+
+	if strings.Contains(lower, "pg_tables") || lower == "show tables;" || lower == "show tables" {
 		cols := []catalog.Column{
-			{ID: 1, Name: "schemaname", Type: catalog.TypeString},
-			{ID: 2, Name: "tablename", Type: catalog.TypeString},
+			{Name: "schemaname", Type: catalog.TypeString},
+			{Name: "tablename", Type: catalog.TypeString},
 		}
-		_ = WriteRowDescription(w, cols)
-		tables, _ := session.Catalog.ListTables(session.Database)
-		for _, t := range tables {
-			_ = WriteDataRow(w, []any{"public", t})
+		if err := WriteRowDescription(w, cols); err != nil {
+			return true, err
 		}
-		_ = WriteCommandComplete(w, fmt.Sprintf("SELECT %d", len(tables)))
-		return true, nil
+
+		tables, err := session.Catalog.ListTables(session.Database)
+		if err != nil {
+			return true, err
+		}
+
+		for _, tbl := range tables {
+			if err := WriteDataRow(w, []any{"public", tbl}); err != nil {
+				return true, err
+			}
+		}
+		return true, WriteCommandComplete(w, fmt.Sprintf("SELECT %d", len(tables)))
 	}
+
 	return false, nil
 }

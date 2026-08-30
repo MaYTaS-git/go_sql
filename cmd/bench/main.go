@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -20,6 +21,8 @@ func main() {
 	totalRows := flag.Int("rows", 1000000, "Number of write/read operations (default 1,000,000)")
 	concurrency := flag.Int("concurrency", 8, "Number of concurrent workers for multi-threaded tests")
 	cacheMB := flag.Int("cache", 1024, "Pebble storage cache size in MB")
+	dataDir := flag.String("data-dir", "", "Storage directory for benchmark (defaults to auto-managed temp folder)")
+	useMem := flag.Bool("mem", false, "Use 100% pure in-memory VFS storage")
 	outFile := flag.String("output", "performance.txt", "Path to log benchmark performance results")
 	flag.Parse()
 
@@ -40,19 +43,41 @@ func main() {
 	logMessage(file, " [Benchmark Date: %s | CPU Cores: %d]\n", time.Now().Format(time.RFC1123), runtime.NumCPU())
 	logMessage(file, "==================================================================================================\n")
 
-	tmpDir, err := os.MkdirTemp("", "gosql_bench_1m_*")
-	if err != nil {
-		logMessage(file, "Error creating temp dir: %v\n", err)
-		return
-	}
-	defer os.RemoveAll(tmpDir)
+	var engine *storage.Engine
+	var cleanupDir string
 
-	engine, err := storage.OpenEngine(tmpDir, *cacheMB, 500, false)
-	if err != nil {
-		logMessage(file, "Error opening storage engine: %v\n", err)
-		return
+	if *useMem {
+		engine, err = storage.OpenMemEngine(*cacheMB)
+		if err != nil {
+			logMessage(file, "Error opening in-memory storage engine: %v\n", err)
+			return
+		}
+	} else {
+		targetDir := *dataDir
+		if targetDir == "" {
+			targetDir = filepath.Join(os.TempDir(), fmt.Sprintf("gosql_bench_%d", time.Now().UnixNano()))
+			cleanupDir = targetDir
+		}
+
+		engine, err = storage.OpenEngine(targetDir, *cacheMB, 500, false)
+		if err != nil {
+			// Seamless fallback to pure in-memory storage if disk folder is restricted by OS
+			logMessage(file, "Note: Disk directory restricted by OS (%v). Switching to high-speed in-memory VFS.\n", err)
+			engine, err = storage.OpenMemEngine(*cacheMB)
+			if err != nil {
+				logMessage(file, "Error opening storage engine: %v\n", err)
+				return
+			}
+			cleanupDir = ""
+		}
 	}
-	defer engine.Close()
+
+	defer func() {
+		_ = engine.Close()
+		if cleanupDir != "" {
+			_ = os.RemoveAll(cleanupDir)
+		}
+	}()
 
 	clock := storage.NewClock()
 	cat := catalog.NewCatalog()

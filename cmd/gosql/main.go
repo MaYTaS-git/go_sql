@@ -3,16 +3,19 @@ package main
 import (
 	"flag"
 	"fmt"
-	"log"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"gosql/internal/catalog"
 	"gosql/internal/config"
+	"gosql/internal/console"
 	"gosql/internal/pgwire"
 	"gosql/internal/storage"
+	"gosql/internal/supervisor"
 	"gosql/internal/telemetry"
+	"gosql/pkg/logger"
 )
 
 func main() {
@@ -20,7 +23,10 @@ func main() {
 	port := flag.Int("port", 0, "Server port (overrides config)")
 	host := flag.String("host", "", "Server host (overrides config)")
 	dataDir := flag.String("data-dir", "", "Storage data directory (overrides config)")
+	logLevel := flag.String("log-level", "", "Logging level: debug, info, warn, error")
 	showVersion := flag.Bool("version", false, "Print version information and exit")
+	supervised := flag.Bool("supervised", false, "Enable supervisor watchdog with automatic crash recovery")
+	isChild := flag.Bool("child", false, "Internal child process marker for supervisor")
 	flag.Parse()
 
 	if *showVersion {
@@ -31,13 +37,8 @@ func main() {
 	// 1. Load Configuration (Auto-detect if omitted, or use defaults)
 	cfg, err := config.LoadConfig(*configPath)
 	if err != nil {
-		log.Fatalf("[FATAL] Failed to load configuration: %v", err)
-	}
-
-	if cfg.LoadedFromFile != "" {
-		log.Printf("[INFO] Loaded configuration from %s", cfg.LoadedFromFile)
-	} else {
-		log.Println("[INFO] No configuration file specified or found. Running with built-in defaults.")
+		logger.Error("Failed to load configuration: %v", err)
+		os.Exit(1)
 	}
 
 	if *port > 0 {
@@ -49,44 +50,81 @@ func main() {
 	if *dataDir != "" {
 		cfg.DataDir = *dataDir
 	}
+	if *logLevel != "" {
+		cfg.LogLevel = *logLevel
+	}
+	if *supervised {
+		cfg.Supervised = true
+	}
+
+	// Apply configured log level
+	logger.SetLevel(logger.ParseLevel(cfg.LogLevel))
+
+	// 2. Supervisor Watchdog Mode (Configurable via config.txt or CLI)
+	if cfg.Supervised && !*isChild {
+		logger.Info("Starting GoSQL under Supervisor Watchdog (Auto-Crash-Recovery Enabled)...")
+		watchdog := supervisor.NewWatchdog(10, 30*time.Second)
+		watchdog.Supervise()
+		return
+	}
+
+	if cfg.LoadedFromFile != "" {
+		logger.Info("Loaded configuration from %s", cfg.LoadedFromFile)
+	} else {
+		logger.Info("No configuration file specified or found. Running with built-in defaults.")
+	}
 
 	telemetry.PrintBanner(cfg.Host, cfg.Port, cfg.DataDir)
 
-	// 2. Initialize LSM Storage Engine
-	log.Printf("[INFO] Initializing Pebble storage engine at %s...", cfg.DataDir)
+	// 3. Initialize LSM Storage Engine
+	logger.Info("Initializing Pebble storage engine at %s...", cfg.DataDir)
 	engine, err := storage.OpenEngine(cfg.DataDir, cfg.CacheSizeMB, cfg.MaxOpenFiles, cfg.SyncWAL)
 	if err != nil {
-		log.Fatalf("[FATAL] Failed to open storage engine: %v", err)
+		logger.Error("Failed to open storage engine: %v", err)
+		os.Exit(1)
 	}
 	defer engine.Close()
 
 	clock := storage.NewClock()
 	cat := catalog.NewCatalog()
 
-	// 3. Start Telemetry Metrics Server
+	// 4. Auto-Recover Table Metadata from Storage
+	if err := cat.LoadFromStorage(engine); err != nil {
+		logger.Warn("Failed to restore catalog metadata: %v", err)
+	} else {
+		tables, _ := cat.ListTables("postgres")
+		if len(tables) > 0 {
+			logger.Info("Restored %d tables from storage: %v", len(tables), tables)
+		}
+	}
+
+	// 5. Start Telemetry Metrics Server
 	var metricsServer *telemetry.Server
 	if cfg.MetricsEnabled {
 		metricsServer = telemetry.NewServer(cfg.MetricsPort)
 		if err := metricsServer.Start(); err != nil {
-			log.Printf("[WARN] Failed to start metrics server on :%d: %v", cfg.MetricsPort, err)
+			logger.Warn("Failed to start metrics server on :%d: %v", cfg.MetricsPort, err)
 		} else {
-			log.Printf("[INFO] Telemetry & metrics active at http://localhost:%d/metrics", cfg.MetricsPort)
+			logger.Info("Telemetry & metrics active at http://localhost:%d/metrics", cfg.MetricsPort)
 		}
 	}
 
-	// 4. Start PostgreSQL Wire Protocol Server
+	// 6. Start PostgreSQL Wire Protocol Server
 	pgServer := pgwire.NewServer(cfg, cat, engine, clock)
 	if err := pgServer.Start(); err != nil {
-		log.Fatalf("[FATAL] Failed to start PostgreSQL wire listener: %v", err)
+		logger.Error("Failed to start PostgreSQL wire listener: %v", err)
+		os.Exit(1)
 	}
-	log.Printf("[INFO] GoSQL PostgreSQL Wire Server listening on %s:%d (auth: %s)", cfg.Host, cfg.Port, cfg.AuthMethod)
+	logger.Info("GoSQL PostgreSQL Wire Server listening on %s:%d (auth: %s)", cfg.Host, cfg.Port, cfg.AuthMethod)
 
-	// 5. Wait for Termination Signal (Graceful Shutdown)
+	// 7. Start Interactive Terminal Console Shortcut Listener
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	console.StartInteractiveConsole(cfg, cat, engine, sigCh)
 
+	// 8. Wait for Termination Signal (Graceful Shutdown)
 	sig := <-sigCh
-	log.Printf("[INFO] Received shutdown signal (%s). Commencing graceful teardown...", sig)
+	logger.Info("Received shutdown signal (%s). Commencing graceful teardown...", sig)
 
 	_ = pgServer.Stop()
 	if metricsServer != nil {
@@ -94,5 +132,5 @@ func main() {
 	}
 	_ = engine.Close()
 
-	log.Println("[INFO] GoSQL database engine stopped cleanly.")
+	logger.Info("GoSQL database engine stopped cleanly.")
 }

@@ -23,17 +23,23 @@ func DispatchQuery(w io.Writer, queryStr string, session *Session) error {
 		return err
 	}
 
-	stmt, err := parser.ParseSQL(trimmed)
-	if err != nil {
-		return WriteErrorResponse(w, "ERROR", "42601", fmt.Sprintf("syntax error: %v", err))
+	// Check LRU AST statement plan cache
+	stmt, ok := planner.GlobalPlanCache.Get(trimmed)
+	if !ok {
+		var err error
+		stmt, err = parser.ParseSQL(trimmed)
+		if err != nil {
+			return handleSyntaxError(w, trimmed, err)
+		}
+		planner.GlobalPlanCache.Put(trimmed, stmt)
 	}
 
 	switch s := stmt.(type) {
 	case *parser.CreateTableStmt:
-		return HandleCreateTable(w, s, session.Database, session.Catalog)
+		return HandleCreateTable(w, s, session.Database, session.Catalog, session.Engine)
 
 	case *parser.DropTableStmt:
-		return HandleDropTable(w, s, session.Database, session.Catalog)
+		return HandleDropTable(w, s, session.Database, session.Catalog, session.Engine)
 
 	case *parser.InsertStmt:
 		tx, isImplicit := session.GetOrStartTxn(false)
@@ -65,11 +71,25 @@ func DispatchQuery(w io.Writer, queryStr string, session *Session) error {
 	}
 }
 
+func handleSyntaxError(w io.Writer, query string, err error) error {
+	msg := fmt.Sprintf("syntax error: %v", err)
+	hint := "Check SQL syntax near token, or inspect documentation for valid SQL commands."
+	return WriteDetailedErrorResponse(w, "ERROR", "42601", msg, "", hint, 0)
+}
+
 func handleSelect(w io.Writer, stmt *parser.SelectStmt, session *Session, tx *storage.Txn) error {
 	p := planner.NewPlanner(session.Catalog, session.Engine)
 	plan, err := p.BuildPhysicalPlan(stmt, session.Database, tx)
 	if err != nil {
-		return WriteErrorResponse(w, "ERROR", "42P01", err.Error())
+		// Provide dev-friendly table lookup error with "Did you mean?"
+		tables, _ := session.Catalog.ListTables(session.Database)
+		suggestion := parser.FindClosestMatch(stmt.From, tables)
+		hint := ""
+		if suggestion != "" {
+			hint = fmt.Sprintf("Did you mean %q?", suggestion)
+		}
+		detail := fmt.Sprintf("Available tables in database %q: %v", session.Database, tables)
+		return WriteDetailedErrorResponse(w, "ERROR", "42P01", err.Error(), detail, hint, 0)
 	}
 
 	if err := plan.Init(); err != nil {

@@ -11,8 +11,8 @@ import (
 	"gosql/internal/storage"
 )
 
-// HandleCreateTable processes CREATE TABLE statements.
-func HandleCreateTable(w io.Writer, stmt *parser.CreateTableStmt, dbName string, cat *catalog.Catalog) error {
+// HandleCreateTable processes CREATE TABLE statements and persists schema metadata.
+func HandleCreateTable(w io.Writer, stmt *parser.CreateTableStmt, dbName string, cat *catalog.Catalog, engine *storage.Engine) error {
 	var cols []catalog.Column
 	var pkCols []uint32
 
@@ -47,16 +47,23 @@ func HandleCreateTable(w io.Writer, stmt *parser.CreateTableStmt, dbName string,
 		return err
 	}
 
+	if engine != nil {
+		_ = cat.SaveToStorage(engine)
+	}
+
 	return WriteCommandComplete(w, "CREATE TABLE")
 }
 
-// HandleDropTable processes DROP TABLE statements.
-func HandleDropTable(w io.Writer, stmt *parser.DropTableStmt, dbName string, cat *catalog.Catalog) error {
+// HandleDropTable processes DROP TABLE statements and updates catalog storage.
+func HandleDropTable(w io.Writer, stmt *parser.DropTableStmt, dbName string, cat *catalog.Catalog, engine *storage.Engine) error {
 	if err := cat.DropTable(dbName, stmt.TableName); err != nil {
 		if stmt.IfExists && strings.Contains(err.Error(), "does not exist") {
 			return WriteCommandComplete(w, "DROP TABLE")
 		}
 		return err
+	}
+	if engine != nil {
+		_ = cat.SaveToStorage(engine)
 	}
 	return WriteCommandComplete(w, "DROP TABLE")
 }

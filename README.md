@@ -8,7 +8,9 @@
 
 - **PostgreSQL Wire Compatibility (`pgwire` v3):** Works seamlessly with unmodified PostgreSQL tools, clients, and ORMs including `psql`, `DBeaver`, `pgx`, Prisma, Django, Hibernate, and GORM.
 - **Zero-Dependency Single Binary:** Compiled with `CGO_ENABLED=0`, producing a standalone `.exe` / ELF executable with no external runtime dependencies.
-- **LSM-Tree Storage Engine:** Powered by CockroachDB's Pebble LSM engine for write-heavy workloads, memtables, and fast range scans.
+- **Supervisor Watchdog Auto-Restart:** Built-in process supervisor (`--supervised`) that automatically recovers and restarts the database within milliseconds on crashes, logging crash traces to `crash.log`.
+- **Developer-Friendly Actionable Diagnostics:** Rich error responses with source code snippets, caret pointers (`^^^`), and Levenshtein typo suggestions (*"Did you mean ...?"*).
+- **LSM-Tree Storage Engine & Auto-Recovery:** Powered by CockroachDB's Pebble LSM engine for write-heavy workloads, memtables, fast range scans, and automatic catalog schema recovery across restarts.
 - **Vectorized Execution Engine:** Processes columnar batches (1024-row chunk vectors) with SIMD-friendly column batches and `sync.Pool` memory recycling.
 - **ACID Transactions & MVCC:** Monotonic snapshot isolation (SI) for concurrent reads and writes without coarse table-level locks.
 - **Production & Dev Ready:** Configurable sync modes, TLS support, authentication mechanisms (`trust`, `password`, `md5`), and Prometheus telemetry (`/metrics`, `/healthz`).

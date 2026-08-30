@@ -11,6 +11,8 @@ import (
 	"gosql/internal/catalog"
 	"gosql/internal/config"
 	"gosql/internal/storage"
+	"gosql/internal/telemetry"
+	"gosql/pkg/logger"
 )
 
 // Session encapsulates connection context and transaction state.
@@ -35,7 +37,11 @@ func (s *Session) GetOrStartTxn(readOnly bool) (*storage.Txn, bool) {
 
 // HandleConnection executes the PostgreSQL connection handshake and request loop.
 func HandleConnection(conn net.Conn, cat *catalog.Catalog, engine *storage.Engine, clock *storage.Clock, cfg *config.Config) {
-	defer conn.Close()
+	telemetry.ActiveSessions.Add(1)
+	defer func() {
+		telemetry.ActiveSessions.Add(-1)
+		_ = conn.Close()
+	}()
 
 	reader := bufio.NewReader(conn)
 	writer := bufio.NewWriter(conn)
@@ -83,8 +89,11 @@ func HandleConnection(conn net.Conn, cat *catalog.Catalog, engine *storage.Engin
 	// 2. Authentication
 	if err := Authenticate(reader, flushWriter, user, cfg); err != nil {
 		_ = flushWriter.flush()
+		logger.Warn("Failed authentication attempt for user %q from %s", user, conn.RemoteAddr())
 		return
 	}
+
+	logger.Debug("Client connected: user=%s, db=%s, addr=%s", user, dbName, conn.RemoteAddr())
 
 	// 3. Post-Auth Parameters & ReadyForQuery
 	_ = WriteParameterStatus(flushWriter, "server_version", "16.0")
@@ -111,6 +120,7 @@ func HandleConnection(conn net.Conn, cat *catalog.Catalog, engine *storage.Engin
 		switch msgType {
 		case TypeQuery:
 			queryStr := string(bytes.TrimRight(payload, "\x00"))
+			telemetry.TotalQueries.Add(1)
 			_ = DispatchQuery(flushWriter, queryStr, session)
 			status := byte(TxStatusIdle)
 			if session.InTxn {
@@ -120,7 +130,6 @@ func HandleConnection(conn net.Conn, cat *catalog.Catalog, engine *storage.Engin
 			_ = flushWriter.flush()
 
 		case TypeParse:
-			// Extended query protocol support: Parse
 			_ = WriteParseComplete(flushWriter)
 			_ = flushWriter.flush()
 
@@ -141,6 +150,7 @@ func HandleConnection(conn net.Conn, cat *catalog.Catalog, engine *storage.Engin
 			_ = flushWriter.flush()
 
 		case TypeTerminate:
+			logger.Debug("Client disconnected: %s", conn.RemoteAddr())
 			return
 
 		default:

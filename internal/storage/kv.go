@@ -7,8 +7,20 @@ import (
 	"sync"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/cockroachdb/pebble/bloom"
+	"gosql/pkg/logger"
 	"gosql/pkg/util"
 )
+
+type pebbleLogger struct{}
+
+func (l *pebbleLogger) Infof(format string, args ...any) {
+	logger.Debug("Pebble: "+format, args...)
+}
+
+func (l *pebbleLogger) Fatalf(format string, args ...any) {
+	logger.Error("Pebble Fatal: "+format, args...)
+}
 
 // Engine wraps the Pebble LSM storage engine.
 type Engine struct {
@@ -19,7 +31,7 @@ type Engine struct {
 	closed  bool
 }
 
-// OpenEngine initializes a new Pebble storage instance.
+// OpenEngine initializes a new Pebble storage instance with tuned performance options.
 func OpenEngine(dataDir string, cacheSizeMB int, maxOpenFiles int, syncWAL bool) (*Engine, error) {
 	cleanDir := filepath.Clean(dataDir)
 	if abs, err := filepath.Abs(cleanDir); err == nil {
@@ -32,10 +44,21 @@ func OpenEngine(dataDir string, cacheSizeMB int, maxOpenFiles int, syncWAL bool)
 
 	cache := pebble.NewCache(int64(cacheSizeMB) * 1024 * 1024)
 	opts := &pebble.Options{
-		Cache:        cache,
-		MaxOpenFiles: maxOpenFiles,
+		Cache:                       cache,
+		MaxOpenFiles:                maxOpenFiles,
+		MemTableSize:                64 << 20, // 64MB memtables for high write throughput
+		MemTableStopWritesThreshold: 8,
+		L0CompactionFileThreshold:   4,
+		L0StopWritesThreshold:       12,
+		Logger:                      &pebbleLogger{},
 	}
 	opts.EnsureDefaults()
+
+	// Apply 10-bit Bloom Filters across LSM levels to accelerate point reads
+	for i := range opts.Levels {
+		opts.Levels[i].FilterPolicy = bloom.FilterPolicy(10)
+		opts.Levels[i].BlockSize = 32 << 10 // 32 KB blocks
+	}
 
 	db, err := pebble.Open(cleanDir, opts)
 	if err != nil {

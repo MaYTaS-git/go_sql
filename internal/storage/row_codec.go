@@ -71,77 +71,95 @@ func EncodeRowPayload(values []any) []byte {
 	return buf
 }
 
-// DecodeRowPayload unpacks column values from a binary row payload.
+// DecodeRowPayload unpacks column values from a binary row payload into a newly allocated slice.
 func DecodeRowPayload(data []byte) ([]any, error) {
-	if len(data) == 0 {
+	if len(data) == 0 || (len(data) == 1 && data[0] == TagTombstone) {
 		return nil, nil
-	}
-	if len(data) == 1 && data[0] == TagTombstone {
-		return nil, nil // Tombstone (deleted row)
 	}
 	if len(data) < 2 {
 		return nil, fmt.Errorf("row payload too short")
 	}
 
 	colCount := int(binary.BigEndian.Uint16(data[:2]))
-	pos := 2
 	vals := make([]any, colCount)
+	if err := DecodeRowPayloadInto(data, vals); err != nil {
+		return nil, err
+	}
+	return vals, nil
+}
 
-	for i := 0; i < colCount; i++ {
+// DecodeRowPayloadInto unpacks column values directly into a destination buffer without allocating a slice.
+func DecodeRowPayloadInto(data []byte, dest []any) error {
+	if len(data) == 0 || (len(data) == 1 && data[0] == TagTombstone) {
+		return nil
+	}
+	if len(data) < 2 {
+		return fmt.Errorf("row payload too short")
+	}
+
+	colCount := int(binary.BigEndian.Uint16(data[:2]))
+	pos := 2
+
+	limit := colCount
+	if len(dest) < limit {
+		limit = len(dest)
+	}
+
+	for i := 0; i < limit; i++ {
 		if pos >= len(data) {
-			return nil, fmt.Errorf("unexpected end of row data at column %d", i)
+			return fmt.Errorf("unexpected end of row data at column %d", i)
 		}
 		tag := data[pos]
 		pos++
 
 		switch tag {
 		case TagNull:
-			vals[i] = nil
+			dest[i] = nil
 		case TagBoolFalse:
-			vals[i] = false
+			dest[i] = false
 		case TagBoolTrue:
-			vals[i] = true
+			dest[i] = true
 		case TagInt64:
 			if pos+8 > len(data) {
-				return nil, fmt.Errorf("truncated int64 in row payload")
+				return fmt.Errorf("truncated int64 in row payload")
 			}
 			u := binary.BigEndian.Uint64(data[pos : pos+8])
-			vals[i] = int64(u)
+			dest[i] = int64(u)
 			pos += 8
 		case TagFloat64:
 			if pos+8 > len(data) {
-				return nil, fmt.Errorf("truncated float64 in row payload")
+				return fmt.Errorf("truncated float64 in row payload")
 			}
 			u := binary.BigEndian.Uint64(data[pos : pos+8])
-			vals[i] = math.Float64frombits(u)
+			dest[i] = math.Float64frombits(u)
 			pos += 8
 		case TagString:
 			if pos+4 > len(data) {
-				return nil, fmt.Errorf("truncated string length in row payload")
+				return fmt.Errorf("truncated string length in row payload")
 			}
 			strLen := int(binary.BigEndian.Uint32(data[pos : pos+4]))
 			pos += 4
 			if pos+strLen > len(data) {
-				return nil, fmt.Errorf("truncated string data in row payload")
+				return fmt.Errorf("truncated string data in row payload")
 			}
-			vals[i] = string(data[pos : pos+strLen])
+			dest[i] = string(data[pos : pos+strLen])
 			pos += strLen
 		case TagBytes:
 			if pos+4 > len(data) {
-				return nil, fmt.Errorf("truncated bytes length in row payload")
+				return fmt.Errorf("truncated bytes length in row payload")
 			}
 			byteLen := int(binary.BigEndian.Uint32(data[pos : pos+4]))
 			pos += 4
 			if pos+byteLen > len(data) {
-				return nil, fmt.Errorf("truncated bytes data in row payload")
+				return fmt.Errorf("truncated bytes data in row payload")
 			}
 			b := make([]byte, byteLen)
 			copy(b, data[pos:pos+byteLen])
-			vals[i] = b
+			dest[i] = b
 			pos += byteLen
 		default:
-			return nil, fmt.Errorf("unknown value tag: %d", tag)
+			return fmt.Errorf("unknown value tag: %d", tag)
 		}
 	}
-	return vals, nil
+	return nil
 }

@@ -18,6 +18,7 @@ type ScanExecutor struct {
 	chunk     *BatchChunk
 	exhausted bool
 	lastPK    []byte
+	rowBuf    []any
 }
 
 // NewScanExecutor creates a new vectorized table scanner.
@@ -27,6 +28,7 @@ func NewScanExecutor(table *catalog.Table, txn *storage.Txn, engine *storage.Eng
 		txn:    txn,
 		engine: engine,
 		schema: table.Columns,
+		rowBuf: make([]any, len(table.Columns)),
 	}
 }
 
@@ -90,9 +92,8 @@ func (s *ScanExecutor) Next() (*BatchChunk, error) {
 			s.lastPK = bytes.Clone(pk)
 
 			if !(len(val) == 1 && val[0] == storage.TagTombstone) {
-				decoded, err := storage.DecodeRowPayload(val)
-				if err == nil && len(decoded) > 0 {
-					s.chunk.AppendRow(decoded)
+				if err := storage.DecodeRowPayloadInto(val, s.rowBuf); err == nil {
+					s.chunk.AppendRow(s.rowBuf)
 				}
 			}
 		}

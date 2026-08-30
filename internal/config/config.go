@@ -30,6 +30,13 @@ type Config struct {
 	TLSCertFile       string        `json:"tls_cert_file"`
 	TLSKeyFile        string        `json:"tls_key_file"`
 
+	// Supervisor Watchdog Auto-Restart
+	Supervised bool `json:"supervised"`
+
+	// Logging (debug, info, warn, error)
+	LogLevel    string `json:"log_level"`
+	SlowQueryMs int    `json:"slow_query_ms"`
+
 	// Storage engine settings
 	DataDir      string `json:"data_dir"`
 	CacheSizeMB  int    `json:"cache_size_mb"`
@@ -57,6 +64,9 @@ func DefaultConfig() *Config {
 		MaxConnections:    1000,
 		ConnectionTimeout: 30 * time.Second,
 		TLSEnabled:        false,
+		Supervised:        false,
+		LogLevel:          "info",
+		SlowQueryMs:       100,
 		DataDir:           "./data",
 		CacheSizeMB:       512,
 		MaxOpenFiles:      500,
@@ -77,8 +87,6 @@ var defaultSearchPaths = []string{
 }
 
 // LoadConfig loads configuration with automatic detection fallback.
-// If explicitPath is provided, it must exist. If explicitPath is empty, it searches default candidate files.
-// If no candidate is found, it cleanly returns the default configuration.
 func LoadConfig(explicitPath string) (*Config, error) {
 	cfg := DefaultConfig()
 
@@ -151,6 +159,14 @@ func applySetting(cfg *Config, key, val string) {
 		if mc, err := strconv.Atoi(val); err == nil {
 			cfg.MaxConnections = mc
 		}
+	case "supervised", "supervisor", "auto_restart":
+		cfg.Supervised = strings.ToLower(val) == "true" || val == "1" || strings.ToLower(val) == "yes"
+	case "log_level":
+		cfg.LogLevel = strings.ToLower(val)
+	case "slow_query_ms":
+		if sq, err := strconv.Atoi(val); err == nil {
+			cfg.SlowQueryMs = sq
+		}
 	case "data_dir":
 		cfg.DataDir = val
 	case "cache_size_mb":
@@ -188,6 +204,12 @@ func applyEnvOverrides(cfg *Config) {
 		if p, err := strconv.Atoi(port); err == nil {
 			cfg.Port = p
 		}
+	}
+	if supervised := os.Getenv("GOSQL_SUPERVISED"); supervised != "" {
+		cfg.Supervised = strings.ToLower(supervised) == "true" || supervised == "1"
+	}
+	if logLevel := os.Getenv("GOSQL_LOG_LEVEL"); logLevel != "" {
+		cfg.LogLevel = strings.ToLower(logLevel)
 	}
 	if dataDir := os.Getenv("GOSQL_DATA_DIR"); dataDir != "" {
 		cfg.DataDir = dataDir

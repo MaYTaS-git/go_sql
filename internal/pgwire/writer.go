@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"strconv"
 
 	"gosql/internal/catalog"
 	"gosql/pkg/util"
@@ -75,7 +76,6 @@ func WriteRowDescription(w io.Writer, cols []catalog.Column) error {
 	defer util.PutBuffer(buf)
 
 	buf.WriteByte(TypeRowDescription)
-	// Placeholder for length
 	var lenPlaceholder [4]byte
 	buf.Write(lenPlaceholder[:])
 
@@ -103,7 +103,7 @@ func WriteRowDescription(w io.Writer, cols []catalog.Column) error {
 	return err
 }
 
-// WriteDataRow writes a single DataRow ('D') frame.
+// WriteDataRow writes a single DataRow ('D') frame with zero-allocation serialization.
 func WriteDataRow(w io.Writer, vals []any) error {
 	buf := util.GetBuffer()
 	defer util.PutBuffer(buf)
@@ -116,6 +116,8 @@ func WriteDataRow(w io.Writer, vals []any) error {
 	binary.BigEndian.PutUint16(numCols[:], uint16(len(vals)))
 	buf.Write(numCols[:])
 
+	var tmpBuf [64]byte
+
 	for _, v := range vals {
 		if v == nil {
 			var nullLen [4]byte
@@ -124,8 +126,29 @@ func WriteDataRow(w io.Writer, vals []any) error {
 			continue
 		}
 
-		strVal := fmt.Sprintf("%v", v)
-		valBytes := util.StringToBytes(strVal)
+		var valBytes []byte
+		switch val := v.(type) {
+		case string:
+			valBytes = util.StringToBytes(val)
+		case []byte:
+			valBytes = val
+		case int64:
+			valBytes = strconv.AppendInt(tmpBuf[:0], val, 10)
+		case int:
+			valBytes = strconv.AppendInt(tmpBuf[:0], int64(val), 10)
+		case int32:
+			valBytes = strconv.AppendInt(tmpBuf[:0], int64(val), 10)
+		case float64:
+			valBytes = strconv.AppendFloat(tmpBuf[:0], val, 'f', -1, 64)
+		case bool:
+			if val {
+				valBytes = []byte{'t'}
+			} else {
+				valBytes = []byte{'f'}
+			}
+		default:
+			valBytes = util.StringToBytes(fmt.Sprintf("%v", v))
+		}
 
 		var lenB [4]byte
 		binary.BigEndian.PutUint32(lenB[:], uint32(len(valBytes)))
@@ -156,8 +179,13 @@ func WriteCommandComplete(w io.Writer, tag string) error {
 	return err
 }
 
-// WriteErrorResponse writes ErrorResponse ('E') with SQLSTATE code.
+// WriteErrorResponse writes basic ErrorResponse ('E') with SQLSTATE code.
 func WriteErrorResponse(w io.Writer, severity, code, message string) error {
+	return WriteDetailedErrorResponse(w, severity, code, message, "", "", 0)
+}
+
+// WriteDetailedErrorResponse writes rich ErrorResponse ('E') with Hint, Detail, and Position.
+func WriteDetailedErrorResponse(w io.Writer, severity, code, message, detail, hint string, position int) error {
 	buf := util.GetBuffer()
 	defer util.PutBuffer(buf)
 
@@ -170,7 +198,7 @@ func WriteErrorResponse(w io.Writer, severity, code, message string) error {
 	buf.WriteString(severity)
 	buf.WriteByte(0)
 
-	// 'C' - Code
+	// 'C' - SQLSTATE Code
 	buf.WriteByte('C')
 	buf.WriteString(code)
 	buf.WriteByte(0)
@@ -179,6 +207,27 @@ func WriteErrorResponse(w io.Writer, severity, code, message string) error {
 	buf.WriteByte('M')
 	buf.WriteString(message)
 	buf.WriteByte(0)
+
+	// 'D' - Detail (if present)
+	if detail != "" {
+		buf.WriteByte('D')
+		buf.WriteString(detail)
+		buf.WriteByte(0)
+	}
+
+	// 'H' - Hint / "Did you mean?"
+	if hint != "" {
+		buf.WriteByte('H')
+		buf.WriteString(hint)
+		buf.WriteByte(0)
+	}
+
+	// 'P' - Statement Position (if > 0)
+	if position > 0 {
+		buf.WriteByte('P')
+		buf.WriteString(strconv.Itoa(position))
+		buf.WriteByte(0)
+	}
 
 	// Terminator
 	buf.WriteByte(0)

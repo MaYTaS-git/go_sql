@@ -7,6 +7,13 @@ host = 0.0.0.0
 port = 5432
 max_connections = 1000
 
+# Supervisor Auto-Restart Watchdog (auto-restarts on crash)
+supervised = false
+
+# Logging Level (debug, info, warn, error)
+log_level = info
+slow_query_ms = 100
+
 # Storage Engine (Pebble LSM-Tree)
 data_dir = ./data
 cache_size_mb = 512

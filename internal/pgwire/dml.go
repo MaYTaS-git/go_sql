@@ -8,6 +8,7 @@ import (
 	"gosql/internal/catalog"
 	"gosql/internal/sql/executor"
 	"gosql/internal/sql/parser"
+	"gosql/internal/sql/planner"
 	"gosql/internal/storage"
 )
 
@@ -204,6 +205,45 @@ func HandleUpdate(w io.Writer, stmt *parser.UpdateStmt, dbName string, cat *cata
 		return err
 	}
 
+	// Fast-path: O(1) Point Update by Primary Key
+	if pkBytes := planner.ExtractSinglePKBytes(table, stmt.Where); pkBytes != nil {
+		rowBuf, err := tx.GetRow(table.ID, pkBytes)
+		if err != nil {
+			return err
+		}
+		if rowBuf != nil {
+			updatedRow := make([]any, len(rowBuf))
+			copy(updatedRow, rowBuf)
+
+			for _, assign := range stmt.Assignments {
+				col, colIdx, ok := table.GetColumn(assign.Column)
+				if !ok {
+					return fmt.Errorf("column %q does not exist in table %q", assign.Column, table.Name)
+				}
+				newVal, err := executor.EvalRow(assign.Value, table.Columns, rowBuf)
+				if err != nil {
+					return err
+				}
+				_ = col
+				updatedRow[colIdx] = newVal
+			}
+
+			if err := tx.PutRow(table.ID, pkBytes, updatedRow); err != nil {
+				return err
+			}
+			if isImplicitTxn {
+				if err := tx.Commit(); err != nil {
+					return err
+				}
+			}
+			return WriteCommandComplete(w, "UPDATE 1")
+		}
+		if isImplicitTxn {
+			_ = tx.Commit()
+		}
+		return WriteCommandComplete(w, "UPDATE 0")
+	}
+
 	scan := executor.NewScanExecutor(table, tx, engine)
 	var exec executor.Executor = scan
 	if stmt.Where != nil {
@@ -271,6 +311,29 @@ func HandleDelete(w io.Writer, stmt *parser.DeleteStmt, dbName string, cat *cata
 	table, err := cat.GetTable(dbName, stmt.TableName)
 	if err != nil {
 		return err
+	}
+
+	// Fast-path: O(1) Point Delete by Primary Key
+	if pkBytes := planner.ExtractSinglePKBytes(table, stmt.Where); pkBytes != nil {
+		rowBuf, err := tx.GetRow(table.ID, pkBytes)
+		if err != nil {
+			return err
+		}
+		if rowBuf != nil {
+			if err := tx.DeleteRow(table.ID, pkBytes); err != nil {
+				return err
+			}
+			if isImplicitTxn {
+				if err := tx.Commit(); err != nil {
+					return err
+				}
+			}
+			return WriteCommandComplete(w, "DELETE 1")
+		}
+		if isImplicitTxn {
+			_ = tx.Commit()
+		}
+		return WriteCommandComplete(w, "DELETE 0")
 	}
 
 	scan := executor.NewScanExecutor(table, tx, engine)

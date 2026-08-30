@@ -25,6 +25,10 @@ OPTIONS*
 coverage.txt
 coverage.html
 scratch/
+test_pg_client.go
+test_pg_client.exe
+test_pg_*.go
+pgtest/
 
 # Go environment and dependency cache
 vendor/

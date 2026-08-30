@@ -88,13 +88,7 @@ func (tx *Txn) GetRow(tableID uint32, pkBytes []byte) ([]any, error) {
 		UpperBound: append(bytes.Clone(prefix), 0xFF),
 	}
 
-	var iter *pebble.Iterator
-	var err error
-	if tx.batch != nil {
-		iter, err = tx.batch.NewIter(iterOpts)
-	} else {
-		iter, err = tx.engine.NewIter(iterOpts)
-	}
+	iter, err := tx.engine.NewIter(iterOpts)
 	if err != nil {
 		return nil, err
 	}

@@ -47,32 +47,43 @@ func (p *Planner) buildSelectPlan(stmt *parser.SelectStmt, dbName string, txn *s
 		return nil, err
 	}
 
-	var current executor.Executor = executor.NewScanExecutor(table, txn, p.engine)
+	var current executor.Executor
 
-	// Process JOIN clauses (INNER / LEFT JOIN)
-	for _, join := range stmt.Joins {
-		jTable, err := p.catalog.GetTable(dbName, join.Table)
-		if err != nil {
-			return nil, err
+	// Fast-path: O(1) Point lookup by Primary Key
+	if len(stmt.Joins) == 0 && stmt.Where != nil {
+		if pkBytes := ExtractSinglePKBytes(table, stmt.Where); pkBytes != nil {
+			current = executor.NewPointGetExecutor(table, txn, pkBytes)
 		}
-		rightScan := executor.NewScanExecutor(jTable, txn, p.engine)
-
-		// Extract equi-join keys from ON clause
-		var leftKey, rightKey parser.Expression
-		if binOp, ok := join.On.(*parser.BinaryOpExpr); ok && (binOp.Op == "=" || binOp.Op == "==") {
-			leftKey = binOp.Left
-			rightKey = binOp.Right
-		} else {
-			leftKey = &parser.LiteralExpr{Value: 1}
-			rightKey = &parser.LiteralExpr{Value: 1}
-		}
-
-		current = executor.NewHashJoinExecutor(current, rightScan, leftKey, rightKey)
 	}
 
-	// Filter operator (WHERE)
-	if stmt.Where != nil {
-		current = executor.NewFilterExecutor(current, stmt.Where)
+	if current == nil {
+		current = executor.NewScanExecutor(table, txn, p.engine)
+
+		// Process JOIN clauses (INNER / LEFT JOIN)
+		for _, join := range stmt.Joins {
+			jTable, err := p.catalog.GetTable(dbName, join.Table)
+			if err != nil {
+				return nil, err
+			}
+			rightScan := executor.NewScanExecutor(jTable, txn, p.engine)
+
+			// Extract equi-join keys from ON clause
+			var leftKey, rightKey parser.Expression
+			if binOp, ok := join.On.(*parser.BinaryOpExpr); ok && (binOp.Op == "=" || binOp.Op == "==") {
+				leftKey = binOp.Left
+				rightKey = binOp.Right
+			} else {
+				leftKey = &parser.LiteralExpr{Value: 1}
+				rightKey = &parser.LiteralExpr{Value: 1}
+			}
+
+			current = executor.NewHashJoinExecutor(current, rightScan, leftKey, rightKey)
+		}
+
+		// Filter operator (WHERE)
+		if stmt.Where != nil {
+			current = executor.NewFilterExecutor(current, stmt.Where)
+		}
 	}
 
 	// Check if aggregation needed (GROUP BY or aggregate function in select list)
@@ -121,6 +132,80 @@ func (p *Planner) buildSelectPlan(stmt *parser.SelectStmt, dbName string, txn *s
 	}
 
 	return current, nil
+}
+
+// ExtractSinglePKBytes inspects an expression to see if it specifies an equality predicate on the primary key.
+func ExtractSinglePKBytes(table *catalog.Table, expr parser.Expression) []byte {
+	if len(table.PrimaryKey) != 1 || expr == nil {
+		return nil
+	}
+	pkColID := table.PrimaryKey[0]
+	var pkCol *catalog.Column
+	for i := range table.Columns {
+		if table.Columns[i].ID == pkColID {
+			pkCol = &table.Columns[i]
+			break
+		}
+	}
+	if pkCol == nil {
+		return nil
+	}
+
+	binOp, ok := expr.(*parser.BinaryOpExpr)
+	if !ok || (binOp.Op != "=" && binOp.Op != "==") {
+		return nil
+	}
+
+	var colRef *parser.ColumnRefExpr
+	var lit *parser.LiteralExpr
+
+	if c, ok := binOp.Left.(*parser.ColumnRefExpr); ok {
+		if l, ok := binOp.Right.(*parser.LiteralExpr); ok {
+			colRef = c
+			lit = l
+		}
+	} else if c, ok := binOp.Right.(*parser.ColumnRefExpr); ok {
+		if l, ok := binOp.Left.(*parser.LiteralExpr); ok {
+			colRef = c
+			lit = l
+		}
+	}
+
+	if colRef == nil || lit == nil {
+		return nil
+	}
+
+	if !strings.EqualFold(colRef.Name, pkCol.Name) {
+		return nil
+	}
+
+	switch pkCol.Type {
+	case catalog.TypeInt64, catalog.TypeInt32:
+		var n int64
+		switch v := lit.Value.(type) {
+		case int64:
+			n = v
+		case int:
+			n = int64(v)
+		case float64:
+			n = int64(v)
+		default:
+			return nil
+		}
+		return storage.EncodeInt64(nil, n)
+
+	case catalog.TypeString:
+		if s, ok := lit.Value.(string); ok {
+			return storage.EncodeString(nil, s)
+		}
+
+	case catalog.TypeBytes:
+		if b, ok := lit.Value.([]byte); ok {
+			return storage.EncodeString(nil, string(b))
+		}
+	}
+
+	return nil
 }
 
 // SystemFunctionResult evaluates standard PostgreSQL system information functions.

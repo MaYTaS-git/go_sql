@@ -6,6 +6,9 @@
 
 ## 📑 Table of Contents
 - [Key Features](#key-features)
+- [Usage & Drop-In Integration Guide](#usage--drop-in-integration-guide)
+  - [Connection URL & Credentials](#connection-url--credentials)
+  - [Quick Code Snippets Across Languages](#quick-code-snippets-across-languages)
 - [Quick Start](#quick-start)
 - [Command-Line Reference & Flags](#command-line-reference--flags)
   - [1. `gosql.exe` (Server & Multi-Tool)](#1-gosqlexe-server--multi-tool)
@@ -34,6 +37,101 @@
 - **Developer-Friendly Actionable Diagnostics:** Rich error pointers (`^^^`) and Levenshtein typo suggestions (*"Did you mean ...?"*).
 - **Embedded Developer Web Dashboard:** Single-page dark-mode web console served on `http://localhost:9090/dashboard`.
 - **Hot Online Backup (`gosql dump`):** Stream live table schemas and rows to standard SQL without taking the database offline.
+
+---
+
+## 🚀 Usage & Drop-In Integration Guide
+
+GoSQL is designed as a **100% drop-in replacement for PostgreSQL**. Developers do **not** need to install PostgreSQL or import GoSQL packages into their application code. Simply run `gosql.exe` and point your application's database connection string to GoSQL.
+
+### Connection URL & Credentials
+
+Use the standard PostgreSQL connection URI in your application or `.env` file:
+
+```text
+postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable
+```
+
+| Parameter | Default Value | Description |
+| :--- | :--- | :--- |
+| **Host** | `127.0.0.1` (or `localhost`) | Server hostname or IP address |
+| **Port** | `5432` | Standard PostgreSQL TCP listener port |
+| **Username** | `postgres` | Default administrator username |
+| **Password** | `postgres` | Default password (ignored in `trust` auth mode) |
+| **Database** | `postgres` | Default initial database |
+| **SSL Mode** | `disable` | Standard unencrypted local TCP socket |
+
+---
+
+### Quick Code Snippets Across Languages
+
+#### 1. Go (`database/sql`, `pgx`, or `GORM`)
+```go
+import (
+    "database/sql"
+    _ "github.com/jackc/pgx/v5/stdlib"
+)
+
+func main() {
+    dsn := "postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable"
+    db, err := sql.Open("pgx", dsn)
+    if err != nil {
+        panic(err)
+    }
+    defer db.Close()
+    
+    // Use standard SQL as normal
+    _, _ = db.Exec("CREATE TABLE IF NOT EXISTS users (id INT PRIMARY KEY, name VARCHAR);")
+}
+```
+
+#### 2. Node.js / TypeScript (`pg`, `Prisma`, `TypeORM`, `Drizzle`)
+```env
+# .env file
+DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable"
+```
+```typescript
+import { Client } from 'pg';
+
+const client = new Client({
+  connectionString: 'postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable',
+});
+await client.connect();
+const res = await client.query('SELECT 1;');
+```
+
+#### 3. Python (`psycopg2`, `SQLAlchemy`, `Django`, `FastAPI`)
+```python
+import psycopg2
+
+conn = psycopg2.connect("postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable")
+cur = conn.cursor()
+cur.execute("SELECT 1;")
+print(cur.fetchall())
+```
+
+#### 4. Java / Kotlin (Spring Boot / JDBC / Hibernate)
+```properties
+# application.properties
+spring.datasource.url=jdbc:postgresql://127.0.0.1:5432/postgres?sslmode=disable
+spring.datasource.username=postgres
+spring.datasource.password=postgres
+spring.datasource.driver-class-name=org.postgresql.Driver
+```
+
+#### 5. Rust (`sqlx` / `tokio-postgres`)
+```env
+# .env file
+DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable"
+```
+
+#### 6. Database GUI Clients & CLI Tools
+- **psql CLI:**
+  ```powershell
+  psql "postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable"
+  ```
+- **DBeaver / TablePlus / DataGrip / pgAdmin:**
+  - **Host:** `127.0.0.1` | **Port:** `5432` | **Database:** `postgres` | **User:** `postgres` | **SSL:** `Disabled`
 
 ---
 

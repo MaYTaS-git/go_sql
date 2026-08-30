@@ -1,0 +1,51 @@
+# Binaries and executables
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+bin/
+dist/
+/gosql
+/gosql.exe
+
+# Database runtime storage directories & LSM SSTables/WAL
+data/
+data_*/
+*.db
+*.wal
+*.sst
+MANIFEST*
+OPTIONS*
+
+# Test artifacts and coverage reports
+*.test
+*.out
+*.prof
+coverage.txt
+coverage.html
+scratch/
+
+# Go environment and dependency cache
+vendor/
+
+# Temporary and log files
+*.tmp
+*.log
+
+# IDE & Editor files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Secrets and local environment overrides
+*.pem
+*.key
+*.crt
+.env
+.env.local
+performance.txt

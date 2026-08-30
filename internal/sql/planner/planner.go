@@ -1,0 +1,115 @@
+package planner
+
+import (
+	"fmt"
+	"strings"
+
+	"gosql/internal/catalog"
+	"gosql/internal/sql/executor"
+	"gosql/internal/sql/parser"
+	"gosql/internal/storage"
+)
+
+// Planner converts parsed AST statements into physical execution operator pipelines.
+type Planner struct {
+	catalog *catalog.Catalog
+	engine  *storage.Engine
+}
+
+// NewPlanner creates a new Planner instance.
+func NewPlanner(cat *catalog.Catalog, engine *storage.Engine) *Planner {
+	return &Planner{
+		catalog: cat,
+		engine:  engine,
+	}
+}
+
+// BuildPhysicalPlan converts an AST statement into an executable physical operator tree.
+func (p *Planner) BuildPhysicalPlan(stmt parser.Statement, dbName string, txn *storage.Txn) (executor.Executor, error) {
+	switch s := stmt.(type) {
+	case *parser.SelectStmt:
+		return p.buildSelectPlan(s, dbName, txn)
+	default:
+		return nil, fmt.Errorf("unsupported statement for plan building: %T", stmt)
+	}
+}
+
+func (p *Planner) buildSelectPlan(stmt *parser.SelectStmt, dbName string, txn *storage.Txn) (executor.Executor, error) {
+	// Dual/Scalar select (no FROM clause e.g. SELECT 1+1, version())
+	if stmt.From == "" {
+		dummySchema := []catalog.Column{{ID: 1, Name: "dummy", Type: catalog.TypeInt64}}
+		base := executor.NewValuesExecutor(dummySchema, [][]any{{int64(1)}})
+		return executor.NewProjectionExecutor(base, stmt.Items), nil
+	}
+
+	table, err := p.catalog.GetTable(dbName, stmt.From)
+	if err != nil {
+		return nil, err
+	}
+
+	var current executor.Executor = executor.NewScanExecutor(table, txn, p.engine)
+
+	// Filter operator (WHERE)
+	if stmt.Where != nil {
+		current = executor.NewFilterExecutor(current, stmt.Where)
+	}
+
+	// Check if aggregation needed (GROUP BY or aggregate function in select list)
+	hasAgg := len(stmt.GroupBy) > 0
+	if !hasAgg {
+		for _, item := range stmt.Items {
+			if _, ok := item.Expr.(*parser.FuncCallExpr); ok {
+				hasAgg = true
+				break
+			}
+		}
+	}
+
+	if hasAgg {
+		current = executor.NewAggregateExecutor(current, stmt.GroupBy, stmt.Items)
+	} else {
+		current = executor.NewProjectionExecutor(current, stmt.Items)
+	}
+
+	// Sort operator (ORDER BY)
+	if len(stmt.OrderBy) > 0 {
+		current = executor.NewSortExecutor(current, stmt.OrderBy)
+	}
+
+	// Limit and Offset operator
+	var limitVal int64 = -1
+	var offsetVal int64 = 0
+
+	if stmt.Limit != nil {
+		if lit, ok := stmt.Limit.(*parser.LiteralExpr); ok {
+			if n, ok := lit.Value.(int64); ok {
+				limitVal = n
+			}
+		}
+	}
+	if stmt.Offset != nil {
+		if lit, ok := stmt.Offset.(*parser.LiteralExpr); ok {
+			if n, ok := lit.Value.(int64); ok {
+				offsetVal = n
+			}
+		}
+	}
+
+	if limitVal >= 0 || offsetVal > 0 {
+		current = executor.NewLimitExecutor(current, limitVal, offsetVal)
+	}
+
+	return current, nil
+}
+
+// SystemFunctionResult evaluates standard PostgreSQL system information functions.
+func SystemFunctionResult(fnName string) (any, bool) {
+	switch strings.ToLower(fnName) {
+	case "version":
+		return "PostgreSQL 16.0 (GoSQL High-Performance Engine 1.0.0)", true
+	case "current_schema", "current_database":
+		return "public", true
+	default:
+		return nil, false
+	}
+}

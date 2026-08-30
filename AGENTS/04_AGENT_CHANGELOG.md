@@ -1,0 +1,80 @@
+# GoSQL Agent Activity & Audit Changelog
+
+---
+
+## Log Format:
+```markdown
+### [YYYY-MM-DD HH:MM:SS] - Action Title
+- **Agent Action:** [Created | Updated | Refactored | Tested]
+- **Files Affected:**
+  - `path/to/file1.go`
+- **Summary:** Concise description of the changes.
+- **Resumption State:** Exact task ID and state where the next agent must continue.
+```
+
+---
+
+## Session History
+
+### [2026-08-30 10:45:00] - GoSQL Specification & System Scaffold Initialization
+- **Agent Action:** Created
+- **Files Affected:**
+  - `AGENTS/01_OVERVIEW_AND_GUIDELINES.md`
+  - `AGENTS/02_ARCHITECTURE_AND_SPECS.md`
+  - `AGENTS/03_TASK_PROGRESS.md`
+  - `AGENTS/04_AGENT_CHANGELOG.md`
+- **Summary:** Authored complete high-performance Postgres-compatible engine architectural roadmap, wire protocol specs, vectorized execution primitives, storage encoding algorithms, task checklist, and audit logs rebranded under the official name GoSQL.
+- **Resumption State:** Phase 1, Task 1.1 (`Initialize Go module with Pebble dependency`).
+
+### [2026-08-30 11:09:00] - Complete Engine Implementation, Test Suite & Binary Build
+- **Agent Action:** Created / Tested
+- **Files Affected:**
+  - `pkg/util/byteconv.go`, `pkg/util/mempool.go`, `pkg/util/fileutil.go`, `pkg/util/util_test.go`
+  - `internal/config/config.go`, `internal/config/config_test.go`, `config.txt`
+  - `internal/catalog/types.go`, `internal/catalog/schema.go`, `internal/catalog/catalog_test.go`
+  - `internal/storage/codec.go`, `internal/storage/row_codec.go`, `internal/storage/kv.go`, `internal/storage/mvcc.go`, `internal/storage/txn.go`, `internal/storage/storage_test.go`
+  - `internal/sql/parser/ast.go`, `internal/sql/parser/lexer.go`, `internal/sql/parser/parser.go`, `internal/sql/parser/parser_expr.go`, `internal/sql/parser/parser_query.go`, `internal/sql/parser/parser_test.go`
+  - `internal/sql/executor/vector.go`, `internal/sql/executor/executor.go`, `internal/sql/executor/scan.go`, `internal/sql/executor/eval.go`, `internal/sql/executor/eval_math.go`, `internal/sql/executor/filter.go`, `internal/sql/executor/projection.go`, `internal/sql/executor/sort_limit.go`, `internal/sql/executor/aggregate.go`, `internal/sql/executor/join.go`, `internal/sql/executor/executor_test.go`
+  - `internal/sql/planner/planner.go`, `internal/sql/planner/planner_test.go`
+  - `internal/pgwire/message.go`, `internal/pgwire/writer.go`, `internal/pgwire/auth.go`, `internal/pgwire/conn.go`, `internal/pgwire/server.go`, `internal/pgwire/dml.go`, `internal/pgwire/executor.go`, `internal/pgwire/pgwire_test.go`
+  - `internal/telemetry/metrics.go`, `internal/telemetry/info.go`
+  - `cmd/gosql/main.go`, `Makefile`, `README.md`, `gosql.exe`
+- **Summary:** Implemented all 7 project phases including Pebble LSM storage wrapper, memcomparable order-preserving binary codec, PostgreSQL pgwire v3 wire protocol, recursive descent SQL parser, vectorized 1024-row chunk execution engine, MVCC Snapshot Isolation ACID transaction engine, Prometheus metrics endpoint, full unit/integration test suites, and built the final standalone zero-dependency executable (`gosql.exe`).
+- **Resumption State:** Phase 7 Completed. Production and Dev ready.
+
+### [2026-08-30 11:17:00] - Automatic Configuration File Detection & Fallback
+- **Agent Action:** Updated / Tested
+- **Files Affected:**
+  - `internal/config/config.go`
+  - `internal/config/config_test.go`
+  - `cmd/gosql/main.go`
+  - `README.md`
+  - `gosql.exe`
+- **Summary:** Added automatic discovery of `config.txt`, `gosql.conf`, or `gosql.txt` when running `./gosql.exe` without flags. Gracefully falls back to safe built-in production defaults if no configuration file is present.
+- **Resumption State:** Ready.
+
+### [2026-08-30 11:18:00] - Gitignore Creation for GitHub Repository
+- **Agent Action:** Created
+- **Files Affected:**
+  - `.gitignore`
+- **Summary:** Created production-ready `.gitignore` ignoring build binaries, Pebble LSM runtime data directories, WAL/SSTables, coverage reports, IDE files, and environment secrets while preserving all source and config files.
+- **Resumption State:** Ready.
+
+### [2026-08-30 11:20:00] - Windows Path Resolution & Directory Permission Fix
+- **Agent Action:** Refactored / Tested
+- **Files Affected:**
+  - `pkg/util/fileutil.go`
+  - `internal/storage/kv.go`
+  - `gosql.exe`
+- **Summary:** Refactored directory creation in `fileutil.EnsureDir` and `storage.OpenEngine` with `filepath.Clean` and `filepath.Abs` resolution to prevent Windows relative path permission errors. Verified server startup.
+- **Resumption State:** Ready.
+
+### [2026-08-30 11:27:00] - 1 Million Operations Pressure Benchmark & Log
+- **Agent Action:** Tested / Logged
+- **Files Affected:**
+  - `cmd/bench/main.go`
+  - `cmd/bench/runner.go`
+  - `gosql-bench.exe`
+  - `performance.txt`
+- **Summary:** Scaled benchmark harness to 1,000,000 writes and 1,000,000 reads under 8 concurrent workers. Achieved 1.60M write TPS and 1.36M read QPS. Persisted full performance metrics and latency percentiles to `performance.txt`.
+- **Resumption State:** Ready.

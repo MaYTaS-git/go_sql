@@ -1,0 +1,137 @@
+package executor
+
+import (
+	"fmt"
+	"strings"
+)
+
+func toFloat64(v any) (float64, bool) {
+	switch n := v.(type) {
+	case int:
+		return float64(n), true
+	case int32:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case float32:
+		return float64(n), true
+	case float64:
+		return n, true
+	default:
+		return 0, false
+	}
+}
+
+func compareValues(a, b any) int {
+	if a == nil && b == nil {
+		return 0
+	}
+	if a == nil {
+		return -1
+	}
+	if b == nil {
+		return 1
+	}
+
+	fa, okA := toFloat64(a)
+	fb, okB := toFloat64(b)
+	if okA && okB {
+		if fa < fb {
+			return -1
+		} else if fa > fb {
+			return 1
+		}
+		return 0
+	}
+
+	sa := fmt.Sprintf("%v", a)
+	sb := fmt.Sprintf("%v", b)
+	return strings.Compare(sa, sb)
+}
+
+func addValues(a, b any) (any, error) {
+	if a == nil || b == nil {
+		return nil, nil
+	}
+	ia, okIa := a.(int64)
+	ib, okIb := b.(int64)
+	if okIa && okIb {
+		return ia + ib, nil
+	}
+
+	fa, okFa := toFloat64(a)
+	fb, okFb := toFloat64(b)
+	if okFa && okFb {
+		return fa + fb, nil
+	}
+
+	return nil, fmt.Errorf("cannot add %T and %T", a, b)
+}
+
+func subValues(a, b any) (any, error) {
+	if a == nil || b == nil {
+		return nil, nil
+	}
+	ia, okIa := a.(int64)
+	ib, okIb := b.(int64)
+	if okIa && okIb {
+		return ia - ib, nil
+	}
+
+	fa, okFa := toFloat64(a)
+	fb, okFb := toFloat64(b)
+	if okFa && okFb {
+		return fa - fb, nil
+	}
+
+	return nil, fmt.Errorf("cannot subtract %T and %T", a, b)
+}
+
+func mulValues(a, b any) (any, error) {
+	if a == nil || b == nil {
+		return nil, nil
+	}
+	ia, okIa := a.(int64)
+	ib, okIb := b.(int64)
+	if okIa && okIb {
+		return ia * ib, nil
+	}
+
+	fa, okFa := toFloat64(a)
+	fb, okFb := toFloat64(b)
+	if okFa && okFb {
+		return fa * fb, nil
+	}
+
+	return nil, fmt.Errorf("cannot multiply %T and %T", a, b)
+}
+
+func divValues(a, b any) (any, error) {
+	if a == nil || b == nil {
+		return nil, nil
+	}
+	fa, okFa := toFloat64(a)
+	fb, okFb := toFloat64(b)
+	if okFa && okFb {
+		if fb == 0 {
+			return nil, fmt.Errorf("division by zero")
+		}
+		return fa / fb, nil
+	}
+
+	return nil, fmt.Errorf("cannot divide %T and %T", a, b)
+}
+
+func negate(v any) (any, error) {
+	if v == nil {
+		return nil, nil
+	}
+	switch val := v.(type) {
+	case int64:
+		return -val, nil
+	case float64:
+		return -val, nil
+	default:
+		return nil, fmt.Errorf("cannot negate %T", v)
+	}
+}

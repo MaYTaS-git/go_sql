@@ -48,8 +48,8 @@ func (f *FilterExecutor) Next() (*BatchChunk, error) {
 			return chunk, nil
 		}
 
-		// Fast-Path: Zero-box SIMD vector kernel
-		if f.vectorKernel != nil {
+		// Fast-Path: Zero-alloc compiled vector kernel when child chunk is dense
+		if f.vectorKernel != nil && !chunk.HasSel {
 			selCount := f.vectorKernel.EvalVector(chunk, chunk.SelVector[:])
 			if selCount == 0 {
 				continue
@@ -59,9 +59,10 @@ func (f *FilterExecutor) Next() (*BatchChunk, error) {
 			return chunk, nil
 		}
 
-		// Fallback: Scalar expression evaluator
+		// Scalar evaluator preserving pre-existing SelVector
 		schema := f.child.Schema()
 		selCount := 0
+		var tmpSel [DefaultBatchSize]uint16
 
 		for i := 0; i < chunk.Length; i++ {
 			chunk.GetRow(i, f.rowBuf)
@@ -71,7 +72,11 @@ func (f *FilterExecutor) Next() (*BatchChunk, error) {
 			}
 			b, ok := toBool(res)
 			if ok && b {
-				chunk.SelVector[selCount] = uint16(i)
+				if chunk.HasSel {
+					tmpSel[selCount] = chunk.SelVector[i]
+				} else {
+					tmpSel[selCount] = uint16(i)
+				}
 				selCount++
 			}
 		}
@@ -80,6 +85,7 @@ func (f *FilterExecutor) Next() (*BatchChunk, error) {
 			continue
 		}
 
+		copy(chunk.SelVector[:selCount], tmpSel[:selCount])
 		chunk.Length = selCount
 		chunk.HasSel = true
 		return chunk, nil

@@ -2,7 +2,6 @@ package pgwire
 
 import (
 	"encoding/binary"
-	"fmt"
 	"io"
 	"strconv"
 
@@ -44,7 +43,6 @@ func WriteParameterStatus(w io.Writer, name, value string) error {
 	buf.WriteByte(0)
 	buf.WriteString(value)
 	buf.WriteByte(0)
-
 	_, err := w.Write(buf.Bytes())
 	return err
 }
@@ -70,8 +68,53 @@ func WriteReadyForQuery(w io.Writer, status byte) error {
 	return err
 }
 
-// WriteRowDescription writes RowDescription ('T') with column metadata.
+// WriteParseComplete writes ParseComplete ('1').
+func WriteParseComplete(w io.Writer) error { return writeFixed5(w, TypeParseComplete) }
+
+// WriteBindComplete writes BindComplete ('2').
+func WriteBindComplete(w io.Writer) error { return writeFixed5(w, TypeBindComplete) }
+
+// WriteCloseComplete writes CloseComplete ('3').
+func WriteCloseComplete(w io.Writer) error { return writeFixed5(w, TypeCloseComplete) }
+
+// WriteNoData writes NoData ('n').
+func WriteNoData(w io.Writer) error { return writeFixed5(w, TypeNoData) }
+
+// WritePortalSuspended writes PortalSuspended ('s').
+func WritePortalSuspended(w io.Writer) error { return writeFixed5(w, TypePortalSuspended) }
+
+// WriteEmptyQueryResponse writes EmptyQueryResponse ('I').
+func WriteEmptyQueryResponse(w io.Writer) error { return writeFixed5(w, TypeEmptyQuery) }
+
+func writeFixed5(w io.Writer, msgType byte) error {
+	var buf [5]byte
+	buf[0] = msgType
+	binary.BigEndian.PutUint32(buf[1:5], 4)
+	_, err := w.Write(buf[:])
+	return err
+}
+
+// WriteParameterDescription writes ParameterDescription ('t') with parameter OIDs.
+func WriteParameterDescription(w io.Writer, oids []uint32) error {
+	totalLen := 4 + 2 + len(oids)*4
+	buf := make([]byte, 1+totalLen)
+	buf[0] = TypeParamDesc
+	binary.BigEndian.PutUint32(buf[1:5], uint32(totalLen))
+	binary.BigEndian.PutUint16(buf[5:7], uint16(len(oids)))
+	for i, oid := range oids {
+		binary.BigEndian.PutUint32(buf[7+i*4:11+i*4], oid)
+	}
+	_, err := w.Write(buf)
+	return err
+}
+
+// WriteRowDescription writes RowDescription ('T') with text format (0) for all columns.
 func WriteRowDescription(w io.Writer, cols []catalog.Column) error {
+	return WriteRowDescriptionFormats(w, cols, nil)
+}
+
+// WriteRowDescriptionFormats writes RowDescription ('T') with optional per-column format codes.
+func WriteRowDescriptionFormats(w io.Writer, cols []catalog.Column, formats []int16) error {
 	buf := util.GetBuffer()
 	defer util.PutBuffer(buf)
 
@@ -83,77 +126,25 @@ func WriteRowDescription(w io.Writer, cols []catalog.Column) error {
 	binary.BigEndian.PutUint16(numCols[:], uint16(len(cols)))
 	buf.Write(numCols[:])
 
-	for _, col := range cols {
+	for i, col := range cols {
 		buf.WriteString(col.Name)
 		buf.WriteByte(0)
 
+		var fmtCode int16
+		if len(formats) == 1 {
+			fmtCode = formats[0]
+		} else if i < len(formats) {
+			fmtCode = formats[i]
+		}
+
 		var fieldBuf [18]byte
-		binary.BigEndian.PutUint32(fieldBuf[0:4], 0) // table OID
+		binary.BigEndian.PutUint32(fieldBuf[0:4], 0)
 		binary.BigEndian.PutUint16(fieldBuf[4:6], uint16(col.ID))
 		binary.BigEndian.PutUint32(fieldBuf[6:10], uint32(col.Type.OID()))
 		binary.BigEndian.PutUint16(fieldBuf[10:12], uint16(col.Type.TypeSize()))
-		binary.BigEndian.PutUint32(fieldBuf[12:16], 0xFFFFFFFF) // type modifier
-		binary.BigEndian.PutUint16(fieldBuf[16:18], 0)          // format code (text=0)
+		binary.BigEndian.PutUint32(fieldBuf[12:16], 0xFFFFFFFF)
+		binary.BigEndian.PutUint16(fieldBuf[16:18], uint16(fmtCode))
 		buf.Write(fieldBuf[:])
-	}
-
-	data := buf.Bytes()
-	binary.BigEndian.PutUint32(data[1:5], uint32(len(data)-1))
-	_, err := w.Write(data)
-	return err
-}
-
-// WriteDataRow writes a single DataRow ('D') frame with zero-allocation serialization.
-func WriteDataRow(w io.Writer, vals []any) error {
-	buf := util.GetBuffer()
-	defer util.PutBuffer(buf)
-
-	buf.WriteByte(TypeDataRow)
-	var lenPlaceholder [4]byte
-	buf.Write(lenPlaceholder[:])
-
-	var numCols [2]byte
-	binary.BigEndian.PutUint16(numCols[:], uint16(len(vals)))
-	buf.Write(numCols[:])
-
-	var tmpBuf [64]byte
-
-	for _, v := range vals {
-		if v == nil {
-			var nullLen [4]byte
-			binary.BigEndian.PutUint32(nullLen[:], 0xFFFFFFFF) // -1 for NULL
-			buf.Write(nullLen[:])
-			continue
-		}
-
-		var valBytes []byte
-		switch val := v.(type) {
-		case string:
-			valBytes = util.StringToBytes(val)
-		case []byte:
-			valBytes = val
-		case int64:
-			valBytes = strconv.AppendInt(tmpBuf[:0], val, 10)
-		case int:
-			valBytes = strconv.AppendInt(tmpBuf[:0], int64(val), 10)
-		case int32:
-			valBytes = strconv.AppendInt(tmpBuf[:0], int64(val), 10)
-		case float64:
-			valBytes = strconv.AppendFloat(tmpBuf[:0], val, 'f', -1, 64)
-		case bool:
-			if val {
-				valBytes = []byte{'t'}
-			} else {
-				valBytes = []byte{'f'}
-			}
-		default:
-			valBytes = util.StringToBytes(fmt.Sprintf("%v", v))
-		}
-
-		var lenB [4]byte
-		binary.BigEndian.PutUint32(lenB[:], uint32(len(valBytes)))
-		buf.Write(lenB[:])
-		buf.Write(valBytes)
 	}
 
 	data := buf.Bytes()
@@ -174,7 +165,6 @@ func WriteCommandComplete(w io.Writer, tag string) error {
 	buf.Write(lenB[:])
 	buf.WriteString(tag)
 	buf.WriteByte(0)
-
 	_, err := w.Write(buf.Bytes())
 	return err
 }
@@ -193,56 +183,34 @@ func WriteDetailedErrorResponse(w io.Writer, severity, code, message, detail, hi
 	var lenPlaceholder [4]byte
 	buf.Write(lenPlaceholder[:])
 
-	// 'S' - Severity
 	buf.WriteByte('S')
 	buf.WriteString(severity)
 	buf.WriteByte(0)
-
-	// 'C' - SQLSTATE Code
 	buf.WriteByte('C')
 	buf.WriteString(code)
 	buf.WriteByte(0)
-
-	// 'M' - Message
 	buf.WriteByte('M')
 	buf.WriteString(message)
 	buf.WriteByte(0)
-
-	// 'D' - Detail (if present)
 	if detail != "" {
 		buf.WriteByte('D')
 		buf.WriteString(detail)
 		buf.WriteByte(0)
 	}
-
-	// 'H' - Hint / "Did you mean?"
 	if hint != "" {
 		buf.WriteByte('H')
 		buf.WriteString(hint)
 		buf.WriteByte(0)
 	}
-
-	// 'P' - Statement Position (if > 0)
 	if position > 0 {
 		buf.WriteByte('P')
 		buf.WriteString(strconv.Itoa(position))
 		buf.WriteByte(0)
 	}
-
-	// Terminator
 	buf.WriteByte(0)
 
 	data := buf.Bytes()
 	binary.BigEndian.PutUint32(data[1:5], uint32(len(data)-1))
 	_, err := w.Write(data)
-	return err
-}
-
-// WriteEmptyQueryResponse writes EmptyQueryResponse ('I').
-func WriteEmptyQueryResponse(w io.Writer) error {
-	var buf [5]byte
-	buf[0] = TypeEmptyQuery
-	binary.BigEndian.PutUint32(buf[1:5], 4)
-	_, err := w.Write(buf[:])
 	return err
 }

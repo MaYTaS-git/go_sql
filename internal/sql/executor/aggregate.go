@@ -8,33 +8,67 @@ import (
 	"gosql/internal/sql/parser"
 )
 
-// AggregateExecutor performs grouped or scalar aggregations (COUNT, SUM, AVG, MIN, MAX).
+// AggregateExecutor performs streaming grouped or scalar aggregations without buffering input rows.
 type AggregateExecutor struct {
 	child   Executor
 	groupBy []parser.Expression
 	items   []parser.SelectItem
+	having  parser.Expression
 	schema  []catalog.Column
 	rows    [][]any
 	pos     int
 	chunk   *BatchChunk
 }
 
-// NewAggregateExecutor creates an aggregate execution operator.
+// NewAggregateExecutor creates a streaming aggregate execution operator.
 func NewAggregateExecutor(child Executor, groupBy []parser.Expression, items []parser.SelectItem) *AggregateExecutor {
+	return NewAggregateExecutorWithHaving(child, groupBy, items, nil)
+}
+
+// NewAggregateExecutorWithHaving creates an aggregate operator with optional HAVING predicate.
+func NewAggregateExecutorWithHaving(child Executor, groupBy []parser.Expression, items []parser.SelectItem, having parser.Expression) *AggregateExecutor {
+	childSchema := child.Schema()
 	var outSchema []catalog.Column
 	for i, item := range items {
 		name := item.Alias
-		if name == "" {
-			if fn, ok := item.Expr.(*parser.FuncCallExpr); ok {
+		colType := catalog.TypeInt64
+		if fn, ok := item.Expr.(*parser.FuncCallExpr); ok {
+			if name == "" {
 				name = strings.ToLower(fn.Name)
-			} else {
-				name = fmt.Sprintf("col_%d", i+1)
 			}
+			switch strings.ToUpper(fn.Name) {
+			case "SUM", "AVG":
+				colType = catalog.TypeFloat64
+			case "ARRAY_AGG":
+				colType = catalog.TypeString
+			case "COUNT":
+				colType = catalog.TypeInt64
+			case "MIN", "MAX":
+				if len(fn.Args) > 0 {
+					if cr, ok := fn.Args[0].(*parser.ColumnRefExpr); ok {
+						if ci := resolveColumnIndex(childSchema, cr.Table, cr.Name); ci >= 0 {
+							colType = childSchema[ci].Type
+						}
+					}
+				}
+			default:
+				colType = inferExprType(item.Expr, childSchema)
+			}
+		} else if cr, ok := item.Expr.(*parser.ColumnRefExpr); ok {
+			if name == "" {
+				name = cr.Name
+			}
+			if ci := resolveColumnIndex(childSchema, cr.Table, cr.Name); ci >= 0 {
+				colType = childSchema[ci].Type
+			}
+		} else if name == "" {
+			name = fmt.Sprintf("col_%d", i+1)
 		}
+
 		outSchema = append(outSchema, catalog.Column{
 			ID:   uint32(i + 1),
 			Name: name,
-			Type: catalog.TypeInt64,
+			Type: colType,
 		})
 	}
 
@@ -42,8 +76,36 @@ func NewAggregateExecutor(child Executor, groupBy []parser.Expression, items []p
 		child:   child,
 		groupBy: groupBy,
 		items:   items,
+		having:  having,
 		schema:  outSchema,
 	}
+}
+
+func (a *AggregateExecutor) initGroupStates(childSchema []catalog.Column) []aggItemState {
+	states := make([]aggItemState, len(a.items))
+	for i, item := range a.items {
+		fn, ok := item.Expr.(*parser.FuncCallExpr)
+		if !ok {
+			continue
+		}
+		st := aggItemState{
+			fnName:   strings.ToUpper(fn.Name),
+			isStar:   fn.IsStar,
+			distinct: fn.Distinct,
+			argCol:   -1,
+		}
+		if len(fn.Args) > 0 {
+			st.argExpr = fn.Args[0]
+			if cr, ok := fn.Args[0].(*parser.ColumnRefExpr); ok {
+				st.argCol = resolveColumnIndex(childSchema, cr.Table, cr.Name)
+			}
+		}
+		if st.distinct {
+			st.seen = make(map[string]struct{})
+		}
+		states[i] = st
+	}
+	return states
 }
 
 func (a *AggregateExecutor) Init() error {
@@ -52,9 +114,31 @@ func (a *AggregateExecutor) Init() error {
 	}
 	a.rows = nil
 	a.pos = 0
-
 	childSchema := a.child.Schema()
-	var allChildRows [][]any
+
+	if len(a.groupBy) == 0 {
+		states := a.initGroupStates(childSchema)
+		rowBuf := make([]any, len(childSchema))
+		for {
+			chunk, err := a.child.Next()
+			if err != nil {
+				return err
+			}
+			if chunk == nil {
+				break
+			}
+			a.accumulateScalarChunk(chunk, childSchema, states, rowBuf)
+		}
+		outRow := finalizeGroup(a.items, childSchema, nil, states)
+		a.rows = [][]any{outRow}
+		return nil
+	}
+
+	groups := make(map[string]*aggGroup)
+	groupOrder := make([]string, 0, 64)
+	rowBuf := make([]any, len(childSchema))
+	var keyBuf strings.Builder
+
 	for {
 		chunk, err := a.child.Next()
 		if err != nil {
@@ -63,154 +147,75 @@ func (a *AggregateExecutor) Init() error {
 		if chunk == nil {
 			break
 		}
-		for i := 0; i < chunk.Length; i++ {
-			row := make([]any, len(childSchema))
-			chunk.GetRow(i, row)
-			allChildRows = append(allChildRows, row)
+		for r := 0; r < chunk.Length; r++ {
+			chunk.GetRow(r, rowBuf)
+			keyBuf.Reset()
+			for _, gExpr := range a.groupBy {
+				v, _ := EvalRow(gExpr, childSchema, rowBuf)
+				keyBuf.WriteString(fmt.Sprintf("%v|", v))
+			}
+			key := keyBuf.String()
+			grp, ok := groups[key]
+			if !ok {
+				rowCopy := make([]any, len(rowBuf))
+				copy(rowCopy, rowBuf)
+				grp = &aggGroup{
+					firstRow: rowCopy,
+					states:   a.initGroupStates(childSchema),
+				}
+				groups[key] = grp
+				groupOrder = append(groupOrder, key)
+			}
+			for si := range grp.states {
+				st := &grp.states[si]
+				if st.fnName == "" {
+					continue
+				}
+				if st.fnName == "COUNT" && (st.isStar || st.argExpr == nil) {
+					st.count++
+					continue
+				}
+				v, err := EvalRow(st.argExpr, childSchema, rowBuf)
+				if err == nil {
+					accumulateValue(st, v)
+				}
+			}
 		}
 	}
 
-	// Compute scalar aggregate (single row output when no GROUP BY)
-	if len(a.groupBy) == 0 {
-		outRow := make([]any, len(a.items))
-		for i, item := range a.items {
-			outRow[i] = a.computeAgg(item.Expr, childSchema, allChildRows)
-		}
-		a.rows = [][]any{outRow}
-		return nil
-	}
-
-	// Group-By aggregation
-	groups := make(map[string][][]any)
-	for _, row := range allChildRows {
-		key := ""
-		for _, grpExpr := range a.groupBy {
-			v, _ := EvalRow(grpExpr, childSchema, row)
-			key += fmt.Sprintf("%v|", v)
-		}
-		groups[key] = append(groups[key], row)
-	}
-
-	for _, groupRows := range groups {
-		outRow := make([]any, len(a.items))
-		for i, item := range a.items {
-			outRow[i] = a.computeAgg(item.Expr, childSchema, groupRows)
+	for _, key := range groupOrder {
+		grp := groups[key]
+		outRow := finalizeGroup(a.items, childSchema, grp.firstRow, grp.states)
+		if a.having != nil {
+			res, err := EvalRow(a.having, a.schema, outRow)
+			if err != nil {
+				continue
+			}
+			b, ok := toBool(res)
+			if !ok || !b {
+				continue
+			}
 		}
 		a.rows = append(a.rows, outRow)
 	}
-
 	return nil
 }
 
-func (a *AggregateExecutor) computeAgg(expr parser.Expression, schema []catalog.Column, rows [][]any) any {
-	fn, ok := expr.(*parser.FuncCallExpr)
-	if !ok {
-		// Non-aggregate item (e.g. group-by column)
-		if len(rows) > 0 {
-			v, _ := EvalRow(expr, schema, rows[0])
-			return v
-		}
-		return nil
-	}
-
-	fnName := strings.ToUpper(fn.Name)
-	switch fnName {
-	case "COUNT":
-		if fn.IsStar || len(fn.Args) == 0 {
-			return int64(len(rows))
-		}
-		count := int64(0)
-		for _, row := range rows {
-			v, err := EvalRow(fn.Args[0], schema, row)
-			if err == nil && v != nil {
-				count++
-			}
-		}
-		return count
-
-	case "SUM":
-		var sum float64
-		hasVal := false
-		for _, row := range rows {
-			v, err := EvalRow(fn.Args[0], schema, row)
-			if err == nil && v != nil {
-				if f, ok := toFloat64(v); ok {
-					sum += f
-					hasVal = true
-				}
-			}
-		}
-		if !hasVal {
-			return nil
-		}
-		return sum
-
-	case "AVG":
-		var sum float64
-		count := int64(0)
-		for _, row := range rows {
-			v, err := EvalRow(fn.Args[0], schema, row)
-			if err == nil && v != nil {
-				if f, ok := toFloat64(v); ok {
-					sum += f
-					count++
-				}
-			}
-		}
-		if count == 0 {
-			return nil
-		}
-		return sum / float64(count)
-
-	case "MIN":
-		var minVal any
-		for _, row := range rows {
-			v, err := EvalRow(fn.Args[0], schema, row)
-			if err == nil && v != nil {
-				if minVal == nil || compareValues(v, minVal) < 0 {
-					minVal = v
-				}
-			}
-		}
-		return minVal
-
-	case "MAX":
-		var maxVal any
-		for _, row := range rows {
-			v, err := EvalRow(fn.Args[0], schema, row)
-			if err == nil && v != nil {
-				if maxVal == nil || compareValues(v, maxVal) > 0 {
-					maxVal = v
-				}
-			}
-		}
-		return maxVal
-
-	default:
-		return nil
-	}
-}
-
-func (a *AggregateExecutor) Schema() []catalog.Column {
-	return a.schema
-}
+func (a *AggregateExecutor) Schema() []catalog.Column { return a.schema }
 
 func (a *AggregateExecutor) Next() (*BatchChunk, error) {
 	if a.pos >= len(a.rows) {
 		return nil, nil
 	}
-
 	if a.chunk == nil {
 		a.chunk = AllocChunk(a.schema)
 	} else {
 		a.chunk.Reset()
 	}
-
 	for a.pos < len(a.rows) && a.chunk.Length < a.chunk.Capacity {
 		a.chunk.AppendRow(a.rows[a.pos])
 		a.pos++
 	}
-
 	return a.chunk, nil
 }
 

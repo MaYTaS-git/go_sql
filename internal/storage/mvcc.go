@@ -1,9 +1,16 @@
 package storage
 
 import (
+	"errors"
 	"sync/atomic"
 	"time"
 )
+
+// ErrSerializationConflict indicates a concurrent write-write conflict under Snapshot Isolation (SQLSTATE 40001).
+var ErrSerializationConflict = errors.New("could not serialize access due to concurrent update")
+
+// ErrDuplicateKey indicates a primary key or unique constraint violation (SQLSTATE 23505).
+var ErrDuplicateKey = errors.New("duplicate key value violates unique constraint")
 
 // Clock generates strictly monotonic MVCC timestamps.
 type Clock struct {

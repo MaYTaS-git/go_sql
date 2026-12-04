@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"strings"
 )
 
 // CatalogMetaKey is the storage key where table schemas and database catalog state are stored.
@@ -43,10 +42,7 @@ func (c *Catalog) RestoreFromBytes(data []byte) error {
 		// Rebuild column index lookup maps for fast access
 		for _, db := range c.Databases {
 			for _, tbl := range db.Tables {
-				tbl.ColMap = make(map[string]int, len(tbl.Columns))
-				for i, col := range tbl.Columns {
-					tbl.ColMap[strings.ToLower(col.Name)] = i
-				}
+				tbl.InitRuntime()
 			}
 		}
 	}

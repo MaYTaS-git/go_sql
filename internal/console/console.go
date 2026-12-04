@@ -80,9 +80,11 @@ func StartInteractiveConsole(cfg *config.Config, cat *catalog.Catalog, engine *s
 					val := strings.ToLower(parts[1])
 					if val == "on" || val == "true" || val == "1" {
 						cfg.SyncWAL = true
+						engine.SetSyncWAL(true)
 						logger.Info("WAL sync dynamically enabled (strict ACID persistence mode).")
 					} else {
 						cfg.SyncWAL = false
+						engine.SetSyncWAL(false)
 						logger.Warn("WAL sync dynamically disabled (maximum write throughput mode).")
 					}
 				} else {
@@ -120,13 +122,19 @@ func StartInteractiveConsole(cfg *config.Config, cat *catalog.Catalog, engine *s
 
 			case "compact", "vacuum":
 				logger.Info("Triggering manual Pebble LSM compaction and dead tuple cleanup...")
-				_ = engine.Set([]byte("/meta/compact"), []byte(time.Now().String()))
-				logger.Info("Compaction complete.")
+				if err := engine.CompactAll(); err != nil {
+					logger.Error("Compaction failed: %v", err)
+				} else {
+					logger.Info("Compaction complete.")
+				}
 
 			case "flush":
 				logger.Info("Flushing memtables and syncing storage WAL to disk...")
-				_ = engine.Set([]byte("/meta/flush"), []byte(time.Now().String()))
-				logger.Info("Storage sync complete.")
+				if err := engine.Flush(); err != nil {
+					logger.Error("Flush failed: %v", err)
+				} else {
+					logger.Info("Storage sync complete.")
+				}
 
 			case "clear", "cls":
 				fmt.Print("\033[H\033[2J")

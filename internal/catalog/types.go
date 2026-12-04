@@ -15,6 +15,7 @@ const (
 	OIDInt2        OID = 21
 	OIDInt4        OID = 23
 	OIDText        OID = 25
+	OIDJSON        OID = 114
 	OIDFloat4      OID = 700
 	OIDFloat8      OID = 701
 	OIDUnknown     OID = 705
@@ -24,6 +25,8 @@ const (
 	OIDTimestamptz OID = 1184
 	OIDNumeric     OID = 1700
 	OIDVoid        OID = 2278
+	OIDUUID        OID = 2950
+	OIDJSONB       OID = 3802
 	OIDVector      OID = 16384 // Native AI Vector embedding type
 )
 
@@ -42,6 +45,9 @@ const (
 	TypeBytes
 	TypeTimestamp
 	TypeVector
+	TypeJSON
+	TypeUUID
+	TypeNumeric
 )
 
 // String returns human readable type name.
@@ -67,6 +73,12 @@ func (d DataType) String() string {
 		return "TIMESTAMP"
 	case TypeVector:
 		return "VECTOR"
+	case TypeJSON:
+		return "JSONB"
+	case TypeUUID:
+		return "UUID"
+	case TypeNumeric:
+		return "NUMERIC"
 	default:
 		return "UNKNOWN"
 	}
@@ -95,6 +107,12 @@ func (d DataType) OID() OID {
 		return OIDTimestamp
 	case TypeVector:
 		return OIDVector
+	case TypeJSON:
+		return OIDJSONB
+	case TypeUUID:
+		return OIDUUID
+	case TypeNumeric:
+		return OIDNumeric
 	default:
 		return OIDText
 	}
@@ -117,24 +135,40 @@ func (d DataType) TypeSize() int16 {
 		return 8
 	case TypeTimestamp:
 		return 8
+	case TypeUUID:
+		return 16
 	default:
-		return -1 // variable length (text, bytes, vector)
+		return -1
 	}
+}
+
+// IsSerialType returns true if the SQL type name requests auto-increment semantics.
+func IsSerialType(sqlType string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(sqlType))
+	return upper == "SERIAL" || upper == "BIGSERIAL" || upper == "SMALLSERIAL"
 }
 
 // ParseDataType resolves a SQL string type name to internal DataType.
 func ParseDataType(sqlType string) (DataType, error) {
-	upper := strings.ToUpper(strings.TrimSpace(sqlType))
-	if strings.HasPrefix(upper, "VARCHAR") || strings.HasPrefix(upper, "CHAR") || upper == "TEXT" || upper == "STRING" {
-		return TypeString, nil
+	upper := strings.ToUpper(strings.Join(strings.Fields(sqlType), " "))
+	// Strip parenthesized precision/length suffix for matching, e.g. VARCHAR(255), NUMERIC(10,2)
+	base := upper
+	if idx := strings.IndexByte(upper, '('); idx >= 0 {
+		base = strings.TrimSpace(upper[:idx])
 	}
-	if strings.HasPrefix(upper, "VECTOR") || upper == "FLOAT[]" {
+
+	switch {
+	case base == "VARCHAR" || base == "CHAR" || base == "CHARACTER" ||
+		base == "CHARACTER VARYING" || base == "TEXT" || base == "STRING" || base == "BPCHAR" || base == "NAME":
+		return TypeString, nil
+	case base == "VECTOR" || upper == "FLOAT[]":
 		return TypeVector, nil
 	}
-	switch upper {
+
+	switch base {
 	case "BOOL", "BOOLEAN":
 		return TypeBool, nil
-	case "INT2", "SMALLINT":
+	case "INT2", "SMALLINT", "SMALLSERIAL":
 		return TypeInt16, nil
 	case "INT", "INT4", "INTEGER", "SERIAL":
 		return TypeInt32, nil
@@ -144,10 +178,16 @@ func ParseDataType(sqlType string) (DataType, error) {
 		return TypeFloat32, nil
 	case "FLOAT8", "DOUBLE", "DOUBLE PRECISION":
 		return TypeFloat64, nil
+	case "NUMERIC", "DECIMAL":
+		return TypeNumeric, nil
 	case "BYTEA", "BLOB", "BYTES":
 		return TypeBytes, nil
-	case "TIMESTAMP", "TIMESTAMPTZ", "DATETIME":
+	case "TIMESTAMP", "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITHOUT TIME ZONE", "DATETIME", "DATE":
 		return TypeTimestamp, nil
+	case "JSON", "JSONB":
+		return TypeJSON, nil
+	case "UUID":
+		return TypeUUID, nil
 	default:
 		return TypeUnknown, fmt.Errorf("unsupported SQL data type: %s", sqlType)
 	}

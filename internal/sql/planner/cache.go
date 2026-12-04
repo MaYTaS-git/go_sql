@@ -1,55 +1,71 @@
 package planner
 
 import (
+	"container/list"
 	"sync"
 
 	"gosql/internal/sql/parser"
 )
 
-// PlanCache caches parsed SQL AST statements to eliminate repeated parsing overhead.
+type cacheItem struct {
+	key  string
+	stmt parser.Statement
+}
+
+// PlanCache caches parsed SQL AST statements using an O(1) LRU cache.
 type PlanCache struct {
-	mu       sync.RWMutex
+	mu       sync.Mutex
 	capacity int
-	entries  map[string]parser.Statement
-	keys     []string
+	entries  map[string]*list.Element
+	lru      *list.List
 }
 
 // GlobalPlanCache is the shared query statement cache.
-var GlobalPlanCache = NewPlanCache(1024)
+var GlobalPlanCache = NewPlanCache(4096)
 
 // NewPlanCache creates an LRU query plan cache.
 func NewPlanCache(capacity int) *PlanCache {
+	if capacity <= 0 {
+		capacity = 1024
+	}
 	return &PlanCache{
 		capacity: capacity,
-		entries:  make(map[string]parser.Statement),
-		keys:     make([]string, 0, capacity),
+		entries:  make(map[string]*list.Element, capacity),
+		lru:      list.New(),
 	}
 }
 
-// Get retrieves a cached AST statement if present.
+// Get retrieves a cached AST statement and promotes it to MRU.
 func (c *PlanCache) Get(query string) (parser.Statement, bool) {
-	c.mu.RLock()
-	stmt, ok := c.entries[query]
-	c.mu.RUnlock()
-	return stmt, ok
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	elem, ok := c.entries[query]
+	if !ok {
+		return nil, false
+	}
+	c.lru.MoveToFront(elem)
+	return elem.Value.(*cacheItem).stmt, true
 }
 
-// Put stores a parsed statement in the cache.
+// Put stores a parsed statement in the LRU cache.
 func (c *PlanCache) Put(query string, stmt parser.Statement) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if _, exists := c.entries[query]; exists {
+	if elem, exists := c.entries[query]; exists {
+		c.lru.MoveToFront(elem)
+		elem.Value.(*cacheItem).stmt = stmt
 		return
 	}
 
-	if len(c.keys) >= c.capacity {
-		// Evict oldest
-		oldest := c.keys[0]
-		c.keys = c.keys[1:]
-		delete(c.entries, oldest)
+	if c.lru.Len() >= c.capacity {
+		oldest := c.lru.Back()
+		if oldest != nil {
+			c.lru.Remove(oldest)
+			delete(c.entries, oldest.Value.(*cacheItem).key)
+		}
 	}
 
-	c.entries[query] = stmt
-	c.keys = append(c.keys, query)
+	elem := c.lru.PushFront(&cacheItem{key: query, stmt: stmt})
+	c.entries[query] = elem
 }

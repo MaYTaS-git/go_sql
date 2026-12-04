@@ -1,14 +1,23 @@
 package pgwire
 
 import (
+	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
+	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"gosql/internal/catalog"
 	"gosql/internal/config"
 	"gosql/internal/storage"
 )
+
+type cancelTarget struct {
+	secret int32
+	cancel context.CancelFunc
+}
 
 // Server coordinates the pgwire TCP listener and client connections.
 type Server struct {
@@ -16,26 +25,58 @@ type Server struct {
 	catalog  *catalog.Catalog
 	engine   *storage.Engine
 	clock    *storage.Clock
+	tlsCfg   *tls.Config
 	listener net.Listener
 	conns    map[net.Conn]struct{}
+	cancels  map[int32]cancelTarget
+	nextPID  atomic.Int32
 	mu       sync.Mutex
 	closed   bool
 }
 
 // NewServer initializes a new pgwire server instance.
 func NewServer(cfg *config.Config, cat *catalog.Catalog, engine *storage.Engine, clock *storage.Clock) *Server {
-	return &Server{
+	s := &Server{
 		cfg:     cfg,
 		catalog: cat,
 		engine:  engine,
 		clock:   clock,
 		conns:   make(map[net.Conn]struct{}),
+		cancels: make(map[int32]cancelTarget),
+	}
+	s.nextPID.Store(1000)
+	if cfg != nil && cfg.TLSEnabled && cfg.TLSCertFile != "" && cfg.TLSKeyFile != "" {
+		if cert, err := tls.LoadX509KeyPair(cfg.TLSCertFile, cfg.TLSKeyFile); err == nil {
+			s.tlsCfg = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+		}
+	}
+	return s
+}
+
+func (s *Server) registerSessionCancel(pid, secret int32, cancel context.CancelFunc) {
+	s.mu.Lock()
+	s.cancels[pid] = cancelTarget{secret: secret, cancel: cancel}
+	s.mu.Unlock()
+}
+
+func (s *Server) unregisterSessionCancel(pid int32) {
+	s.mu.Lock()
+	delete(s.cancels, pid)
+	s.mu.Unlock()
+}
+
+func (s *Server) triggerCancel(pid, secret int32) {
+	s.mu.Lock()
+	tgt, ok := s.cancels[pid]
+	s.mu.Unlock()
+	if ok && tgt.secret == secret && tgt.cancel != nil {
+		tgt.cancel()
 	}
 }
 
 // Start begins accepting PostgreSQL client connections.
 func (s *Server) Start() error {
-	addr := fmt.Sprintf("%s:%d", s.cfg.Host, s.cfg.Port)
+	addr := net.JoinHostPort(s.cfg.Host, strconv.Itoa(s.cfg.Port))
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("failed to listen on %s: %w", addr, err)
@@ -77,7 +118,7 @@ func (s *Server) acceptLoop() {
 				delete(s.conns, c)
 				s.mu.Unlock()
 			}()
-			HandleConnection(c, s.catalog, s.engine, s.clock, s.cfg)
+			handleConnectionWithServer(c, s)
 		}(conn)
 	}
 }
@@ -95,13 +136,11 @@ func (s *Server) Stop() error {
 	if s.listener != nil {
 		err = s.listener.Close()
 	}
-
 	for c := range s.conns {
 		_ = c.Close()
 	}
 	s.conns = make(map[net.Conn]struct{})
 	s.mu.Unlock()
-
 	return err
 }
 

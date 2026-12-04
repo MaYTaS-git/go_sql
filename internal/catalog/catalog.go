@@ -1,0 +1,208 @@
+package catalog
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+)
+
+// Database represents a collection of tables.
+type Database struct {
+	Name        string            `json:"name"`
+	Tables      map[string]*Table `json:"tables"`
+	NextTableID uint32            `json:"next_table_id"`
+}
+
+// Catalog manages databases and tables with thread safety.
+type Catalog struct {
+	mu        sync.RWMutex
+	Databases map[string]*Database `json:"databases"`
+}
+
+// NewCatalog initializes a fresh catalog with default "postgres" database.
+func NewCatalog() *Catalog {
+	c := &Catalog{
+		Databases: make(map[string]*Database),
+	}
+	c.Databases["postgres"] = &Database{
+		Name:        "postgres",
+		Tables:      make(map[string]*Table),
+		NextTableID: 1000,
+	}
+	return c
+}
+
+// CreateDatabase registers a new database in the catalog.
+func (c *Catalog) CreateDatabase(dbName string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	lower := strings.ToLower(dbName)
+	if _, exists := c.Databases[lower]; exists {
+		return fmt.Errorf("database %q already exists", dbName)
+	}
+	c.Databases[lower] = &Database{
+		Name:        lower,
+		Tables:      make(map[string]*Table),
+		NextTableID: 1000,
+	}
+	return nil
+}
+
+// DropDatabase deletes a non-default database from the catalog.
+func (c *Catalog) DropDatabase(dbName string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	lower := strings.ToLower(dbName)
+	if lower == "postgres" {
+		return fmt.Errorf("cannot drop default database \"postgres\"")
+	}
+	if _, exists := c.Databases[lower]; !exists {
+		return fmt.Errorf("database %q does not exist", dbName)
+	}
+	delete(c.Databases, lower)
+	return nil
+}
+
+// GetTable retrieves a table by database name and table name.
+func (c *Catalog) GetTable(dbName, tableName string) (*Table, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	db, ok := c.Databases[strings.ToLower(dbName)]
+	if !ok {
+		return nil, fmt.Errorf("database %q does not exist", dbName)
+	}
+
+	tbl, ok := db.Tables[strings.ToLower(tableName)]
+	if !ok {
+		return nil, fmt.Errorf("table %q does not exist", tableName)
+	}
+	if tbl.ColMap == nil {
+		tbl.InitRuntime()
+	}
+	return tbl, nil
+}
+
+// CreateTable adds a new table to the specified database.
+func (c *Catalog) CreateTable(dbName string, tbl *Table) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	db, ok := c.Databases[strings.ToLower(dbName)]
+	if !ok {
+		db = &Database{
+			Name:        dbName,
+			Tables:      make(map[string]*Table),
+			NextTableID: 1000,
+		}
+		c.Databases[strings.ToLower(dbName)] = db
+	}
+
+	lowered := strings.ToLower(tbl.Name)
+	if _, exists := db.Tables[lowered]; exists {
+		return fmt.Errorf("table %q already exists", tbl.Name)
+	}
+
+	if tbl.ID == 0 {
+		tbl.ID = db.NextTableID
+		db.NextTableID++
+	}
+	if tbl.NextColumnID == 0 {
+		tbl.NextColumnID = uint32(len(tbl.Columns) + 1)
+	}
+	for i := range tbl.Columns {
+		tbl.Columns[i].Slot = i
+	}
+	tbl.NumSlots = len(tbl.Columns)
+	tbl.InitRuntime()
+	db.Tables[lowered] = tbl
+	return nil
+}
+
+// CreateIndex registers a secondary index on a table.
+func (c *Catalog) CreateIndex(dbName, tableName, indexName string, colNames []string, isUnique bool) error {
+	_, err := c.CreateIndexReturning(dbName, tableName, indexName, colNames, isUnique)
+	return err
+}
+
+// CreateIndexReturning registers a secondary index and returns the new Index metadata.
+func (c *Catalog) CreateIndexReturning(dbName, tableName, indexName string, colNames []string, isUnique bool) (*Index, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	db, ok := c.Databases[strings.ToLower(dbName)]
+	if !ok {
+		return nil, fmt.Errorf("database %q does not exist", dbName)
+	}
+	tbl, ok := db.Tables[strings.ToLower(tableName)]
+	if !ok {
+		return nil, fmt.Errorf("table %q does not exist", tableName)
+	}
+	for _, idx := range tbl.Indexes {
+		if strings.EqualFold(idx.Name, indexName) {
+			return nil, fmt.Errorf("index %q already exists on table %q", indexName, tableName)
+		}
+	}
+
+	colIDs := make([]uint32, 0, len(colNames))
+	lowerCols := make([]string, 0, len(colNames))
+	for _, colName := range colNames {
+		col, _, ok := tbl.GetColumn(colName)
+		if !ok {
+			return nil, fmt.Errorf("column %q does not exist in table %q", colName, tableName)
+		}
+		colIDs = append(colIDs, col.ID)
+		lowerCols = append(lowerCols, strings.ToLower(col.Name))
+	}
+
+	if tbl.NextIndexID == 0 {
+		tbl.NextIndexID = 1
+	}
+	idxID := tbl.NextIndexID
+	tbl.NextIndexID++
+
+	newIdx := Index{
+		ID:        idxID,
+		Name:      strings.ToLower(indexName),
+		TableID:   tbl.ID,
+		ColumnIDs: colIDs,
+		Columns:   lowerCols,
+		IsUnique:  isUnique,
+	}
+	tbl.Indexes = append(tbl.Indexes, newIdx)
+	return &tbl.Indexes[len(tbl.Indexes)-1], nil
+}
+
+// DropTable removes a table from the catalog.
+func (c *Catalog) DropTable(dbName, tableName string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	db, ok := c.Databases[strings.ToLower(dbName)]
+	if !ok {
+		return fmt.Errorf("database %q does not exist", dbName)
+	}
+	lowered := strings.ToLower(tableName)
+	if _, exists := db.Tables[lowered]; !exists {
+		return fmt.Errorf("table %q does not exist", tableName)
+	}
+	delete(db.Tables, lowered)
+	return nil
+}
+
+// ListTables returns all table names in a database.
+func (c *Catalog) ListTables(dbName string) ([]string, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	db, ok := c.Databases[strings.ToLower(dbName)]
+	if !ok {
+		return nil, fmt.Errorf("database %q does not exist", dbName)
+	}
+
+	names := make([]string, 0, len(db.Tables))
+	for name := range db.Tables {
+		names = append(names, name)
+	}
+	return names, nil
+}

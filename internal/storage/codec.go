@@ -1,21 +1,18 @@
 package storage
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math"
+	"strings"
 )
 
 // Memcomparable order-preserving key encoding helpers.
 
 // EncodeInt64 encodes an int64 such that bytes sort identical to numeric order.
 func EncodeInt64(buf []byte, v int64) []byte {
-	// Flip sign bit: -1 (0xFFFF...) becomes 0x7FFF..., 0 becomes 0x8000...
 	u := uint64(v) ^ (1 << 63)
-	var b [8]byte
-	binary.BigEndian.PutUint64(b[:], u)
-	return append(buf, b[:]...)
+	return binary.BigEndian.AppendUint64(buf, u)
 }
 
 // DecodeInt64 decodes a memcomparable int64.
@@ -29,9 +26,7 @@ func DecodeInt64(b []byte) (int64, []byte, error) {
 
 // EncodeUint64 encodes a uint64 in big-endian order.
 func EncodeUint64(buf []byte, v uint64) []byte {
-	var b [8]byte
-	binary.BigEndian.PutUint64(b[:], v)
-	return append(buf, b[:]...)
+	return binary.BigEndian.AppendUint64(buf, v)
 }
 
 // DecodeUint64 decodes big-endian uint64.
@@ -42,17 +37,23 @@ func DecodeUint64(b []byte) (uint64, []byte, error) {
 	return binary.BigEndian.Uint64(b[:8]), b[8:], nil
 }
 
+// EncodeBool encodes a bool in order-preserving format (false < true).
+func EncodeBool(buf []byte, b bool) []byte {
+	if b {
+		return append(buf, 1)
+	}
+	return append(buf, 0)
+}
+
 // EncodeFloat64 encodes a float64 in order-preserving format.
 func EncodeFloat64(buf []byte, v float64) []byte {
 	u := math.Float64bits(v)
 	if u&(1<<63) != 0 {
-		u = ^u // Negative float: invert all bits
+		u = ^u
 	} else {
-		u ^= (1 << 63) // Positive float: flip sign bit
+		u ^= (1 << 63)
 	}
-	var b [8]byte
-	binary.BigEndian.PutUint64(b[:], u)
-	return append(buf, b[:]...)
+	return binary.BigEndian.AppendUint64(buf, u)
 }
 
 // DecodeFloat64 decodes an order-preserving float64.
@@ -84,16 +85,16 @@ func EncodeString(buf []byte, s string) []byte {
 
 // DecodeString decodes an escaped string.
 func DecodeString(b []byte) (string, []byte, error) {
-	var sb bytes.Buffer
+	var sb strings.Builder
 	for i := 0; i < len(b); i++ {
 		if b[i] == 0x00 {
 			if i+1 >= len(b) {
 				return "", nil, fmt.Errorf("malformed encoded string: dangling 0x00")
 			}
-			if b[i+1] == 0x00 { // Terminator
+			if b[i+1] == 0x00 {
 				return sb.String(), b[i+2:], nil
 			}
-			if b[i+1] == 0xFF { // Escaped 0x00
+			if b[i+1] == 0xFF {
 				sb.WriteByte(0x00)
 				i++
 				continue
@@ -105,19 +106,50 @@ func DecodeString(b []byte) (string, []byte, error) {
 	return "", nil, fmt.Errorf("unterminated encoded string")
 }
 
-// EncodeTableRowKey builds the MVCC row key: /t/{table_id}/0/{primary_key}/{version_ts_desc}
-func EncodeTableRowKey(tableID uint32, pkBytes []byte, ts uint64) []byte {
-	key := make([]byte, 0, 1+4+1+len(pkBytes)+8)
-	key = append(key, 't')
-	key = binary.BigEndian.AppendUint32(key, tableID)
-	key = append(key, 0) // 0 for primary data
-	key = append(key, pkBytes...)
-	// Invert timestamp for descending sort (latest version first)
-	key = binary.BigEndian.AppendUint64(key, ^ts)
-	return key
+// EncodeKeyValue appends a memcomparable key segment for an arbitrary Go value.
+func EncodeKeyValue(buf []byte, v any) []byte {
+	if v == nil {
+		return append(buf, 0)
+	}
+	switch val := v.(type) {
+	case bool:
+		return EncodeBool(buf, val)
+	case int:
+		return EncodeInt64(buf, int64(val))
+	case int16:
+		return EncodeInt64(buf, int64(val))
+	case int32:
+		return EncodeInt64(buf, int64(val))
+	case int64:
+		return EncodeInt64(buf, val)
+	case float32:
+		return EncodeFloat64(buf, float64(val))
+	case float64:
+		return EncodeFloat64(buf, val)
+	case string:
+		return EncodeString(buf, val)
+	case []byte:
+		return EncodeString(buf, string(val))
+	default:
+		return EncodeString(buf, fmt.Sprintf("%v", val))
+	}
 }
 
-// EncodeTablePrefix builds a prefix search key: /t/{table_id}/0/
+// EncodeTableRowKey builds the MVCC row key: 't'/{table_id}/0/{primary_key}/{version_ts_desc}
+func EncodeTableRowKey(tableID uint32, pkBytes []byte, ts uint64) []byte {
+	return EncodeTableRowKeyInto(make([]byte, 0, 14+len(pkBytes)), tableID, pkBytes, ts)
+}
+
+// EncodeTableRowKeyInto appends the MVCC row key into dst.
+func EncodeTableRowKeyInto(dst []byte, tableID uint32, pkBytes []byte, ts uint64) []byte {
+	dst = append(dst, 't')
+	dst = binary.BigEndian.AppendUint32(dst, tableID)
+	dst = append(dst, 0)
+	dst = append(dst, pkBytes...)
+	return binary.BigEndian.AppendUint64(dst, ^ts)
+}
+
+// EncodeTablePrefix builds a prefix search key: 't'/{table_id}/0
 func EncodeTablePrefix(tableID uint32) []byte {
 	key := make([]byte, 0, 6)
 	key = append(key, 't')
@@ -126,17 +158,91 @@ func EncodeTablePrefix(tableID uint32) []byte {
 	return key
 }
 
-// EncodeRowPrefix builds the prefix for all versions of a specific row: /t/{table_id}/0/{pk}
-func EncodeRowPrefix(tableID uint32, pkBytes []byte) []byte {
-	key := make([]byte, 0, 6+len(pkBytes))
+// EncodeTableUpperBound builds the exclusive upper bound for a table's primary data.
+func EncodeTableUpperBound(tableID uint32) []byte {
+	key := make([]byte, 0, 6)
 	key = append(key, 't')
 	key = binary.BigEndian.AppendUint32(key, tableID)
-	key = append(key, 0)
-	key = append(key, pkBytes...)
+	key = append(key, 1)
 	return key
 }
 
-// ExtractTimestampFromKey extracts the timestamp from a table row key.
+// EncodeRowPrefix builds the prefix for all versions of a specific row: 't'/{table_id}/0/{pk}
+func EncodeRowPrefix(tableID uint32, pkBytes []byte) []byte {
+	return EncodeRowPrefixInto(make([]byte, 0, 6+len(pkBytes)), tableID, pkBytes)
+}
+
+// EncodeRowPrefixInto appends the row prefix into dst.
+func EncodeRowPrefixInto(dst []byte, tableID uint32, pkBytes []byte) []byte {
+	dst = append(dst, 't')
+	dst = binary.BigEndian.AppendUint32(dst, tableID)
+	dst = append(dst, 0)
+	return append(dst, pkBytes...)
+}
+
+// EncodeIndexKey builds an MVCC secondary index key:
+// 'i'/{table_id(4)}/{index_id(4)}/{indexed_bytes}/{pk_bytes}/{pk_len(2)}/{^ts(8)}
+func EncodeIndexKey(tableID, indexID uint32, indexedBytes, pkBytes []byte, ts uint64) []byte {
+	key := make([]byte, 0, 1+4+4+len(indexedBytes)+len(pkBytes)+2+8)
+	key = append(key, 'i')
+	key = binary.BigEndian.AppendUint32(key, tableID)
+	key = binary.BigEndian.AppendUint32(key, indexID)
+	key = append(key, indexedBytes...)
+	key = append(key, pkBytes...)
+	key = binary.BigEndian.AppendUint16(key, uint16(len(pkBytes)))
+	return binary.BigEndian.AppendUint64(key, ^ts)
+}
+
+// EncodeIndexPrefix builds a prefix for seeking a secondary index value: 'i'/{table_id}/{index_id}/{indexed_bytes}
+func EncodeIndexPrefix(tableID, indexID uint32, indexedBytes []byte) []byte {
+	key := make([]byte, 0, 9+len(indexedBytes))
+	key = append(key, 'i')
+	key = binary.BigEndian.AppendUint32(key, tableID)
+	key = binary.BigEndian.AppendUint32(key, indexID)
+	return append(key, indexedBytes...)
+}
+
+// EncodeIndexTablePrefix builds the prefix covering all secondary indexes of a table.
+func EncodeIndexTablePrefix(tableID uint32) []byte {
+	key := make([]byte, 0, 5)
+	key = append(key, 'i')
+	return binary.BigEndian.AppendUint32(key, tableID)
+}
+
+// EncodeIndexTableUpperBound builds the exclusive upper bound for a table's secondary indexes.
+func EncodeIndexTableUpperBound(tableID uint32) []byte {
+	key := make([]byte, 0, 5)
+	key = append(key, 'i')
+	return binary.BigEndian.AppendUint32(key, tableID+1)
+}
+
+// PrefixUpperBound returns the exclusive upper bound for a key prefix (standard PrefixNext).
+func PrefixUpperBound(prefix []byte) []byte {
+	for i := len(prefix) - 1; i >= 0; i-- {
+		if prefix[i] < 0xFF {
+			bound := make([]byte, i+1)
+			copy(bound, prefix[:i+1])
+			bound[i]++
+			return bound
+		}
+	}
+	return nil // no upper bound if all 0xFF
+}
+
+// ExtractPKFromIndexKey extracts the primary key bytes from a secondary index key.
+func ExtractPKFromIndexKey(key []byte) ([]byte, error) {
+	if len(key) < 9+2+8 {
+		return nil, fmt.Errorf("index key too short: %d", len(key))
+	}
+	pkLen := int(binary.BigEndian.Uint16(key[len(key)-10 : len(key)-8]))
+	pkStart := len(key) - 10 - pkLen
+	if pkStart < 9 {
+		return nil, fmt.Errorf("corrupt pk length in index key")
+	}
+	return key[pkStart : len(key)-10], nil
+}
+
+// ExtractTimestampFromKey extracts the timestamp from a table row or index key.
 func ExtractTimestampFromKey(key []byte) (uint64, error) {
 	if len(key) < 8 {
 		return 0, fmt.Errorf("key too short for timestamp")

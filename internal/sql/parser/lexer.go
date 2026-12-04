@@ -16,6 +16,7 @@ const (
 	TokenNumber
 	TokenKeyword
 	TokenSymbol
+	TokenParam
 )
 
 // Token represents a scanned SQL token.
@@ -49,7 +50,28 @@ func (l *Lexer) NextToken() (Token, error) {
 	ch := l.input[l.pos]
 	start := l.pos
 
-	// Single/Double/Triple character symbols (including vector operators <=> <-> <#>)
+	// Parameter placeholders: $1, $2, ...
+	if ch == '$' && l.peekDigit() {
+		l.pos++
+		numStart := l.pos
+		for l.pos < len(l.input) && unicode.IsDigit(l.input[l.pos]) {
+			l.pos++
+		}
+		return Token{Type: TokenParam, Value: string(l.input[numStart:l.pos]), Pos: start}, nil
+	}
+
+	// Dollar-quoted strings: $$...$$
+	if ch == '$' && l.pos+1 < len(l.input) && l.input[l.pos+1] == '$' {
+		return l.scanDollarString()
+	}
+
+	// PostgreSQL E'...' escaped string literals
+	if (ch == 'E' || ch == 'e') && l.pos+1 < len(l.input) && l.input[l.pos+1] == '\'' {
+		l.pos++
+		return l.scanString()
+	}
+
+	// Symbols (including vector <=>, <->, <#> and ||, ::, ->, ->>, @>, etc.)
 	if l.isSymbol(ch) {
 		return l.scanSymbol()
 	}
@@ -83,17 +105,17 @@ func (l *Lexer) skipWhitespace() {
 		if unicode.IsSpace(ch) {
 			l.pos++
 		} else if ch == '-' && l.pos+1 < len(l.input) && l.input[l.pos+1] == '-' {
-			// Skip single-line comment -- ...
 			for l.pos < len(l.input) && l.input[l.pos] != '\n' {
 				l.pos++
 			}
 		} else if ch == '/' && l.pos+1 < len(l.input) && l.input[l.pos+1] == '*' {
-			// Skip block comment /* ... */
 			l.pos += 2
 			for l.pos+1 < len(l.input) && !(l.input[l.pos] == '*' && l.input[l.pos+1] == '/') {
 				l.pos++
 			}
-			l.pos += 2
+			if l.pos+1 < len(l.input) {
+				l.pos += 2
+			}
 		} else {
 			break
 		}
@@ -101,7 +123,7 @@ func (l *Lexer) skipWhitespace() {
 }
 
 func (l *Lexer) isSymbol(ch rune) bool {
-	return strings.ContainsRune("(),;.*+-/%<>=!:[#]", ch)
+	return strings.ContainsRune("(),;.*+-/%<>=!:[#]|@~?", ch)
 }
 
 func (l *Lexer) scanSymbol() (Token, error) {
@@ -109,20 +131,19 @@ func (l *Lexer) scanSymbol() (Token, error) {
 	ch := l.input[l.pos]
 	l.pos++
 
-	// 3-char symbols: <=>, <->, <#> (Vector Distance Operators)
 	if l.pos+1 < len(l.input) {
 		three := string([]rune{ch, l.input[l.pos], l.input[l.pos+1]})
-		if three == "<=>" || three == "<->" || three == "<#>" {
+		if three == "<=>" || three == "<->" || three == "<#>" || three == "->>" || three == "!~*" {
 			l.pos += 2
 			return Token{Type: TokenSymbol, Value: three, Pos: start}, nil
 		}
 	}
 
-	// 2-char symbols: !=, <=, >=, <>, ::
 	if l.pos < len(l.input) {
 		next := l.input[l.pos]
 		two := string([]rune{ch, next})
-		if two == "!=" || two == "<=" || two == ">=" || two == "<>" || two == "::" {
+		if two == "!=" || two == "<=" || two == ">=" || two == "<>" || two == "::" ||
+			two == "||" || two == "->" || two == "@>" || two == "<@" || two == "~*" || two == "!~" {
 			l.pos++
 			return Token{Type: TokenSymbol, Value: two, Pos: start}, nil
 		}
@@ -131,9 +152,24 @@ func (l *Lexer) scanSymbol() (Token, error) {
 	return Token{Type: TokenSymbol, Value: string(ch), Pos: start}, nil
 }
 
+func (l *Lexer) scanDollarString() (Token, error) {
+	start := l.pos
+	l.pos += 2
+	var sb strings.Builder
+	for l.pos+1 < len(l.input) {
+		if l.input[l.pos] == '$' && l.input[l.pos+1] == '$' {
+			l.pos += 2
+			return Token{Type: TokenString, Value: sb.String(), Pos: start}, nil
+		}
+		sb.WriteRune(l.input[l.pos])
+		l.pos++
+	}
+	return Token{}, fmt.Errorf("unterminated dollar-quoted string at position %d", start)
+}
+
 func (l *Lexer) scanString() (Token, error) {
 	start := l.pos
-	l.pos++ // skip opening quote
+	l.pos++
 	var sb strings.Builder
 
 	for l.pos < len(l.input) {
@@ -144,38 +180,40 @@ func (l *Lexer) scanString() (Token, error) {
 				l.pos += 2
 				continue
 			}
-			l.pos++ // skip closing quote
+			l.pos++
 			return Token{Type: TokenString, Value: sb.String(), Pos: start}, nil
 		}
 		sb.WriteRune(ch)
 		l.pos++
 	}
-
 	return Token{}, fmt.Errorf("unterminated string literal at position %d", start)
 }
 
 func (l *Lexer) scanQuotedIdentifier() (Token, error) {
 	start := l.pos
-	l.pos++ // skip opening quote
+	l.pos++
 	var sb strings.Builder
 
 	for l.pos < len(l.input) {
 		ch := l.input[l.pos]
 		if ch == '"' {
+			if l.pos+1 < len(l.input) && l.input[l.pos+1] == '"' {
+				sb.WriteRune('"')
+				l.pos += 2
+				continue
+			}
 			l.pos++
 			return Token{Type: TokenIdent, Value: sb.String(), Pos: start}, nil
 		}
 		sb.WriteRune(ch)
 		l.pos++
 	}
-
 	return Token{}, fmt.Errorf("unterminated quoted identifier at position %d", start)
 }
 
 func (l *Lexer) scanNumber() (Token, error) {
 	start := l.pos
 	hasDot := false
-
 	for l.pos < len(l.input) {
 		ch := l.input[l.pos]
 		if ch == '.' {
@@ -190,7 +228,6 @@ func (l *Lexer) scanNumber() (Token, error) {
 			break
 		}
 	}
-
 	return Token{Type: TokenNumber, Value: string(l.input[start:l.pos]), Pos: start}, nil
 }
 
@@ -204,14 +241,11 @@ func (l *Lexer) scanIdentOrKeyword() (Token, error) {
 			break
 		}
 	}
-
 	val := string(l.input[start:l.pos])
 	upper := strings.ToUpper(val)
-
 	if isKeyword(upper) {
 		return Token{Type: TokenKeyword, Value: upper, Pos: start}, nil
 	}
-
 	return Token{Type: TokenIdent, Value: val, Pos: start}, nil
 }
 
@@ -226,13 +260,20 @@ var keywords = map[string]bool{
 	"ORDER": true, "BY": true, "ASC": true, "DESC": true, "LIMIT": true,
 	"OFFSET": true, "GROUP": true, "HAVING": true, "AS": true, "DISTINCT": true,
 	"PRIMARY": true, "KEY": true, "NULL": true, "TRUE": true, "FALSE": true,
-	"IS": true, "LIKE": true, "BEGIN": true, "COMMIT": true, "ROLLBACK": true,
+	"IS": true, "LIKE": true, "ILIKE": true, "BEGIN": true, "COMMIT": true, "ROLLBACK": true,
 	"START": true, "TRANSACTION": true, "SHOW": true, "IF": true, "EXISTS": true,
 	"JOIN": true, "INNER": true, "LEFT": true, "RIGHT": true, "FULL": true,
 	"OUTER": true, "ON": true, "CROSS": true, "INDEX": true, "ALTER": true,
 	"ADD": true, "COLUMN": true, "IN": true, "BETWEEN": true, "UNIQUE": true,
 	"SAVEPOINT": true, "RELEASE": true, "TO": true, "VECTOR": true,
 	"MIN": true, "MAX": true, "AVG": true, "SUM": true, "COUNT": true,
+	"WITH": true, "RECURSIVE": true, "UNION": true, "ALL": true, "ANY": true,
+	"CASE": true, "WHEN": true, "THEN": true, "ELSE": true, "END": true,
+	"CAST": true, "RETURNING": true, "CONFLICT": true, "DO": true, "NOTHING": true,
+	"DEFAULT": true, "CONSTRAINT": true, "FOREIGN": true, "REFERENCES": true,
+	"CHECK": true, "TRUNCATE": true, "DATABASE": true, "EXPLAIN": true,
+	"DISCARD": true, "DEALLOCATE": true, "ARRAY": true, "NULLS": true,
+	"FIRST": true, "LAST": true, "USING": true, "COPY": true, "STDIN": true, "STDOUT": true,
 }
 
 func isKeyword(s string) bool {

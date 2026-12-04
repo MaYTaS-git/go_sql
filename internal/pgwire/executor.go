@@ -1,6 +1,7 @@
 package pgwire
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -11,227 +12,205 @@ import (
 	"gosql/internal/storage"
 )
 
-// DispatchQuery coordinates parsing, planning, and execution of a SQL query.
+// DispatchQuery parses and executes one or more semicolon-separated SQL statements in Simple Query mode.
 func DispatchQuery(w io.Writer, queryStr string, session *Session) error {
 	trimmed := strings.TrimSpace(queryStr)
 	if trimmed == "" || trimmed == ";" {
 		return WriteEmptyQueryResponse(w)
 	}
 
-	// Handle standard client metadata & settings queries
-	if handled, err := handleSystemQueries(w, trimmed, session); handled {
-		return err
-	}
-
-	// Check LRU AST statement plan cache
-	stmt, ok := planner.GlobalPlanCache.Get(trimmed)
-	if !ok {
+	var stmts []parser.Statement
+	if ast, ok := planner.GlobalPlanCache.Get(trimmed); ok {
+		stmts = []parser.Statement{ast}
+	} else {
 		var err error
-		stmt, err = parser.ParseSQL(trimmed)
+		stmts, err = parser.ParseAllSQL(trimmed)
 		if err != nil {
-			return handleSyntaxError(w, trimmed, err)
+			_ = handleSyntaxError(w, trimmed, err)
+			if session.InTxn {
+				session.InError = true
+			}
+			return err
 		}
-		planner.GlobalPlanCache.Put(trimmed, stmt)
+		if len(stmts) == 0 {
+			return WriteEmptyQueryResponse(w)
+		}
+		if len(stmts) == 1 && !strings.Contains(strings.TrimSuffix(trimmed, ";"), ";") {
+			planner.GlobalPlanCache.Put(trimmed, stmts[0])
+		}
 	}
 
-	switch s := stmt.(type) {
-	case *parser.CreateTableStmt:
-		return HandleCreateTable(w, s, session.Database, session.Catalog, session.Engine)
-
-	case *parser.CreateIndexStmt:
-		return HandleCreateIndex(w, s, session.Database, session.Catalog, session.Engine)
-
-	case *parser.DropIndexStmt:
-		return HandleDropIndex(w, s, session.Database, session.Catalog, session.Engine)
-
-	case *parser.AlterTableStmt:
-		return HandleAlterTable(w, s, session.Database, session.Catalog, session.Engine)
-
-	case *parser.DropTableStmt:
-		return HandleDropTable(w, s, session.Database, session.Catalog, session.Engine)
-
-	case *parser.InsertStmt:
-		tx, isImplicit := session.GetOrStartTxn(false)
-		return HandleInsert(w, s, session.Database, session.Catalog, tx, isImplicit)
-
-	case *parser.UpdateStmt:
-		tx, isImplicit := session.GetOrStartTxn(false)
-		return HandleUpdate(w, s, session.Database, session.Catalog, tx, session.Engine, isImplicit)
-
-	case *parser.DeleteStmt:
-		tx, isImplicit := session.GetOrStartTxn(false)
-		return HandleDelete(w, s, session.Database, session.Catalog, tx, session.Engine, isImplicit)
-
-	case *parser.SelectStmt:
-		tx, isImplicit := session.GetOrStartTxn(true)
-		err := handleSelect(w, s, session, tx)
-		if isImplicit {
-			_ = tx.Rollback()
+	for _, stmt := range stmts {
+		if session.InError && !isAllowedInAbortedTxn(stmt) {
+			_ = WriteErrorResponse(w, "ERROR", "25P02", "current transaction is aborted, commands ignored until end of transaction block")
+			return fmt.Errorf("transaction aborted")
 		}
-		return err
+		if err := executeStatement(w, stmt, nil, true, session); err != nil {
+			if session.InTxn {
+				session.InError = true
+			}
+			return err
+		}
+	}
+	return nil
+}
 
+func executeStatement(w io.Writer, stmt parser.Statement, resultFormats []int16, sendDesc bool, session *Session) error {
+	switch s := stmt.(type) {
 	case *parser.TxnStmt:
 		return handleTxnStmt(w, s, session)
-
 	case *parser.SetStmt:
-		return WriteCommandComplete(w, "SET")
-
+		return handleSetStmt(w, s, session)
 	case *parser.ShowStmt:
-		return handleShowStmt(w, s)
-
+		return handleShowStmt(w, s, resultFormats, sendDesc, session)
+	case *parser.NoOpStmt:
+		return WriteCommandComplete(w, s.Tag)
+	case *parser.ExplainStmt:
+		return handleExplainStmt(w, s, resultFormats, sendDesc, session)
+	case *parser.CreateDatabaseStmt:
+		return handleCreateDatabase(w, s, session)
+	case *parser.DropDatabaseStmt:
+		return handleDropDatabase(w, s, session)
+	case *parser.TruncateStmt:
+		return HandleTruncate(w, s, session)
+	case *parser.CreateTableStmt:
+		return HandleCreateTable(w, s, session)
+	case *parser.DropTableStmt:
+		return HandleDropTable(w, s, session)
+	case *parser.CreateIndexStmt:
+		return HandleCreateIndex(w, s, session)
+	case *parser.DropIndexStmt:
+		return HandleDropIndex(w, s, session)
+	case *parser.AlterTableStmt:
+		return HandleAlterTable(w, s, session)
+	case *parser.InsertStmt:
+		return HandleInsert(w, s, resultFormats, sendDesc, session)
+	case *parser.UpdateStmt:
+		return HandleUpdate(w, s, resultFormats, sendDesc, session)
+	case *parser.DeleteStmt:
+		return HandleDelete(w, s, resultFormats, sendDesc, session)
+	case *parser.CopyStmt:
+		err := fmt.Errorf("COPY protocol streaming is not supported yet")
+		_ = WriteErrorResponse(w, "ERROR", "0A000", err.Error())
+		return err
+	case *parser.SelectStmt:
+		return handleSelectStmt(w, s, resultFormats, sendDesc, session)
 	default:
-		return WriteErrorResponse(w, "ERROR", "0A000", fmt.Sprintf("unsupported statement: %T", stmt))
+		err := fmt.Errorf("unsupported statement type: %T", stmt)
+		_ = WriteErrorResponse(w, "ERROR", "42601", err.Error())
+		return err
 	}
 }
 
-func handleSyntaxError(w io.Writer, query string, err error) error {
-	msg := fmt.Sprintf("syntax error: %v", err)
-	hint := "Check SQL syntax near token, or inspect documentation for valid SQL commands."
-	return WriteDetailedErrorResponse(w, "ERROR", "42601", msg, "", hint, 0)
-}
-
-func handleSelect(w io.Writer, stmt *parser.SelectStmt, session *Session, tx *storage.Txn) error {
-	p := planner.NewPlanner(session.Catalog, session.Engine)
-	plan, err := p.BuildPhysicalPlan(stmt, session.Database, tx)
+func handleSelectStmt(w io.Writer, stmt *parser.SelectStmt, resultFormats []int16, sendDesc bool, session *Session) error {
+	handled, err := tryExecutePointSelect(w, stmt, resultFormats, sendDesc, session)
 	if err != nil {
-		tables, _ := session.Catalog.ListTables(session.Database)
-		suggestion := parser.FindClosestMatch(stmt.From, tables)
-		hint := ""
-		if suggestion != "" {
-			hint = fmt.Sprintf("Did you mean %q?", suggestion)
-		}
-		return WriteDetailedErrorResponse(w, "ERROR", "42P01", err.Error(), "", hint, 0)
+		return err
+	}
+	if handled {
+		return nil
 	}
 
-	if err := plan.Init(); err != nil {
-		return WriteErrorResponse(w, "ERROR", "XX000", err.Error())
+	txn, isImplicit := session.GetOrStartTxn(true)
+	plan, err := planner.NewPlanner(session.Catalog, session.Engine).BuildPhysicalPlan(stmt, session.Database, txn)
+	if err != nil {
+		if isImplicit {
+			_ = txn.Rollback()
+		}
+		_ = WriteErrorResponse(w, "ERROR", "42000", err.Error())
+		return err
 	}
 	defer plan.Close()
 
-	schema := plan.Schema()
-	if err := WriteRowDescription(w, schema); err != nil {
+	if err := plan.Init(); err != nil {
+		if isImplicit {
+			_ = txn.Rollback()
+		}
+		_ = WriteErrorResponse(w, "ERROR", "XX000", err.Error())
 		return err
 	}
 
-	totalRows := 0
-	rowBuf := make([]any, len(schema))
+	schema := plan.Schema()
+	if sendDesc {
+		if err := WriteRowDescriptionFormats(w, schema, resultFormats); err != nil {
+			if isImplicit {
+				_ = txn.Rollback()
+			}
+			return err
+		}
+	}
 
+	rowCount := 0
 	for {
 		chunk, err := plan.Next()
 		if err != nil {
-			return WriteErrorResponse(w, "ERROR", "XX000", err.Error())
+			if isImplicit {
+				_ = txn.Rollback()
+			}
+			_ = WriteErrorResponse(w, "ERROR", "XX000", err.Error())
+			return err
 		}
 		if chunk == nil {
 			break
 		}
-
 		for i := 0; i < chunk.Length; i++ {
-			chunk.GetRow(i, rowBuf)
-			if err := WriteDataRow(w, rowBuf); err != nil {
+			if err := WriteDataRowFromChunk(w, chunk, i, schema, resultFormats, &session.RowScratch); err != nil {
+				if isImplicit {
+					_ = txn.Rollback()
+				}
 				return err
 			}
-			totalRows++
+			rowCount++
 		}
 	}
 
-	return WriteCommandComplete(w, fmt.Sprintf("SELECT %d", totalRows))
+	if isImplicit {
+		if err := txn.Commit(); err != nil {
+			_ = WriteErrorResponse(w, "ERROR", mapStorageErrCode(err), err.Error())
+			return err
+		}
+	}
+	return WriteCommandComplete(w, fmt.Sprintf("SELECT %d", rowCount))
 }
 
-func handleTxnStmt(w io.Writer, stmt *parser.TxnStmt, session *Session) error {
-	switch strings.ToUpper(stmt.Action) {
-	case "BEGIN", "START":
-		if session.InTxn {
-			return WriteCommandComplete(w, "BEGIN")
-		}
-		session.InTxn = true
-		session.ActiveTxn = storage.NewTxn(session.Engine, session.Clock, false)
-		return WriteCommandComplete(w, "BEGIN")
+func handleSyntaxError(w io.Writer, query string, err error) error {
+	_ = query
+	return WriteDetailedErrorResponse(w, "ERROR", "42601", err.Error(), "", "Check SQL syntax near the failing token.", 0)
+}
 
-	case "COMMIT":
-		if session.InTxn && session.ActiveTxn != nil {
-			err := session.ActiveTxn.Commit()
-			session.InTxn = false
-			session.ActiveTxn = nil
-			if err != nil {
-				return WriteErrorResponse(w, "ERROR", "XX000", err.Error())
-			}
-		}
-		return WriteCommandComplete(w, "COMMIT")
-
-	case "ROLLBACK":
-		if session.InTxn && session.ActiveTxn != nil {
-			_ = session.ActiveTxn.Rollback()
-			session.InTxn = false
-			session.ActiveTxn = nil
-		}
-		return WriteCommandComplete(w, "ROLLBACK")
-
-	case "SAVEPOINT":
-		return WriteCommandComplete(w, "SAVEPOINT")
-
-	case "ROLLBACK_TO":
-		return WriteCommandComplete(w, "ROLLBACK")
-
-	case "RELEASE":
-		return WriteCommandComplete(w, "RELEASE")
-
+func mapStorageErrCode(err error) string {
+	switch {
+	case errors.Is(err, storage.ErrSerializationConflict):
+		return "40001"
+	case errors.Is(err, storage.ErrDuplicateKey):
+		return "23505"
 	default:
-		return WriteCommandComplete(w, stmt.Action)
+		return "XX000"
 	}
 }
 
-func handleShowStmt(w io.Writer, stmt *parser.ShowStmt) error {
-	target := strings.ToLower(stmt.Target)
-	cols := []catalog.Column{{Name: target, Type: catalog.TypeString}}
-	if err := WriteRowDescription(w, cols); err != nil {
-		return err
+func isAllowedInAbortedTxn(stmt parser.Statement) bool {
+	tx, ok := stmt.(*parser.TxnStmt)
+	if !ok {
+		return false
 	}
-
-	val := "on"
-	if target == "server_version" {
-		val = "16.0 (GoSQL 1.0.0)"
+	switch strings.ToUpper(tx.Action) {
+	case "ROLLBACK", "ROLLBACK_TO", "ROLLBACK TO", "COMMIT", "END":
+		return true
+	default:
+		return false
 	}
-	if err := WriteDataRow(w, []any{val}); err != nil {
-		return err
-	}
-	return WriteCommandComplete(w, "SHOW")
 }
 
-func handleSystemQueries(w io.Writer, query string, session *Session) (bool, error) {
-	lower := strings.ToLower(query)
-
-	if lower == "select 1" || lower == "select 1;" {
-		cols := []catalog.Column{{Name: "?column?", Type: catalog.TypeInt32}}
-		if err := WriteRowDescription(w, cols); err != nil {
-			return true, err
+func sendSingleStringRow(w io.Writer, colName, value string, formats []int16, sendDesc bool, tag string, scratch *[]byte) error {
+	cols := []catalog.Column{{ID: 1, Name: colName, Type: catalog.TypeString}}
+	if sendDesc {
+		if err := WriteRowDescriptionFormats(w, cols, formats); err != nil {
+			return err
 		}
-		if err := WriteDataRow(w, []any{int32(1)}); err != nil {
-			return true, err
-		}
-		return true, WriteCommandComplete(w, "SELECT 1")
 	}
-
-	if strings.Contains(lower, "pg_tables") || lower == "show tables;" || lower == "show tables" {
-		cols := []catalog.Column{
-			{Name: "schemaname", Type: catalog.TypeString},
-			{Name: "tablename", Type: catalog.TypeString},
-		}
-		if err := WriteRowDescription(w, cols); err != nil {
-			return true, err
-		}
-
-		tables, err := session.Catalog.ListTables(session.Database)
-		if err != nil {
-			return true, err
-		}
-
-		for _, tbl := range tables {
-			if err := WriteDataRow(w, []any{"public", tbl}); err != nil {
-				return true, err
-			}
-		}
-		return true, WriteCommandComplete(w, fmt.Sprintf("SELECT %d", len(tables)))
+	if err := WriteDataRowFormats(w, []any{value}, cols, formats, scratch); err != nil {
+		return err
 	}
-
-	return false, nil
+	return WriteCommandComplete(w, tag)
 }

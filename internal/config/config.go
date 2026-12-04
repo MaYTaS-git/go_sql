@@ -38,10 +38,11 @@ type Config struct {
 	SlowQueryMs int    `json:"slow_query_ms"`
 
 	// Storage engine settings
-	DataDir      string `json:"data_dir"`
-	CacheSizeMB  int    `json:"cache_size_mb"`
-	MaxOpenFiles int    `json:"max_open_files"`
-	SyncWAL      bool   `json:"sync_wal"`
+	DataDir          string `json:"data_dir"`
+	CacheSizeMB      int    `json:"cache_size_mb"`
+	MaxOpenFiles     int    `json:"max_open_files"`
+	SyncWAL          bool   `json:"sync_wal"`
+	WALGroupCommitUs int    `json:"wal_group_commit_us"`
 
 	// Auth and Security
 	AuthMethod        AuthType `json:"auth_method"`
@@ -159,6 +160,12 @@ func applySetting(cfg *Config, key, val string) {
 		if mc, err := strconv.Atoi(val); err == nil {
 			cfg.MaxConnections = mc
 		}
+	case "connection_timeout":
+		if d, err := time.ParseDuration(val); err == nil {
+			cfg.ConnectionTimeout = d
+		} else if sec, err := strconv.Atoi(val); err == nil {
+			cfg.ConnectionTimeout = time.Duration(sec) * time.Second
+		}
 	case "supervised", "supervisor", "auto_restart":
 		cfg.Supervised = strings.ToLower(val) == "true" || val == "1" || strings.ToLower(val) == "yes"
 	case "log_level":
@@ -173,8 +180,16 @@ func applySetting(cfg *Config, key, val string) {
 		if cs, err := strconv.Atoi(val); err == nil {
 			cfg.CacheSizeMB = cs
 		}
+	case "max_open_files":
+		if mof, err := strconv.Atoi(val); err == nil && mof > 0 {
+			cfg.MaxOpenFiles = mof
+		}
 	case "sync_wal":
 		cfg.SyncWAL = strings.ToLower(val) == "true" || val == "1"
+	case "wal_group_commit_us":
+		if us, err := strconv.Atoi(val); err == nil && us >= 0 {
+			cfg.WALGroupCommitUs = us
+		}
 	case "auth_method":
 		cfg.AuthMethod = AuthType(strings.ToLower(val))
 	case "superuser":

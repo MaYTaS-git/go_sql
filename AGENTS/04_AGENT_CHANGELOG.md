@@ -149,3 +149,18 @@
   - `README.md`
 - **Summary:** Authored exhaustive documentation detailing all CLI commands, subcommands, command-line flags, in-server shortcuts, interactive REPL meta-commands, SQL join and vector search syntax examples, hot online backup/restore guides, web dashboard URLs, and configuration settings.
 - **Resumption State:** Production & Dev Ready.
+
+
+---
+
+### Engineering Audit & Optimization Implementation (Go 1.27.3, MVCC, PG Wire, Vectorized Execution)
+- **Files Modified / Added:**
+  - `internal/cli/client.go`: Use `net.JoinHostPort` for IPv6-safe address formatting (`go vet` clean on Go 1.27.3).
+  - `internal/config/config.go` & `internal/console/console.go`: Added `WALGroupCommitUs`, config key parsing, atomic `SyncWAL` toggle, `Flush()`, and `CompactAll()`.
+  - `internal/storage/` (`kv.go`, `codec.go`, `row_codec.go`, `mvcc.go`, `txn.go`, `txn_savepoint.go`, `storage_test.go`): Added striped write-write conflict detection, MVCC read-your-own-writes, real savepoints, range deletion, and slot-indexed binary row codecs.
+  - `internal/catalog/` (`types.go`, `schema.go`, `catalog.go`, `syscatalog.go`, `syscatalog_extra.go`, `infoschema.go`): Split catalog management cleanly `<= 300` lines/file; added stable column `Slot`s, `SERIAL`/`DEFAULT`/`UNIQUE` metadata, `pg_catalog.*`, and `information_schema.*` virtual tables with canonical `udt_name` mappings.
+  - `internal/sql/parser/` (`ast.go`, `ast_expr.go`, `lexer.go`, `parser.go`, `parser_ddl.go`, `parser_dml.go`, `parser_expr.go`, `parser_expr_cmp.go`, `parser_expr_helpers.go`, `parser_query.go`, `parser_query_tail.go`, `parser_session.go`): Full multi-statement parsing, `-- comment` empty query handling, CTEs, subqueries, `UNION`, `ON CONFLICT`, `RETURNING`, `SAVEPOINT`, 3-part `schema.table.col`, `JOIN USING`, implicit comma joins, and `FROM func()`.
+  - `internal/sql/executor/` & `internal/sql/planner/` (`scan.go`, `index_scan.go`, `point_get.go`, `projection.go`, `aggregate.go`, `aggregate_helpers.go`, `join.go`, `sort_limit.go`, `eval_func.go`, `eval_vector_kernels.go`, `cache.go`, `planner.go`, `bind.go`, `bind_walk.go`): Eliminated row boxing in scan/projection/aggregates, added `IndexScanExecutor`, Top-K sort, outer/cross hash joins, `ARRAY_AGG`, PG catalog functions, O(1) LRU `PlanCache`, and `ON CONFLICT` parameter binding.
+  - `internal/pgwire/` (`auth.go`, `conn.go`, `server.go`, `writer.go`, `writer_row.go`, `extended.go`, `extended_helpers.go`, `extended_params.go`, `executor.go`, `executor_fast.go`, `ddl.go`, `ddl_index.go`, `dml.go`, `dml_helpers.go`, `dml_upsert.go`, `pgwire_extended_test.go`): Completed full PostgreSQL v3 Extended Query protocol, MD5/SCRAM-SHA-256 auth writer flushing, TLS/`CancelRequest`, `standard_conforming_strings=on`, single-row PK point-select fast path, binary `NUMERIC` decoding, `SERIAL`/`NOT NULL`/`UNIQUE` enforcement, secondary index backfill & updates, and `pgwire` protocol integration tests.
+- **Verification Scope:**
+  - `go vet ./...`, `go test -count=1 ./...` (`CGO_ENABLED=0`), Go microbenchmarks (`internal/storage`, `internal/sql/executor`), 1M-op `gosql-bench` (disk & memory), and live TCP PostgreSQL driver/ORM tests in Go, Python, and Node.js.

@@ -1,12 +1,74 @@
 package parser
 
-import (
-	"strings"
-)
+import "strings"
+
+func (p *Parser) parseSelectWithCTE() (Statement, error) {
+	var ctes []CTE
+	if p.cur.Type == TokenKeyword && p.cur.Value == "WITH" {
+		p.nextToken()
+		if p.cur.Type == TokenKeyword && p.cur.Value == "RECURSIVE" {
+			p.nextToken()
+		}
+		for {
+			cteName, err := p.expectIdent()
+			if err != nil {
+				return nil, err
+			}
+			var cols []string
+			if p.cur.Type == TokenSymbol && p.cur.Value == "(" {
+				cols, err = p.parseIdentListParens()
+				if err != nil {
+					return nil, err
+				}
+			}
+			if err := p.expectKeyword("AS"); err != nil {
+				return nil, err
+			}
+			if p.cur.Type == TokenIdent && strings.EqualFold(p.cur.Value, "MATERIALIZED") {
+				p.nextToken()
+			}
+			if err := p.expectSymbol("("); err != nil {
+				return nil, err
+			}
+			sub, err := p.parseSelectWithCTE()
+			if err != nil {
+				return nil, err
+			}
+			if err := p.expectSymbol(")"); err != nil {
+				return nil, err
+			}
+			ctes = append(ctes, CTE{Name: cteName, Cols: cols, Query: sub.(*SelectStmt)})
+			if p.cur.Type == TokenSymbol && p.cur.Value == "," {
+				p.nextToken()
+				continue
+			}
+			break
+		}
+	}
+	stmt, err := p.parseSelect()
+	if err != nil {
+		return nil, err
+	}
+	sel := stmt.(*SelectStmt)
+	sel.CTEs = ctes
+	return sel, nil
+}
 
 func (p *Parser) parseSelect() (Statement, error) {
-	p.nextToken() // skip SELECT
-
+	if p.cur.Type == TokenSymbol && p.cur.Value == "(" {
+		p.nextToken()
+		inner, err := p.parseSelectWithCTE()
+		if err != nil {
+			return nil, err
+		}
+		if err := p.expectSymbol(")"); err != nil {
+			return nil, err
+		}
+		return p.parseSelectTail(inner.(*SelectStmt))
+	}
+	if err := p.expectKeyword("SELECT"); err != nil {
+		return nil, err
+	}
 	distinct := false
 	if p.cur.Type == TokenKeyword && p.cur.Value == "DISTINCT" {
 		distinct = true
@@ -23,20 +85,13 @@ func (p *Parser) parseSelect() (Statement, error) {
 			if err != nil {
 				return nil, err
 			}
-			alias := ""
-			if p.cur.Type == TokenKeyword && p.cur.Value == "AS" {
-				p.nextToken()
-				alias, err = p.expectIdent()
-				if err != nil {
-					return nil, err
-				}
-			} else if p.cur.Type == TokenIdent && !isReservedKeyword(p.cur.Value) {
-				alias = p.cur.Value
-				p.nextToken()
+			if colRef, ok := expr.(*ColumnRefExpr); ok && p.cur.Type == TokenSymbol && p.cur.Value == "." {
+				// handled below if table.* wasn't consumed as ColumnRef
+				_ = colRef
 			}
+			alias := p.parseOptionalAlias()
 			items = append(items, SelectItem{Expr: expr, Alias: alias})
 		}
-
 		if p.cur.Type == TokenSymbol && p.cur.Value == "," {
 			p.nextToken()
 			continue
@@ -44,51 +99,74 @@ func (p *Parser) parseSelect() (Statement, error) {
 		break
 	}
 
-	fromTable := ""
-	fromAlias := ""
+	var fromSchema, fromTable, fromAlias string
+	var fromSub *SelectStmt
 	if p.cur.Type == TokenKeyword && p.cur.Value == "FROM" {
 		p.nextToken()
-		var err error
-		fromTable, err = p.expectIdent()
-		if err != nil {
-			return nil, err
-		}
-		if p.cur.Type == TokenKeyword && p.cur.Value == "AS" {
+		if p.cur.Type == TokenSymbol && p.cur.Value == "(" {
 			p.nextToken()
-			fromAlias, _ = p.expectIdent()
-		} else if p.cur.Type == TokenIdent && !isReservedKeyword(p.cur.Value) {
-			fromAlias = p.cur.Value
-			p.nextToken()
+			sub, err := p.parseSelectWithCTE()
+			if err != nil {
+				return nil, err
+			}
+			if err := p.expectSymbol(")"); err != nil {
+				return nil, err
+			}
+			fromSub = sub.(*SelectStmt)
+		} else {
+			var err error
+			fromSchema, fromTable, err = p.parseQualifiedName()
+			if err != nil {
+				return nil, err
+			}
+			if p.cur.Type == TokenSymbol && p.cur.Value == "(" {
+				fnExpr, err := p.parseFuncCall(fromSchema, fromTable)
+				if err != nil {
+					return nil, err
+				}
+				fnAlias := strings.ToLower(fromTable)
+				fromSub = &SelectStmt{
+					Items: []SelectItem{{Expr: fnExpr, Alias: fnAlias}},
+				}
+				fromSchema = ""
+				fromTable = ""
+			}
 		}
+		fromAlias = p.parseOptionalTableAlias()
 	}
 
-	// Parse JOIN clauses: [INNER | LEFT | RIGHT | CROSS] JOIN table [AS alias] ON expr
 	var joins []JoinClause
 	for {
 		joinType := "INNER"
-		if p.cur.Type == TokenKeyword && (p.cur.Value == "INNER" || p.cur.Value == "LEFT" || p.cur.Value == "RIGHT" || p.cur.Value == "CROSS") {
+		if p.cur.Type == TokenKeyword && (p.cur.Value == "INNER" || p.cur.Value == "LEFT" || p.cur.Value == "RIGHT" || p.cur.Value == "FULL" || p.cur.Value == "CROSS") {
 			joinType = p.cur.Value
 			p.nextToken()
 			if p.cur.Type == TokenKeyword && p.cur.Value == "OUTER" {
 				p.nextToken()
 			}
 		}
-
 		if p.cur.Type == TokenKeyword && p.cur.Value == "JOIN" {
 			p.nextToken()
-			jTable, err := p.expectIdent()
-			if err != nil {
-				return nil, err
-			}
-			jAlias := ""
-			if p.cur.Type == TokenKeyword && p.cur.Value == "AS" {
+			var jSchema, jTable string
+			var jSub *SelectStmt
+			var err error
+			if p.cur.Type == TokenSymbol && p.cur.Value == "(" {
 				p.nextToken()
-				jAlias, _ = p.expectIdent()
-			} else if p.cur.Type == TokenIdent && !isReservedKeyword(p.cur.Value) {
-				jAlias = p.cur.Value
-				p.nextToken()
+				sub, err := p.parseSelectWithCTE()
+				if err != nil {
+					return nil, err
+				}
+				if err := p.expectSymbol(")"); err != nil {
+					return nil, err
+				}
+				jSub = sub.(*SelectStmt)
+			} else {
+				jSchema, jTable, err = p.parseQualifiedName()
+				if err != nil {
+					return nil, err
+				}
 			}
-
+			jAlias := p.parseOptionalTableAlias()
 			var onExpr Expression
 			if p.cur.Type == TokenKeyword && p.cur.Value == "ON" {
 				p.nextToken()
@@ -96,14 +174,59 @@ func (p *Parser) parseSelect() (Statement, error) {
 				if err != nil {
 					return nil, err
 				}
+			} else if p.cur.Type == TokenKeyword && p.cur.Value == "USING" {
+				p.nextToken()
+				uCols, err := p.parseIdentListParens()
+				if err != nil {
+					return nil, err
+				}
+				leftName := fromAlias
+				if leftName == "" {
+					leftName = fromTable
+				}
+				rightName := jAlias
+				if rightName == "" {
+					rightName = jTable
+				}
+				for _, uc := range uCols {
+					eq := &BinaryOpExpr{
+						Left:  &ColumnRefExpr{Table: leftName, Name: uc},
+						Op:    "=",
+						Right: &ColumnRefExpr{Table: rightName, Name: uc},
+					}
+					if onExpr == nil {
+						onExpr = eq
+					} else {
+						onExpr = &BinaryOpExpr{Left: onExpr, Op: "AND", Right: eq}
+					}
+				}
 			}
-
-			joins = append(joins, JoinClause{
-				Type:  joinType,
-				Table: jTable,
-				Alias: jAlias,
-				On:    onExpr,
-			})
+			joins = append(joins, JoinClause{Type: joinType, Schema: jSchema, Table: jTable, FromSubquery: jSub, Alias: jAlias, On: onExpr})
+			continue
+		}
+		if p.cur.Type == TokenSymbol && p.cur.Value == "," {
+			p.nextToken()
+			var jSchema, jTable string
+			var jSub *SelectStmt
+			var err error
+			if p.cur.Type == TokenSymbol && p.cur.Value == "(" {
+				p.nextToken()
+				sub, err := p.parseSelectWithCTE()
+				if err != nil {
+					return nil, err
+				}
+				if err := p.expectSymbol(")"); err != nil {
+					return nil, err
+				}
+				jSub = sub.(*SelectStmt)
+			} else {
+				jSchema, jTable, err = p.parseQualifiedName()
+				if err != nil {
+					return nil, err
+				}
+			}
+			jAlias := p.parseOptionalTableAlias()
+			joins = append(joins, JoinClause{Type: "CROSS", Schema: jSchema, Table: jTable, FromSubquery: jSub, Alias: jAlias})
 			continue
 		}
 		break
@@ -149,153 +272,17 @@ func (p *Parser) parseSelect() (Statement, error) {
 		}
 	}
 
-	var orderBy []OrderByItem
-	if p.cur.Type == TokenKeyword && p.cur.Value == "ORDER" {
-		p.nextToken()
-		if err := p.expectKeyword("BY"); err != nil {
-			return nil, err
-		}
-		for {
-			ordExpr, err := p.ParseExpression()
-			if err != nil {
-				return nil, err
-			}
-			desc := false
-			if p.cur.Type == TokenKeyword && p.cur.Value == "DESC" {
-				desc = true
-				p.nextToken()
-			} else if p.cur.Type == TokenKeyword && p.cur.Value == "ASC" {
-				p.nextToken()
-			}
-			orderBy = append(orderBy, OrderByItem{Expr: ordExpr, Desc: desc})
-			if p.cur.Type == TokenSymbol && p.cur.Value == "," {
-				p.nextToken()
-				continue
-			}
-			break
-		}
+	sel := &SelectStmt{
+		Distinct:     distinct,
+		Items:        items,
+		FromSchema:   fromSchema,
+		From:         fromTable,
+		FromSubquery: fromSub,
+		FromAlias:    fromAlias,
+		Joins:        joins,
+		Where:        whereExpr,
+		GroupBy:      groupBy,
+		Having:       havingExpr,
 	}
-
-	var limitExpr Expression
-	if p.cur.Type == TokenKeyword && p.cur.Value == "LIMIT" {
-		p.nextToken()
-		var err error
-		limitExpr, err = p.ParseExpression()
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	var offsetExpr Expression
-	if p.cur.Type == TokenKeyword && p.cur.Value == "OFFSET" {
-		p.nextToken()
-		var err error
-		offsetExpr, err = p.ParseExpression()
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	return &SelectStmt{
-		Distinct:  distinct,
-		Items:     items,
-		From:      fromTable,
-		FromAlias: fromAlias,
-		Joins:     joins,
-		Where:     whereExpr,
-		GroupBy:   groupBy,
-		Having:    havingExpr,
-		OrderBy:   orderBy,
-		Limit:     limitExpr,
-		Offset:    offsetExpr,
-	}, nil
-}
-
-func (p *Parser) parseUpdate() (Statement, error) {
-	p.nextToken() // skip UPDATE
-	tblName, err := p.expectIdent()
-	if err != nil {
-		return nil, err
-	}
-
-	if err := p.expectKeyword("SET"); err != nil {
-		return nil, err
-	}
-
-	var assignments []Assignment
-	for {
-		colName, err := p.expectIdent()
-		if err != nil {
-			return nil, err
-		}
-
-		if err := p.expectSymbol("="); err != nil {
-			return nil, err
-		}
-
-		valExpr, err := p.ParseExpression()
-		if err != nil {
-			return nil, err
-		}
-		assignments = append(assignments, Assignment{
-			Column: strings.ToLower(colName),
-			Value:  valExpr,
-		})
-
-		if p.cur.Type == TokenSymbol && p.cur.Value == "," {
-			p.nextToken()
-			continue
-		}
-		break
-	}
-
-	var whereExpr Expression
-	if p.cur.Type == TokenKeyword && p.cur.Value == "WHERE" {
-		p.nextToken()
-		whereExpr, err = p.ParseExpression()
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	return &UpdateStmt{
-		TableName:   tblName,
-		Assignments: assignments,
-		Where:       whereExpr,
-	}, nil
-}
-
-func (p *Parser) parseDelete() (Statement, error) {
-	p.nextToken() // skip DELETE
-	if p.cur.Type == TokenKeyword && p.cur.Value == "FROM" {
-		p.nextToken()
-	}
-
-	tblName, err := p.expectIdent()
-	if err != nil {
-		return nil, err
-	}
-
-	var whereExpr Expression
-	if p.cur.Type == TokenKeyword && p.cur.Value == "WHERE" {
-		p.nextToken()
-		whereExpr, err = p.ParseExpression()
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	return &DeleteStmt{
-		TableName: tblName,
-		Where:     whereExpr,
-	}, nil
-}
-
-func isReservedKeyword(val string) bool {
-	upper := strings.ToUpper(val)
-	switch upper {
-	case "WHERE", "JOIN", "INNER", "LEFT", "RIGHT", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "SET", "VALUES", "FROM", "ON":
-		return true
-	}
-	return false
+	return p.parseSelectTail(sel)
 }

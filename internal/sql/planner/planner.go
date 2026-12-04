@@ -14,6 +14,7 @@ import (
 type Planner struct {
 	catalog *catalog.Catalog
 	engine  *storage.Engine
+	ctes    map[string]*catalog.VirtualTable
 }
 
 // NewPlanner creates a new Planner instance.
@@ -35,62 +36,96 @@ func (p *Planner) BuildPhysicalPlan(stmt parser.Statement, dbName string, txn *s
 }
 
 func (p *Planner) buildSelectPlan(stmt *parser.SelectStmt, dbName string, txn *storage.Txn) (executor.Executor, error) {
-	// Dual/Scalar select (no FROM clause e.g. SELECT 1+1, version())
-	if stmt.From == "" {
-		dummySchema := []catalog.Column{{ID: 1, Name: "dummy", Type: catalog.TypeInt64}}
-		base := executor.NewValuesExecutor(dummySchema, [][]any{{int64(1)}})
-		return executor.NewProjectionExecutor(base, stmt.Items), nil
+	// Materialize CTEs (WITH ...) into virtual relations scoped to this query
+	if len(stmt.CTEs) > 0 {
+		if p.ctes == nil {
+			p.ctes = make(map[string]*catalog.VirtualTable, len(stmt.CTEs))
+		}
+		for _, cte := range stmt.CTEs {
+			plan, err := p.buildSelectPlan(cte.Query, dbName, txn)
+			if err != nil {
+				return nil, err
+			}
+			cols, rows, err := materializePlan(plan)
+			if err != nil {
+				return nil, err
+			}
+			for i := range cte.Cols {
+				if i < len(cols) {
+					cols[i].Name = cte.Cols[i]
+				}
+			}
+			p.ctes[strings.ToLower(cte.Name)] = &catalog.VirtualTable{Columns: cols, Rows: rows}
+		}
 	}
 
-	table, err := p.catalog.GetTable(dbName, stmt.From)
-	if err != nil {
-		return nil, err
+	// Dual/Scalar select (no FROM clause e.g. SELECT 1+1, version())
+	if stmt.From == "" && stmt.FromSubquery == nil {
+		dummySchema := []catalog.Column{{ID: 1, Name: "dummy", Type: catalog.TypeInt64}}
+		base := executor.NewValuesExecutor(dummySchema, [][]any{{int64(1)}})
+		proj := executor.NewProjectionExecutor(base, stmt.Items)
+		return applyUnionIfAny(p, proj, stmt, dbName, txn)
 	}
 
 	var current executor.Executor
+	var baseTable *catalog.Table
+	var err error
+	usedFastPointOrIndex := false
 
-	// Fast-path: O(1) Point lookup by Primary Key
-	if len(stmt.Joins) == 0 && stmt.Where != nil {
-		if pkBytes := ExtractSinglePKBytes(table, stmt.Where); pkBytes != nil {
-			current = executor.NewPointGetExecutor(table, txn, pkBytes)
+	if stmt.FromSubquery == nil && len(stmt.Joins) == 0 && p.ctes[strings.ToLower(stmt.From)] == nil {
+		if tbl, tblErr := p.catalog.GetTable(dbName, stmt.From); tblErr == nil {
+			baseTable = tbl
+			if stmt.Where != nil {
+				if pkBytes := ExtractSinglePKBytes(tbl, stmt.Where); pkBytes != nil {
+					current = executor.NewPointGetExecutor(tbl, txn, pkBytes)
+					usedFastPointOrIndex = true
+				} else if idx, idxBytes := ExtractIndexLookup(tbl, stmt.Where); idxBytes != nil {
+					current = executor.NewIndexScanExecutor(tbl, idx, txn, p.engine, idxBytes)
+					if binOp, ok := stmt.Where.(*parser.BinaryOpExpr); ok && (binOp.Op == "=" || binOp.Op == "==") {
+						usedFastPointOrIndex = true
+					}
+				}
+			}
 		}
 	}
 
 	if current == nil {
-		current = executor.NewScanExecutor(table, txn, p.engine)
+		baseAlias := stmt.FromAlias
+		if baseAlias == "" {
+			baseAlias = stmt.From
+		}
+		current, baseTable, err = p.resolveRelation(stmt.FromSchema, stmt.From, baseAlias, stmt.FromSubquery, dbName, txn)
+		if err != nil {
+			return nil, err
+		}
 
-		// Process JOIN clauses (INNER / LEFT JOIN)
 		for _, join := range stmt.Joins {
-			jTable, err := p.catalog.GetTable(dbName, join.Table)
+			jAlias := join.Alias
+			if jAlias == "" {
+				jAlias = join.Table
+			}
+			rightExec, _, err := p.resolveRelation(join.Schema, join.Table, jAlias, join.FromSubquery, dbName, txn)
 			if err != nil {
 				return nil, err
 			}
-			rightScan := executor.NewScanExecutor(jTable, txn, p.engine)
-
-			// Extract equi-join keys from ON clause
 			var leftKey, rightKey parser.Expression
 			if binOp, ok := join.On.(*parser.BinaryOpExpr); ok && (binOp.Op == "=" || binOp.Op == "==") {
 				leftKey = binOp.Left
 				rightKey = binOp.Right
-			} else {
-				leftKey = &parser.LiteralExpr{Value: 1}
-				rightKey = &parser.LiteralExpr{Value: 1}
 			}
-
-			current = executor.NewHashJoinExecutor(current, rightScan, leftKey, rightKey)
-		}
-
-		// Filter operator (WHERE)
-		if stmt.Where != nil {
-			current = executor.NewFilterExecutor(current, stmt.Where)
+			current = executor.NewTypedHashJoinExecutor(current, rightExec, join.Type, leftKey, rightKey)
 		}
 	}
+	_ = baseTable
 
-	// Check if aggregation needed (GROUP BY or aggregate function in select list)
-	hasAgg := len(stmt.GroupBy) > 0
+	if !usedFastPointOrIndex && stmt.Where != nil {
+		current = executor.NewFilterExecutor(current, stmt.Where)
+	}
+
+	hasAgg := len(stmt.GroupBy) > 0 || stmt.Having != nil
 	if !hasAgg {
 		for _, item := range stmt.Items {
-			if _, ok := item.Expr.(*parser.FuncCallExpr); ok {
+			if isAggregateExpr(item.Expr) {
 				hasAgg = true
 				break
 			}
@@ -98,20 +133,17 @@ func (p *Planner) buildSelectPlan(stmt *parser.SelectStmt, dbName string, txn *s
 	}
 
 	if hasAgg {
-		current = executor.NewAggregateExecutor(current, stmt.GroupBy, stmt.Items)
+		current = executor.NewAggregateExecutorWithHaving(current, stmt.GroupBy, stmt.Items, stmt.Having)
 	} else {
 		current = executor.NewProjectionExecutor(current, stmt.Items)
 	}
 
-	// Sort operator (ORDER BY, including Vector embedding distances)
-	if len(stmt.OrderBy) > 0 {
-		current = executor.NewSortExecutor(current, stmt.OrderBy)
+	if stmt.Distinct {
+		current = executor.NewDistinctExecutor(current)
 	}
 
-	// Limit and Offset operator
 	var limitVal int64 = -1
 	var offsetVal int64 = 0
-
 	if stmt.Limit != nil {
 		if lit, ok := stmt.Limit.(*parser.LiteralExpr); ok {
 			if n, ok := lit.Value.(int64); ok {
@@ -127,95 +159,63 @@ func (p *Planner) buildSelectPlan(stmt *parser.SelectStmt, dbName string, txn *s
 		}
 	}
 
+	if len(stmt.OrderBy) > 0 {
+		if limitVal >= 0 && offsetVal >= 0 {
+			current = executor.NewTopKSortExecutor(current, stmt.OrderBy, int(limitVal+offsetVal))
+		} else {
+			current = executor.NewSortExecutor(current, stmt.OrderBy)
+		}
+	}
+
 	if limitVal >= 0 || offsetVal > 0 {
 		current = executor.NewLimitExecutor(current, limitVal, offsetVal)
 	}
 
-	return current, nil
+	return applyUnionIfAny(p, current, stmt, dbName, txn)
 }
 
-// ExtractSinglePKBytes inspects an expression to see if it specifies an equality predicate on the primary key.
-func ExtractSinglePKBytes(table *catalog.Table, expr parser.Expression) []byte {
-	if len(table.PrimaryKey) != 1 || expr == nil {
-		return nil
-	}
-	pkColID := table.PrimaryKey[0]
-	var pkCol *catalog.Column
-	for i := range table.Columns {
-		if table.Columns[i].ID == pkColID {
-			pkCol = &table.Columns[i]
-			break
+func (p *Planner) resolveRelation(schema, table, alias string, sub *parser.SelectStmt, dbName string, txn *storage.Txn) (executor.Executor, *catalog.Table, error) {
+	var exec executor.Executor
+	var tbl *catalog.Table
+
+	if sub != nil {
+		subPlan, err := p.buildSelectPlan(sub, dbName, txn)
+		if err != nil {
+			return nil, nil, err
 		}
-	}
-	if pkCol == nil {
-		return nil
-	}
-
-	binOp, ok := expr.(*parser.BinaryOpExpr)
-	if !ok || (binOp.Op != "=" && binOp.Op != "==") {
-		return nil
-	}
-
-	var colRef *parser.ColumnRefExpr
-	var lit *parser.LiteralExpr
-
-	if c, ok := binOp.Left.(*parser.ColumnRefExpr); ok {
-		if l, ok := binOp.Right.(*parser.LiteralExpr); ok {
-			colRef = c
-			lit = l
+		cols, rows, err := materializePlan(subPlan)
+		if err != nil {
+			return nil, nil, err
 		}
-	} else if c, ok := binOp.Right.(*parser.ColumnRefExpr); ok {
-		if l, ok := binOp.Left.(*parser.LiteralExpr); ok {
-			colRef = c
-			lit = l
+		exec = executor.NewValuesExecutor(cols, rows)
+	} else if cte, ok := p.ctes[strings.ToLower(table)]; ok && schema == "" {
+		exec = executor.NewValuesExecutor(cte.Columns, cte.Rows)
+	} else if schema != "" {
+		if vt, ok := p.catalog.LookupVirtualTable(dbName, schema, table); ok {
+			exec = executor.NewValuesExecutor(vt.Columns, vt.Rows)
+		} else if strings.EqualFold(schema, "public") {
+			t, err := p.catalog.GetTable(dbName, table)
+			if err != nil {
+				return nil, nil, err
+			}
+			tbl = t
+			exec = executor.NewScanExecutor(t, txn, p.engine)
+		} else {
+			return nil, nil, fmt.Errorf("table %q.%q does not exist", schema, table)
 		}
-	}
-
-	if colRef == nil || lit == nil {
-		return nil
-	}
-
-	if !strings.EqualFold(colRef.Name, pkCol.Name) {
-		return nil
-	}
-
-	switch pkCol.Type {
-	case catalog.TypeInt64, catalog.TypeInt32:
-		var n int64
-		switch v := lit.Value.(type) {
-		case int64:
-			n = v
-		case int:
-			n = int64(v)
-		case float64:
-			n = int64(v)
-		default:
-			return nil
-		}
-		return storage.EncodeInt64(nil, n)
-
-	case catalog.TypeString:
-		if s, ok := lit.Value.(string); ok {
-			return storage.EncodeString(nil, s)
-		}
-
-	case catalog.TypeBytes:
-		if b, ok := lit.Value.([]byte); ok {
-			return storage.EncodeString(nil, string(b))
+	} else {
+		if t, err := p.catalog.GetTable(dbName, table); err == nil {
+			tbl = t
+			exec = executor.NewScanExecutor(t, txn, p.engine)
+		} else if vt, ok := p.catalog.LookupVirtualTable(dbName, "", table); ok {
+			exec = executor.NewValuesExecutor(vt.Columns, vt.Rows)
+		} else {
+			return nil, nil, err
 		}
 	}
 
-	return nil
-}
-
-// SystemFunctionResult evaluates standard PostgreSQL system information functions.
-func SystemFunctionResult(fnName string) (any, bool) {
-	switch strings.ToLower(fnName) {
-	case "version":
-		return "PostgreSQL 16.0 (GoSQL High-Performance Engine 1.0.0)", true
-	case "current_schema", "current_database":
-		return "public", true
-	default:
-		return nil, false
+	if alias != "" {
+		exec = newAliasedExecutor(exec, alias)
 	}
+	return exec, tbl, nil
 }

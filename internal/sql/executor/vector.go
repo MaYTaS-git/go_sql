@@ -19,6 +19,7 @@ type ColumnVector struct {
 	Strings  []string
 	Bytes    [][]byte
 	Bools    []bool
+	Vectors  [][]float64
 }
 
 // EnsureCapacity allocates internal slices if needed.
@@ -30,18 +31,39 @@ func (cv *ColumnVector) EnsureCapacity(cap int) {
 		cv.Strings = make([]string, cap)
 		cv.Bytes = make([][]byte, cap)
 		cv.Bools = make([]bool, cap)
+		cv.Vectors = make([][]float64, cap)
 	}
 }
 
-// Reset clears column vector data without deallocating slices.
-func (cv *ColumnVector) Reset() {
-	for i := range cv.Nulls {
-		cv.Nulls[i] = false
-		cv.Int64s[i] = 0
-		cv.Float64s[i] = 0
-		cv.Strings[i] = ""
-		cv.Bytes[i] = nil
-		cv.Bools[i] = false
+// ResetN clears up to n rows in the column vector without touching unused tail slots.
+func (cv *ColumnVector) ResetN(n int) {
+	if n <= 0 {
+		return
+	}
+	if n > len(cv.Nulls) {
+		n = len(cv.Nulls)
+	}
+	clear(cv.Nulls[:n])
+	switch cv.Type {
+	case catalog.TypeBool:
+		clear(cv.Bools[:n])
+	case catalog.TypeInt16, catalog.TypeInt32, catalog.TypeInt64, catalog.TypeTimestamp:
+		clear(cv.Int64s[:n])
+	case catalog.TypeFloat32, catalog.TypeFloat64:
+		clear(cv.Float64s[:n])
+	case catalog.TypeString, catalog.TypeJSON, catalog.TypeUUID, catalog.TypeNumeric:
+		clear(cv.Strings[:n])
+	case catalog.TypeBytes:
+		clear(cv.Bytes[:n])
+	case catalog.TypeVector:
+		clear(cv.Vectors[:n])
+	default:
+		clear(cv.Int64s[:n])
+		clear(cv.Float64s[:n])
+		clear(cv.Strings[:n])
+		clear(cv.Bytes[:n])
+		clear(cv.Bools[:n])
+		clear(cv.Vectors[:n])
 	}
 }
 
@@ -49,17 +71,23 @@ func (cv *ColumnVector) Reset() {
 type BatchChunk struct {
 	Capacity  int
 	Length    int
+	RawLen    int
 	Columns   []ColumnVector
-	SelVector []uint16 // Row indices when filtered
+	SelVector []uint16
 	HasSel    bool
 }
 
-// Reset resets chunk length and columns.
+// Reset clears active rows and selection metadata without zeroing unused capacity.
 func (bc *BatchChunk) Reset() {
+	n := bc.RawLen
+	if bc.Length > n {
+		n = bc.Length
+	}
 	bc.Length = 0
+	bc.RawLen = 0
 	bc.HasSel = false
 	for i := range bc.Columns {
-		bc.Columns[i].Reset()
+		bc.Columns[i].ResetN(n)
 	}
 }
 
@@ -86,6 +114,11 @@ func (bc *BatchChunk) AppendRow(vals []any) {
 			cv.Int64s[idx] = int64(val)
 			if cv.Type == catalog.TypeUnknown {
 				cv.Type = catalog.TypeInt64
+			}
+		case int16:
+			cv.Int64s[idx] = int64(val)
+			if cv.Type == catalog.TypeUnknown {
+				cv.Type = catalog.TypeInt16
 			}
 		case int32:
 			cv.Int64s[idx] = int64(val)
@@ -117,18 +150,23 @@ func (bc *BatchChunk) AppendRow(vals []any) {
 			if cv.Type == catalog.TypeUnknown {
 				cv.Type = catalog.TypeBytes
 			}
+		case []float64:
+			cv.Vectors[idx] = val
+			if cv.Type == catalog.TypeUnknown {
+				cv.Type = catalog.TypeVector
+			}
 		default:
-			str := fmt.Sprintf("%v", val)
-			cv.Strings[idx] = str
+			cv.Strings[idx] = fmt.Sprintf("%v", val)
 			if cv.Type == catalog.TypeUnknown {
 				cv.Type = catalog.TypeString
 			}
 		}
 	}
 	bc.Length++
+	bc.RawLen = bc.Length
 }
 
-// GetValue returns the column value at row index.
+// GetValue returns the column value at logical rowIdx.
 func (bc *BatchChunk) GetValue(colIdx, rowIdx int) any {
 	if colIdx >= len(bc.Columns) || rowIdx >= bc.Length {
 		return nil
@@ -144,15 +182,20 @@ func (bc *BatchChunk) GetValue(colIdx, rowIdx int) any {
 	switch cv.Type {
 	case catalog.TypeBool:
 		return cv.Bools[actualRow]
-	case catalog.TypeInt16, catalog.TypeInt32, catalog.TypeInt64:
+	case catalog.TypeInt16, catalog.TypeInt32, catalog.TypeInt64, catalog.TypeTimestamp:
 		return cv.Int64s[actualRow]
 	case catalog.TypeFloat32, catalog.TypeFloat64:
 		return cv.Float64s[actualRow]
-	case catalog.TypeString:
+	case catalog.TypeString, catalog.TypeJSON, catalog.TypeUUID, catalog.TypeNumeric:
 		return cv.Strings[actualRow]
 	case catalog.TypeBytes:
 		return cv.Bytes[actualRow]
+	case catalog.TypeVector:
+		return cv.Vectors[actualRow]
 	default:
+		if cv.Vectors[actualRow] != nil {
+			return cv.Vectors[actualRow]
+		}
 		if cv.Strings[actualRow] != "" {
 			return cv.Strings[actualRow]
 		}
@@ -166,7 +209,7 @@ func (bc *BatchChunk) GetValue(colIdx, rowIdx int) any {
 	}
 }
 
-// GetRow copies all column values for rowIdx into dest.
+// GetRow copies all column values for logical rowIdx into dest.
 func (bc *BatchChunk) GetRow(rowIdx int, dest []any) {
 	for i := 0; i < len(bc.Columns) && i < len(dest); i++ {
 		dest[i] = bc.GetValue(i, rowIdx)

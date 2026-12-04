@@ -5,16 +5,13 @@ type Statement interface {
 	statementNode()
 }
 
-// Expression represents a SQL expression.
-type Expression interface {
-	expressionNode()
-}
-
 // CreateTableStmt represents CREATE TABLE statement.
 type CreateTableStmt struct {
+	Schema      string
 	TableName   string
 	IfNotExists bool
 	Columns     []ColumnDef
+	PrimaryKeys []string
 }
 
 func (s *CreateTableStmt) statementNode() {}
@@ -24,24 +21,53 @@ type ColumnDef struct {
 	Name         string
 	Type         string
 	IsPrimaryKey bool
+	IsUnique     bool
+	IsSerial     bool
 	Nullable     bool
 	DefaultValue Expression
 }
 
 // DropTableStmt represents DROP TABLE statement.
 type DropTableStmt struct {
+	Schema    string
 	TableName string
 	IfExists  bool
 }
 
 func (s *DropTableStmt) statementNode() {}
 
+// TruncateStmt represents TRUNCATE TABLE statement.
+type TruncateStmt struct {
+	Schema    string
+	TableName string
+}
+
+func (s *TruncateStmt) statementNode() {}
+
+// CreateDatabaseStmt represents CREATE DATABASE statement.
+type CreateDatabaseStmt struct {
+	DatabaseName string
+	IfNotExists  bool
+}
+
+func (s *CreateDatabaseStmt) statementNode() {}
+
+// DropDatabaseStmt represents DROP DATABASE statement.
+type DropDatabaseStmt struct {
+	DatabaseName string
+	IfExists     bool
+}
+
+func (s *DropDatabaseStmt) statementNode() {}
+
 // CreateIndexStmt represents CREATE [UNIQUE] INDEX ... ON table (cols).
 type CreateIndexStmt struct {
-	IndexName string
-	TableName string
-	Columns   []string
-	IsUnique  bool
+	IndexName   string
+	TableName   string
+	Columns     []string
+	IsUnique    bool
+	IfNotExists bool
+	Using       string
 }
 
 func (s *CreateIndexStmt) statementNode() {}
@@ -57,27 +83,39 @@ func (s *DropIndexStmt) statementNode() {}
 // AlterTableStmt represents ALTER TABLE table [ADD COLUMN | DROP COLUMN].
 type AlterTableStmt struct {
 	TableName      string
-	Action         string // "ADD_COLUMN", "DROP_COLUMN"
+	Action         string
 	Column         ColumnDef
 	DropColumnName string
 }
 
 func (s *AlterTableStmt) statementNode() {}
 
-// InsertStmt represents INSERT INTO table VALUES (...)
+// UpsertClause represents ON CONFLICT (...) DO NOTHING | DO UPDATE SET ...
+type UpsertClause struct {
+	TargetCols  []string
+	DoNothing   bool
+	Assignments []Assignment
+}
+
+// InsertStmt represents INSERT INTO table ... VALUES (...) [ON CONFLICT ...] [RETURNING ...]
 type InsertStmt struct {
-	TableName string
-	Columns   []string
-	Values    [][]Expression
+	Schema     string
+	TableName  string
+	Columns    []string
+	Values     [][]Expression
+	OnConflict *UpsertClause
+	Returning  []SelectItem
 }
 
 func (s *InsertStmt) statementNode() {}
 
-// UpdateStmt represents UPDATE table SET col = expr WHERE condition.
+// UpdateStmt represents UPDATE table SET col = expr WHERE condition [RETURNING ...].
 type UpdateStmt struct {
+	Schema      string
 	TableName   string
 	Assignments []Assignment
 	Where       Expression
+	Returning   []SelectItem
 }
 
 func (s *UpdateStmt) statementNode() {}
@@ -88,20 +126,24 @@ type Assignment struct {
 	Value  Expression
 }
 
-// DeleteStmt represents DELETE FROM table WHERE condition.
+// DeleteStmt represents DELETE FROM table WHERE condition [RETURNING ...].
 type DeleteStmt struct {
+	Schema    string
 	TableName string
 	Where     Expression
+	Returning []SelectItem
 }
 
 func (s *DeleteStmt) statementNode() {}
 
 // JoinClause represents JOIN table ON condition.
 type JoinClause struct {
-	Type  string // "INNER", "LEFT", "RIGHT", "CROSS"
-	Table string
-	Alias string
-	On    Expression
+	Type         string // "INNER", "LEFT", "RIGHT", "FULL", "CROSS"
+	Schema       string
+	Table        string
+	FromSubquery *SelectStmt
+	Alias        string
+	On           Expression
 }
 
 // SelectItem represents an item in the SELECT projection list.
@@ -109,6 +151,7 @@ type SelectItem struct {
 	Expr  Expression
 	Alias string
 	IsAll bool
+	Table string
 }
 
 // OrderByItem represents an expression in ORDER BY clause.
@@ -117,27 +160,39 @@ type OrderByItem struct {
 	Desc bool
 }
 
-// SelectStmt represents SELECT ... FROM table JOIN ... WHERE ... GROUP BY ... ORDER BY ... LIMIT ...
+// CTE represents a WITH Common Table Expression.
+type CTE struct {
+	Name  string
+	Cols  []string
+	Query *SelectStmt
+}
+
+// SelectStmt represents SELECT ... FROM ... JOIN ... WHERE ... GROUP BY ... ORDER BY ... LIMIT ...
 type SelectStmt struct {
-	Distinct bool
-	Items    []SelectItem
-	From     string
-	FromAlias string
-	Joins    []JoinClause
-	Where    Expression
-	GroupBy  []Expression
-	Having   Expression
-	OrderBy  []OrderByItem
-	Limit    Expression
-	Offset   Expression
+	CTEs         []CTE
+	Distinct     bool
+	Items        []SelectItem
+	FromSchema   string
+	From         string
+	FromSubquery *SelectStmt
+	FromAlias    string
+	Joins        []JoinClause
+	Where        Expression
+	GroupBy      []Expression
+	Having       Expression
+	OrderBy      []OrderByItem
+	Limit        Expression
+	Offset       Expression
+	Union        *SelectStmt
+	UnionAll     bool
 }
 
 func (s *SelectStmt) statementNode() {}
 
 // TxnStmt represents BEGIN, COMMIT, ROLLBACK, or SAVEPOINT.
 type TxnStmt struct {
-	Action string // "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "ROLLBACK_TO", "RELEASE"
-	Name   string // for savepoints
+	Action string
+	Name   string
 }
 
 func (s *TxnStmt) statementNode() {}
@@ -157,78 +212,27 @@ type ShowStmt struct {
 
 func (s *ShowStmt) statementNode() {}
 
-// LiteralExpr represents scalar literals (int, float, string, bool, null).
-type LiteralExpr struct {
-	Value any
+// ExplainStmt represents EXPLAIN [ANALYZE] <stmt>.
+type ExplainStmt struct {
+	Analyze bool
+	Inner   Statement
 }
 
-func (e *LiteralExpr) expressionNode() {}
+func (s *ExplainStmt) statementNode() {}
 
-// VectorLiteralExpr represents vector embedding literal '[0.1, 0.2, 0.3]'.
-type VectorLiteralExpr struct {
-	Values []float64
+// NoOpStmt represents harmless session commands like DISCARD ALL or DEALLOCATE.
+type NoOpStmt struct {
+	Tag string
 }
 
-func (e *VectorLiteralExpr) expressionNode() {}
+func (s *NoOpStmt) statementNode() {}
 
-// ColumnRefExpr represents a reference to a table column (e.g. `users.id` or `id`).
-type ColumnRefExpr struct {
-	Table string
-	Name  string
+// CopyStmt represents COPY table [(cols)] FROM STDIN / TO STDOUT.
+type CopyStmt struct {
+	TableName string
+	Columns   []string
+	FromStdin bool
+	Delimiter string
 }
 
-func (e *ColumnRefExpr) expressionNode() {}
-
-// BinaryOpExpr represents binary operations (e.g. =, !=, <, <=, >, >=, AND, OR, <=>, <->, <#>).
-type BinaryOpExpr struct {
-	Left  Expression
-	Op    string
-	Right Expression
-}
-
-func (e *BinaryOpExpr) expressionNode() {}
-
-// UnaryOpExpr represents unary operations (NOT, -).
-type UnaryOpExpr struct {
-	Op   string
-	Expr Expression
-}
-
-func (e *UnaryOpExpr) expressionNode() {}
-
-// InExpr represents col [NOT] IN (val1, val2, ...).
-type InExpr struct {
-	Expr   Expression
-	Values []Expression
-	Not    bool
-}
-
-func (e *InExpr) expressionNode() {}
-
-// BetweenExpr represents col [NOT] BETWEEN low AND high.
-type BetweenExpr struct {
-	Expr Expression
-	Low  Expression
-	High Expression
-	Not  bool
-}
-
-func (e *BetweenExpr) expressionNode() {}
-
-// IsNullExpr represents col IS [NOT] NULL.
-type IsNullExpr struct {
-	Expr Expression
-	Not  bool
-}
-
-func (e *IsNullExpr) expressionNode() {}
-
-// FuncCallExpr represents function call like COUNT(*), SUM(x), cosine_distance(a, b).
-type FuncCallExpr struct {
-	Name     string
-	Distinct bool
-	Args     []Expression
-	IsStar   bool
-}
-
-func (e *FuncCallExpr) expressionNode() {}
+func (s *CopyStmt) statementNode() {}

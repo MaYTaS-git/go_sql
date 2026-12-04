@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -29,7 +30,7 @@ type Client struct {
 
 // Connect establishes a connection to GoSQL server.
 func Connect(host string, port int, user, database, password string) (*Client, error) {
-	addr := fmt.Sprintf("%s:%d", host, port)
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("could not connect to GoSQL server at %s: %w", addr, err)

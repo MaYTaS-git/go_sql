@@ -16,25 +16,52 @@ type VectorPredicate interface {
 func CompileVectorPredicate(expr parser.Expression, schema []catalog.Column) VectorPredicate {
 	switch e := expr.(type) {
 	case *parser.BinaryOpExpr:
-		// Check for simple column vs literal comparison (col > literal)
 		if colRef, ok := e.Left.(*parser.ColumnRefExpr); ok {
 			if lit, ok := e.Right.(*parser.LiteralExpr); ok {
-				colIdx := findColIndex(schema, colRef.Name)
-				if colIdx >= 0 {
+				if colIdx := findColIndex(schema, colRef.Name); colIdx >= 0 {
 					return makeComparisonKernel(colIdx, e.Op, lit, schema[colIdx].Type)
 				}
 			}
 		}
-		// Handle Conjunction (AND)
-		if strings.ToUpper(e.Op) == "AND" {
+		if colRef, ok := e.Right.(*parser.ColumnRefExpr); ok {
+			if lit, ok := e.Left.(*parser.LiteralExpr); ok {
+				if colIdx := findColIndex(schema, colRef.Name); colIdx >= 0 {
+					return makeComparisonKernel(colIdx, flipOp(e.Op), lit, schema[colIdx].Type)
+				}
+			}
+		}
+		upperOp := strings.ToUpper(e.Op)
+		if upperOp == "AND" {
 			leftKernel := CompileVectorPredicate(e.Left, schema)
 			rightKernel := CompileVectorPredicate(e.Right, schema)
 			if leftKernel != nil && rightKernel != nil {
 				return &andVectorKernel{left: leftKernel, right: rightKernel}
 			}
 		}
+		if upperOp == "OR" {
+			leftKernel := CompileVectorPredicate(e.Left, schema)
+			rightKernel := CompileVectorPredicate(e.Right, schema)
+			if leftKernel != nil && rightKernel != nil {
+				return &orVectorKernel{left: leftKernel, right: rightKernel}
+			}
+		}
 	}
 	return nil
+}
+
+func flipOp(op string) string {
+	switch op {
+	case "<":
+		return ">"
+	case "<=":
+		return ">="
+	case ">":
+		return "<"
+	case ">=":
+		return "<="
+	default:
+		return op
+	}
 }
 
 func findColIndex(schema []catalog.Column, name string) int {
@@ -53,28 +80,55 @@ type andVectorKernel struct {
 }
 
 func (k *andVectorKernel) EvalVector(chunk *BatchChunk, outSel []uint16) int {
-	var tempSel [1024]uint16
-	count1 := k.left.EvalVector(chunk, tempSel[:])
+	var leftSel [DefaultBatchSize]uint16
+	count1 := k.left.EvalVector(chunk, leftSel[:])
 	if count1 == 0 {
 		return 0
 	}
-
-	var rightSel [1024]uint16
+	var rightSel [DefaultBatchSize]uint16
 	count2 := k.right.EvalVector(chunk, rightSel[:])
 	if count2 == 0 {
 		return 0
 	}
-
-	rightSet := make(map[uint16]struct{}, count2)
-	for i := 0; i < count2; i++ {
-		rightSet[rightSel[i]] = struct{}{}
+	var bits [16]uint64
+	for i := range count2 {
+		idx := rightSel[i]
+		bits[idx>>6] |= 1 << (idx & 63)
 	}
-
 	finalCount := 0
-	for i := 0; i < count1; i++ {
-		idx := tempSel[i]
-		if _, ok := rightSet[idx]; ok {
+	for i := range count1 {
+		idx := leftSel[i]
+		if bits[idx>>6]&(1<<(idx&63)) != 0 {
 			outSel[finalCount] = idx
+			finalCount++
+		}
+	}
+	return finalCount
+}
+
+type orVectorKernel struct {
+	left  VectorPredicate
+	right VectorPredicate
+}
+
+func (k *orVectorKernel) EvalVector(chunk *BatchChunk, outSel []uint16) int {
+	var leftSel [DefaultBatchSize]uint16
+	count1 := k.left.EvalVector(chunk, leftSel[:])
+	var rightSel [DefaultBatchSize]uint16
+	count2 := k.right.EvalVector(chunk, rightSel[:])
+	var bits [16]uint64
+	for i := range count1 {
+		idx := leftSel[i]
+		bits[idx>>6] |= 1 << (idx & 63)
+	}
+	for i := range count2 {
+		idx := rightSel[i]
+		bits[idx>>6] |= 1 << (idx & 63)
+	}
+	finalCount := 0
+	for i := range chunk.Length {
+		if bits[i>>6]&(1<<(i&63)) != 0 {
+			outSel[finalCount] = uint16(i)
 			finalCount++
 		}
 	}
@@ -83,7 +137,7 @@ func (k *andVectorKernel) EvalVector(chunk *BatchChunk, outSel []uint16) int {
 
 func makeComparisonKernel(colIdx int, op string, lit *parser.LiteralExpr, dt catalog.DataType) VectorPredicate {
 	switch dt {
-	case catalog.TypeInt64, catalog.TypeInt32:
+	case catalog.TypeInt64, catalog.TypeInt32, catalog.TypeInt16, catalog.TypeTimestamp:
 		var targetVal int64
 		switch v := lit.Value.(type) {
 		case int64:
@@ -96,8 +150,7 @@ func makeComparisonKernel(colIdx int, op string, lit *parser.LiteralExpr, dt cat
 			return nil
 		}
 		return &int64CompareKernel{colIdx: colIdx, op: op, target: targetVal}
-
-	case catalog.TypeFloat64:
+	case catalog.TypeFloat64, catalog.TypeFloat32:
 		var targetVal float64
 		switch v := lit.Value.(type) {
 		case float64:
@@ -110,185 +163,14 @@ func makeComparisonKernel(colIdx int, op string, lit *parser.LiteralExpr, dt cat
 			return nil
 		}
 		return &float64CompareKernel{colIdx: colIdx, op: op, target: targetVal}
-
 	case catalog.TypeBool:
-		if b, ok := lit.Value.(bool); ok {
+		if b, ok := lit.Value.(bool); ok && (op == "=" || op == "==") {
 			return &boolCompareKernel{colIdx: colIdx, target: b}
 		}
-
-	case catalog.TypeString:
-		if s, ok := lit.Value.(string); ok {
+	case catalog.TypeString, catalog.TypeJSON, catalog.TypeUUID:
+		if s, ok := lit.Value.(string); ok && (op == "=" || op == "==" || op == "!=" || op == "<>") {
 			return &stringCompareKernel{colIdx: colIdx, op: op, target: s}
 		}
 	}
 	return nil
-}
-
-type int64CompareKernel struct {
-	colIdx int
-	op     string
-	target int64
-}
-
-func (k *int64CompareKernel) EvalVector(chunk *BatchChunk, outSel []uint16) int {
-	col := &chunk.Columns[k.colIdx]
-	slice := col.Int64s
-	n := chunk.Length
-	count := 0
-
-	switch k.op {
-	case ">":
-		for i := 0; i < n; i++ {
-			if slice[i] > k.target {
-				outSel[count] = uint16(i)
-				count++
-			}
-		}
-	case ">=":
-		for i := 0; i < n; i++ {
-			if slice[i] >= k.target {
-				outSel[count] = uint16(i)
-				count++
-			}
-		}
-	case "<":
-		for i := 0; i < n; i++ {
-			if slice[i] < k.target {
-				outSel[count] = uint16(i)
-				count++
-			}
-		}
-	case "<=":
-		for i := 0; i < n; i++ {
-			if slice[i] <= k.target {
-				outSel[count] = uint16(i)
-				count++
-			}
-		}
-	case "=", "==":
-		for i := 0; i < n; i++ {
-			if slice[i] == k.target {
-				outSel[count] = uint16(i)
-				count++
-			}
-		}
-	case "!=", "<>":
-		for i := 0; i < n; i++ {
-			if slice[i] != k.target {
-				outSel[count] = uint16(i)
-				count++
-			}
-		}
-	}
-	return count
-}
-
-type float64CompareKernel struct {
-	colIdx int
-	op     string
-	target float64
-}
-
-func (k *float64CompareKernel) EvalVector(chunk *BatchChunk, outSel []uint16) int {
-	col := &chunk.Columns[k.colIdx]
-	slice := col.Float64s
-	n := chunk.Length
-	count := 0
-
-	switch k.op {
-	case ">":
-		for i := 0; i < n; i++ {
-			if slice[i] > k.target {
-				outSel[count] = uint16(i)
-				count++
-			}
-		}
-	case ">=":
-		for i := 0; i < n; i++ {
-			if slice[i] >= k.target {
-				outSel[count] = uint16(i)
-				count++
-			}
-		}
-	case "<":
-		for i := 0; i < n; i++ {
-			if slice[i] < k.target {
-				outSel[count] = uint16(i)
-				count++
-			}
-		}
-	case "<=":
-		for i := 0; i < n; i++ {
-			if slice[i] <= k.target {
-				outSel[count] = uint16(i)
-				count++
-			}
-		}
-	case "=", "==":
-		for i := 0; i < n; i++ {
-			if slice[i] == k.target {
-				outSel[count] = uint16(i)
-				count++
-			}
-		}
-	case "!=", "<>":
-		for i := 0; i < n; i++ {
-			if slice[i] != k.target {
-				outSel[count] = uint16(i)
-				count++
-			}
-		}
-	}
-	return count
-}
-
-type boolCompareKernel struct {
-	colIdx int
-	target bool
-}
-
-func (k *boolCompareKernel) EvalVector(chunk *BatchChunk, outSel []uint16) int {
-	col := &chunk.Columns[k.colIdx]
-	slice := col.Bools
-	n := chunk.Length
-	count := 0
-
-	for i := 0; i < n; i++ {
-		if slice[i] == k.target {
-			outSel[count] = uint16(i)
-			count++
-		}
-	}
-	return count
-}
-
-type stringCompareKernel struct {
-	colIdx int
-	op     string
-	target string
-}
-
-func (k *stringCompareKernel) EvalVector(chunk *BatchChunk, outSel []uint16) int {
-	col := &chunk.Columns[k.colIdx]
-	slice := col.Strings
-	n := chunk.Length
-	count := 0
-
-	switch k.op {
-	case "=", "==":
-		for i := 0; i < n; i++ {
-			if slice[i] == k.target {
-				outSel[count] = uint16(i)
-				count++
-			}
-		}
-	case "!=", "<>":
-		for i := 0; i < n; i++ {
-			if slice[i] != k.target {
-				outSel[count] = uint16(i)
-				count++
-			}
-		}
-	}
-	return count
 }

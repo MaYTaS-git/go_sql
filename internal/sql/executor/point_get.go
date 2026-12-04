@@ -7,21 +7,34 @@ import (
 
 // PointGetExecutor performs an O(1) point lookup directly by primary key.
 type PointGetExecutor struct {
-	table   *catalog.Table
-	txn     *storage.Txn
-	pkBytes []byte
-	schema  []catalog.Column
-	chunk   *BatchChunk
-	done    bool
+	table     *catalog.Table
+	txn       *storage.Txn
+	pkBytes   []byte
+	schema    []catalog.Column
+	slotToOut []int
+	chunk     *BatchChunk
+	done      bool
 }
 
 // NewPointGetExecutor creates a new point lookup executor.
 func NewPointGetExecutor(table *catalog.Table, txn *storage.Txn, pkBytes []byte) *PointGetExecutor {
+	slots := table.SlotCount()
+	slotToOut := make([]int, slots)
+	for i := range slotToOut {
+		slotToOut[i] = -1
+	}
+	for outIdx := range table.Columns {
+		sl := table.GetSlot(outIdx)
+		if sl >= 0 && sl < len(slotToOut) {
+			slotToOut[sl] = outIdx
+		}
+	}
 	return &PointGetExecutor{
-		table:   table,
-		txn:     txn,
-		pkBytes: pkBytes,
-		schema:  table.Columns,
+		table:     table,
+		txn:       txn,
+		pkBytes:   pkBytes,
+		schema:    table.Columns,
+		slotToOut: slotToOut,
 	}
 }
 
@@ -40,8 +53,8 @@ func (p *PointGetExecutor) Next() (*BatchChunk, error) {
 	}
 	p.done = true
 
-	row, err := p.txn.GetRow(p.table.ID, p.pkBytes)
-	if err != nil || row == nil {
+	raw, found, err := p.txn.GetRawRow(p.table.ID, p.pkBytes)
+	if err != nil || !found {
 		return nil, err
 	}
 
@@ -51,7 +64,7 @@ func (p *PointGetExecutor) Next() (*BatchChunk, error) {
 		p.chunk.Reset()
 	}
 
-	p.chunk.AppendRow(row)
+	decodePayloadDirect(raw, p.slotToOut, p.chunk)
 	return p.chunk, nil
 }
 

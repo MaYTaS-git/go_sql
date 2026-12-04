@@ -5,6 +5,7 @@ import (
 	"io"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/bloom"
@@ -27,7 +28,8 @@ func (l *pebbleLogger) Fatalf(format string, args ...any) {
 type Engine struct {
 	db      *pebble.DB
 	cache   *pebble.Cache
-	syncWAL bool
+	syncWAL atomic.Bool
+	stripes [1024]sync.Mutex
 	mu      sync.RWMutex
 	closed  bool
 }
@@ -67,11 +69,12 @@ func OpenEngine(dataDir string, cacheSizeMB int, maxOpenFiles int, syncWAL bool)
 		return nil, fmt.Errorf("failed to open pebble db at %s: %w", cleanDir, err)
 	}
 
-	return &Engine{
-		db:      db,
-		cache:   cache,
-		syncWAL: syncWAL,
-	}, nil
+	eng := &Engine{
+		db:    db,
+		cache: cache,
+	}
+	eng.syncWAL.Store(syncWAL)
+	return eng, nil
 }
 
 // OpenMemEngine initializes a 100% pure in-memory Pebble storage instance without disk dependency.
@@ -100,11 +103,31 @@ func OpenMemEngine(cacheSizeMB int) (*Engine, error) {
 		return nil, fmt.Errorf("failed to open in-memory pebble db: %w", err)
 	}
 
-	return &Engine{
-		db:      db,
-		cache:   cache,
-		syncWAL: false,
-	}, nil
+	eng := &Engine{
+		db:    db,
+		cache: cache,
+	}
+	eng.syncWAL.Store(false)
+	return eng, nil
+}
+
+// SetSyncWAL updates synchronous WAL flushing mode at runtime.
+func (e *Engine) SetSyncWAL(enabled bool) {
+	e.syncWAL.Store(enabled)
+}
+
+// SyncWAL returns the active synchronous WAL flushing setting.
+func (e *Engine) SyncWAL() bool {
+	return e.syncWAL.Load()
+}
+
+// lockStripe locks a deterministic mutex stripe for key concurrency control.
+func (e *Engine) lockStripe(idx uint32) {
+	e.stripes[idx&1023].Lock()
+}
+
+func (e *Engine) unlockStripe(idx uint32) {
+	e.stripes[idx&1023].Unlock()
 }
 
 // Close gracefully flushes and shuts down the storage engine.
@@ -148,7 +171,7 @@ func (e *Engine) Set(key, value []byte) error {
 	}
 
 	opts := pebble.NoSync
-	if e.syncWAL {
+	if e.syncWAL.Load() {
 		opts = pebble.Sync
 	}
 	return e.db.Set(key, value, opts)
@@ -164,10 +187,48 @@ func (e *Engine) Delete(key []byte) error {
 	}
 
 	opts := pebble.NoSync
-	if e.syncWAL {
+	if e.syncWAL.Load() {
 		opts = pebble.Sync
 	}
 	return e.db.Delete(key, opts)
+}
+
+// DeleteRange removes all keys in [start, end) atomically via a Pebble range tombstone.
+func (e *Engine) DeleteRange(start, end []byte) error {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	if e.closed {
+		return fmt.Errorf("storage engine is closed")
+	}
+
+	opts := pebble.NoSync
+	if e.syncWAL.Load() {
+		opts = pebble.Sync
+	}
+	return e.db.DeleteRange(start, end, opts)
+}
+
+// CompactAll triggers full LSM compaction across the keyspace.
+func (e *Engine) CompactAll() error {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	if e.closed {
+		return fmt.Errorf("storage engine is closed")
+	}
+	return e.db.Compact([]byte{0x00}, []byte{0xFF}, true)
+}
+
+// Flush flushes active memtables to SSTables on disk.
+func (e *Engine) Flush() error {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	if e.closed {
+		return fmt.Errorf("storage engine is closed")
+	}
+	return e.db.Flush()
 }
 
 // NewIter creates a new range iterator over the Pebble storage.
@@ -192,6 +253,17 @@ func (e *Engine) NewBatch() *pebble.Batch {
 	return e.db.NewBatch()
 }
 
+// NewIndexedBatch creates a readable/iterable write batch for intra-txn visibility.
+func (e *Engine) NewIndexedBatch() *pebble.Batch {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	if e.closed {
+		return nil
+	}
+	return e.db.NewIndexedBatch()
+}
+
 // ApplyBatch commits a write batch to storage atomically.
 func (e *Engine) ApplyBatch(b *pebble.Batch) error {
 	e.mu.RLock()
@@ -202,7 +274,7 @@ func (e *Engine) ApplyBatch(b *pebble.Batch) error {
 	}
 
 	opts := pebble.NoSync
-	if e.syncWAL {
+	if e.syncWAL.Load() {
 		opts = pebble.Sync
 	}
 	return b.Commit(opts)

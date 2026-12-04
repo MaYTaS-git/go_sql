@@ -86,6 +86,18 @@ func TestRowPayloadCodec(t *testing.T) {
 	if !bytes.Equal(decoded[5].([]byte), []byte("rawbytes")) {
 		t.Fatalf("bytes column mismatch")
 	}
+
+	// Test vector binary encoding and trailing slot clear
+	vecRow := []any{[]float64{0.1, 0.25, -0.75}}
+	vecEnc := EncodeRowPayload(vecRow)
+	vecDec, err := DecodeRowPayload(vecEnc)
+	if err != nil || len(vecDec) != 1 {
+		t.Fatalf("vector row decode failed: %v", err)
+	}
+	v, ok := vecDec[0].([]float64)
+	if !ok || len(v) != 3 || v[0] != 0.1 || v[2] != -0.75 {
+		t.Fatalf("vector mismatch: %#v", vecDec[0])
+	}
 }
 
 func TestStorageEngineAndTxn(t *testing.T) {
@@ -140,5 +152,66 @@ func TestStorageEngineAndTxn(t *testing.T) {
 	}
 	if deletedRow != nil {
 		t.Fatalf("expected nil row for deleted record, got %v", deletedRow)
+	}
+}
+
+func TestMVCCSnapshotIsolationAndSavepoints(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "gosql_mvcc_*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	engine, err := OpenEngine(tmpDir, 64, 100, false)
+	if err != nil {
+		t.Fatalf("OpenEngine failed: %v", err)
+	}
+	defer engine.Close()
+
+	clock := NewClock()
+	pk := EncodeInt64(nil, 1)
+
+	// Seed row
+	txInit := NewTxn(engine, clock, false)
+	_ = txInit.PutRow(1, pk, []any{int64(1), "v0"})
+	if err := txInit.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// T1 starts BEFORE T2, T2 reads v0, T1 commits v1 later:
+	// T2's snapshot MUST NOT see T1's delayed commit (no CommitTS inversion),
+	// and a concurrent explicit write on the same PK must detect conflict.
+	t1 := NewTxn(engine, clock, false)
+	t1.SetExplicit(true)
+	t2 := NewTxn(engine, clock, false)
+	t2.SetExplicit(true)
+
+	// Read-your-own-writes + Savepoint rollback
+	_ = t1.PutRow(1, EncodeInt64(nil, 2), []any{int64(2), "keep"})
+	_ = t1.Savepoint("sp1")
+	_ = t1.PutRow(1, EncodeInt64(nil, 3), []any{int64(3), "discard"})
+	if got, _ := t1.GetRow(1, EncodeInt64(nil, 3)); got == nil || got[1] != "discard" {
+		t.Fatalf("read-your-own-writes failed: %v", got)
+	}
+	if err := t1.RollbackTo("sp1"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := t1.GetRow(1, EncodeInt64(nil, 3)); got != nil {
+		t.Fatalf("expected rolled-back savepoint row to disappear, got %v", got)
+	}
+	_ = t1.PutRow(1, pk, []any{int64(1), "v1_from_t1"})
+	if err := t1.Commit(); err != nil {
+		t.Fatalf("t1 commit failed: %v", err)
+	}
+
+	// T2 (started before t1 committed) must still see v0, not v1_from_t1
+	gotT2, err := t2.GetRow(1, pk)
+	if err != nil || gotT2 == nil || gotT2[1] != "v0" {
+		t.Fatalf("snapshot isolation violated: expected v0, got %v (err: %v)", gotT2, err)
+	}
+	// If T2 also writes to pk=1 and tries to commit, it must fail with ErrSerializationConflict
+	_ = t2.PutRow(1, pk, []any{int64(1), "v2_from_t2"})
+	if err := t2.Commit(); err != ErrSerializationConflict {
+		t.Fatalf("expected ErrSerializationConflict, got %v", err)
 	}
 }

@@ -48,13 +48,43 @@ func (f *FilterExecutor) Next() (*BatchChunk, error) {
 			return chunk, nil
 		}
 
-		// Fast-Path: Zero-alloc compiled vector kernel when child chunk is dense
-		if f.vectorKernel != nil && !chunk.HasSel {
-			selCount := f.vectorKernel.EvalVector(chunk, chunk.SelVector[:])
-			if selCount == 0 {
+		// Fast-Path: Compiled vector kernel (handles both dense chunks and pre-filtered chunks via bitset)
+		if f.vectorKernel != nil {
+			if !chunk.HasSel {
+				selCount := f.vectorKernel.EvalVector(chunk, chunk.SelVector[:])
+				if selCount == 0 {
+					continue
+				}
+				chunk.Length = selCount
+				chunk.HasSel = true
+				return chunk, nil
+			}
+			rawLen := chunk.RawLen
+			if rawLen <= 0 {
+				rawLen = chunk.Capacity
+			}
+			var existingBits [16]uint64
+			for i := 0; i < chunk.Length; i++ {
+				idx := chunk.SelVector[i]
+				existingBits[idx>>6] |= 1 << (idx & 63)
+			}
+			origLen := chunk.Length
+			chunk.Length = rawLen
+			var matched [DefaultBatchSize]uint16
+			candCount := f.vectorKernel.EvalVector(chunk, matched[:])
+			chunk.Length = origLen
+			finalCount := 0
+			for i := 0; i < candCount; i++ {
+				idx := matched[i]
+				if existingBits[idx>>6]&(1<<(idx&63)) != 0 {
+					chunk.SelVector[finalCount] = idx
+					finalCount++
+				}
+			}
+			if finalCount == 0 {
 				continue
 			}
-			chunk.Length = selCount
+			chunk.Length = finalCount
 			chunk.HasSel = true
 			return chunk, nil
 		}

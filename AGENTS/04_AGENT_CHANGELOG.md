@@ -182,3 +182,20 @@
   - `go vet ./...` clean; `go test -count=1 ./...` passed across all 8 tested packages; zero `internal/`/`pkg/` `.go` files exceed 300 lines.
   - Multi-language live compatibility & 1,000-iteration benchmark run (`final_suite_out3.txt`): `73 / 73 PASS`; Go `pgx` 1-conn point SELECT `18,454–21,568 ops/s` (`46–54 µs`), 8-worker point SELECT `57,709 ops/s`, 8-worker INSERT `44,113 ops/s`; Python `psycopg2` PK SELECT `19,076 ops/s` (`52.1 µs` avg) / UPDATE `20,563 ops/s` (`48.3 µs`); Node `pg` INSERT `15,682 ops/s` / UPDATE `19,786 ops/s`.
   - Native engine (`gosql-bench`, 1M ops / 8 workers): Disk Pebble reached `1.286M ops/s` point reads (`5.80 µs`), `898K ops/s` bulk writes, `8.86M rows/s` vectorized filter, `1.708M ops/s` mixed R/W; Pure in-memory (`-mem`) reached `1.490M ops/s` point reads (`4.44 µs`), `1.055M ops/s` bulk writes, `9.84M rows/s` vectorized aggregation, `1.842M ops/s` mixed R/W.
+
+
+---
+
+### Architectural Scale & Peak Performance Implementation (Group Commit, CBO, Parallel Morsels, Embedded SDK & Replication)
+- **Storage (`internal/storage/`):**
+  - `row_cache.go`: Upgraded to 64-shard 4-way set-associative cache with GC-free byte ring slabs supporting up to 2,048-byte payloads (`GetRawRowInto`, `PutCommittedRow`, `PutCommittedRowIfAbsent`, `DeleteCommittedRowIfExists`).
+  - `group_commit.go` & `kv.go`: Implemented adaptive leader-follower WAL Group Commit coalescing concurrent `pebble.Sync` writes (`ApplyBatch`, `commitSingleKey`) without sub-millisecond OS timer stalls, plus atomic `TableVersion(tableID)` tracking.
+  - `split.go`, `codec_decode.go`, `cdc.go`, `group_commit_test.go`: Added SST + int64 PK interpolation split key finder for parallel morsel scans, memcomparable key segment decoding for covering indexes, bounded WAL CDC event log with `ApplyReplicatedEntry`, and unit/parallel benchmarks.
+- **Planner & Vectorized Execution (`internal/sql/`):**
+  - `parser/` (`ast.go`, `parser.go`, `parser_session.go`) & `catalog/catalog.go`: Added `ANALYZE [table]`, enhanced `COPY ... FROM STDIN` option parsing, and monotonic DDL `Catalog.Epoch()` tracking.
+  - `planner/` (`stats.go`, `index_select.go`, `index_select_range.go`, `planner.go`, `planner_parallel.go`, `prune.go`, `planner_parallel_test.go`): Added runtime `GlobalStats` & `ComputeTableStats`, CBO-scored composite prefix/range/`BETWEEN`/`IN` index selection, uncorrelated `IN` subquery decorrelation, and parallel scalar/scan wiring.
+  - `executor/` (`eval_vector.go`, `eval_vector_extra.go`, `filter.go`, `join.go`, `index_range.go`, `index_covering.go`, `column_cache.go`, `parallel_scan.go`, `parallel_morsel.go`, `parallel_agg.go`, `parallel_agg_helpers.go`): Extended compiled vector kernels (`IS NULL`, `NOT`, `BETWEEN`, `IN`, `LIKE`/`ILIKE`) + `HasSel` bitset filtering, smaller-side `INNER` hash-join builds, zero-row-lookup covering index-only scans, MVCC-safe `GlobalColumnCache`, and multi-core `ParallelScanExecutor` & `ParallelScalarAggExecutor`.
+- **Wire Protocol, Embedded Client & Cluster Scaling (`internal/pgwire/`, `pkg/gosql/`, `internal/cluster/`, `cmd/gosql/`, `config.txt`, `README.md`):**
+  - `pgwire/` (`server.go`, `message.go`, `conn.go`, `conn_session.go`, `precompile.go`, `copy.go`, `executor.go`, `executor_fast.go`, `extended.go`, `extended_portal.go`, `dml_fast.go`, `ddl_index.go`, `copy_analyze_test.go`): Enabled `TCP_NODELAY`, `unix://` domain sockets, `ConnectionTimeout` deadlines, `ReadMessageBuffered`, atomic-epoch `PreparedStmt` table & `RowDescription` precompilation, `ANALYZE` handler, and full `COPY ... FROM STDIN` ingestion.
+  - `pkg/gosql/` (`db.go`, `fast.go`, `rows.go`, `db_test.go`): Delivered zero-TCP embedded Go client SDK (`gosql.Open`, `gosql.OpenInMemory`, `DB.Exec`, `DB.Query`) with fast point reads/inserts.
+  - `internal/cluster/` (`router.go`, `replicator.go`, `cluster_test.go`) & `cmd/gosql/main.go`: Added deterministic `ShardRouter`, primary-to-replica TCP WAL CDC streaming (`ReplicationServer`, `ReplicaFollower`), `-repl-listen`/`-leader` flags, and updated `config.txt` & `README.md`.

@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"time"
 
 	"gosql/internal/catalog"
 	"gosql/internal/config"
@@ -121,6 +122,8 @@ func runConnection(conn net.Conn, cat *catalog.Catalog, engine *storage.Engine, 
 		Statements: make(map[string]*PreparedStmt, 16),
 		Portals:    make(map[string]*Portal, 8),
 		RowScratch: make([]byte, 0, 1024),
+		Reader:     reader,
+		FlushFn:    fw.Flush,
 		Ctx:        ctx,
 		Cancel:     cancel,
 	}
@@ -144,19 +147,14 @@ func runConnection(conn net.Conn, cat *catalog.Catalog, engine *storage.Engine, 
 	_ = WriteReadyForQuery(fw, TxStatusIdle)
 	_ = fw.Flush()
 
-	msgBuf := make([]byte, 0, 4096)
+	var msgBuf []byte
+	hasTimeout := cfg != nil && cfg.ConnectionTimeout > 0
 	for {
-		msgType, length, err := ReadMessageHeader(reader)
+		if hasTimeout && reader.Buffered() == 0 {
+			_ = conn.SetReadDeadline(time.Now().Add(cfg.ConnectionTimeout))
+		}
+		msgType, frameBuf, err := ReadMessageBuffered(reader, &msgBuf)
 		if err != nil {
-			break
-		}
-		need := int(length - 4)
-		if cap(msgBuf) < need {
-			msgBuf = make([]byte, need)
-		} else {
-			msgBuf = msgBuf[:need]
-		}
-		if _, err := io.ReadFull(reader, msgBuf); err != nil {
 			break
 		}
 
@@ -179,7 +177,7 @@ func runConnection(conn net.Conn, cat *catalog.Catalog, engine *storage.Engine, 
 
 		switch msgType {
 		case TypeQuery:
-			rawQ := bytes.TrimSpace(bytes.TrimRight(msgBuf, "\x00"))
+			rawQ := bytes.TrimSpace(bytes.TrimRight(frameBuf, "\x00"))
 			telemetry.TotalQueries.Add(1)
 			if len(rawQ) == 0 || (len(rawQ) == 1 && rawQ[0] == ';') {
 				_ = WriteEmptyQueryResponse(fw)
@@ -191,15 +189,15 @@ func runConnection(conn net.Conn, cat *catalog.Catalog, engine *storage.Engine, 
 			_ = WriteReadyForQuery(fw, session.txStatusByte())
 			_ = fw.Flush()
 		case TypeParse:
-			handleParse(fw, msgBuf, session)
+			handleParse(fw, frameBuf, session)
 		case TypeBind:
-			handleBind(fw, msgBuf, session)
+			handleBind(fw, frameBuf, session)
 		case TypeDescribe:
-			handleDescribe(fw, msgBuf, session)
+			handleDescribe(fw, frameBuf, session)
 		case TypeExecute:
-			handleExecute(fw, msgBuf, session)
+			handleExecute(fw, frameBuf, session)
 		case TypeClose:
-			handleClose(fw, msgBuf, session)
+			handleClose(fw, frameBuf, session)
 		default:
 			_ = WriteErrorResponse(fw, "ERROR", "0A000", fmt.Sprintf("unsupported message type: %c", msgType))
 			session.InPipeErr = true

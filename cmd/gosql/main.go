@@ -11,6 +11,7 @@ import (
 	"gosql/internal/backup"
 	"gosql/internal/catalog"
 	"gosql/internal/cli"
+	"gosql/internal/cluster"
 	"gosql/internal/config"
 	"gosql/internal/console"
 	"gosql/internal/pgwire"
@@ -68,6 +69,8 @@ func main() {
 	logLevel := flag.String("log-level", "", "Logging level: debug, info, warn, error")
 	showVersion := flag.Bool("version", false, "Print version information and exit")
 	supervised := flag.Bool("supervised", false, "Enable supervisor watchdog with automatic crash recovery")
+	replListen := flag.String("repl-listen", "", "Optional TCP address to stream WAL CDC entries to replicas (e.g. :5433)")
+	leaderAddr := flag.String("leader", "", "Optional primary WAL stream address to replicate from (replica mode)")
 	isChild := flag.Bool("child", false, "Internal child process marker for supervisor")
 	flag.Parse()
 
@@ -125,8 +128,23 @@ func main() {
 		os.Exit(1)
 	}
 	defer engine.Close()
+	engine.SetGroupCommitUs(cfg.WALGroupCommitUs)
 
 	clock := storage.NewClock()
+	var replSrv *cluster.ReplicationServer
+	if *replListen != "" {
+		replSrv = cluster.NewReplicationServer(*replListen, engine)
+		if err := replSrv.Start(); err != nil {
+			logger.Error("Failed to start replication stream on %s: %v", *replListen, err)
+			os.Exit(1)
+		}
+		logger.Info("Primary WAL CDC replication stream listening on %s", replSrv.Addr())
+	}
+	var replicaFollower *cluster.ReplicaFollower
+	if *leaderAddr != "" {
+		replicaFollower = cluster.StartReplicaFollower(*leaderAddr, engine, clock)
+		logger.Info("Replica follower replicating WAL stream from primary %s", *leaderAddr)
+	}
 	cat := catalog.NewCatalog()
 
 	// 4. Auto-Recover Table Metadata from Storage
@@ -167,6 +185,12 @@ func main() {
 	sig := <-sigCh
 	logger.Info("Received shutdown signal (%s). Commencing graceful teardown...", sig)
 
+	if replicaFollower != nil {
+		replicaFollower.Stop()
+	}
+	if replSrv != nil {
+		_ = replSrv.Stop()
+	}
 	_ = pgServer.Stop()
 	if metricsServer != nil {
 		_ = metricsServer.Stop()

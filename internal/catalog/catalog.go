@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // Database represents a collection of tables.
@@ -16,7 +17,18 @@ type Database struct {
 // Catalog manages databases and tables with thread safety.
 type Catalog struct {
 	mu        sync.RWMutex
+	epoch     atomic.Uint64
 	Databases map[string]*Database `json:"databases"`
+}
+
+// Epoch returns the monotonically increasing DDL schema version counter.
+func (c *Catalog) Epoch() uint64 {
+	return c.epoch.Load()
+}
+
+// MarkChanged increments the catalog DDL epoch after external metadata mutations.
+func (c *Catalog) MarkChanged() {
+	c.epoch.Add(1)
 }
 
 // NewCatalog initializes a fresh catalog with default "postgres" database.
@@ -45,6 +57,7 @@ func (c *Catalog) CreateDatabase(dbName string) error {
 		Tables:      make(map[string]*Table),
 		NextTableID: 1000,
 	}
+	c.epoch.Add(1)
 	return nil
 }
 
@@ -60,6 +73,7 @@ func (c *Catalog) DropDatabase(dbName string) error {
 		return fmt.Errorf("database %q does not exist", dbName)
 	}
 	delete(c.Databases, lower)
+	c.epoch.Add(1)
 	return nil
 }
 
@@ -116,6 +130,7 @@ func (c *Catalog) CreateTable(dbName string, tbl *Table) error {
 	tbl.NumSlots = len(tbl.Columns)
 	tbl.InitRuntime()
 	db.Tables[lowered] = tbl
+	c.epoch.Add(1)
 	return nil
 }
 
@@ -170,6 +185,7 @@ func (c *Catalog) CreateIndexReturning(dbName, tableName, indexName string, colN
 		IsUnique:  isUnique,
 	}
 	tbl.Indexes = append(tbl.Indexes, newIdx)
+	c.epoch.Add(1)
 	return &tbl.Indexes[len(tbl.Indexes)-1], nil
 }
 
@@ -187,6 +203,7 @@ func (c *Catalog) DropTable(dbName, tableName string) error {
 		return fmt.Errorf("table %q does not exist", tableName)
 	}
 	delete(db.Tables, lowered)
+	c.epoch.Add(1)
 	return nil
 }
 

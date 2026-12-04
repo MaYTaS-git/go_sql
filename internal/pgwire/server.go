@@ -5,7 +5,9 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net"
+	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -74,12 +76,23 @@ func (s *Server) triggerCancel(pid, secret int32) {
 	}
 }
 
-// Start begins accepting PostgreSQL client connections.
+// Start begins accepting PostgreSQL client connections (TCP or unix:// socket).
 func (s *Server) Start() error {
-	addr := net.JoinHostPort(s.cfg.Host, strconv.Itoa(s.cfg.Port))
-	listener, err := net.Listen("tcp", addr)
-	if err != nil {
-		return fmt.Errorf("failed to listen on %s: %w", addr, err)
+	var listener net.Listener
+	var err error
+	if strings.HasPrefix(s.cfg.Host, "unix://") {
+		sockPath := strings.TrimPrefix(s.cfg.Host, "unix://")
+		_ = os.Remove(sockPath)
+		listener, err = net.Listen("unix", sockPath)
+		if err != nil {
+			return fmt.Errorf("failed to listen on unix socket %s: %w", sockPath, err)
+		}
+	} else {
+		addr := net.JoinHostPort(s.cfg.Host, strconv.Itoa(s.cfg.Port))
+		listener, err = net.Listen("tcp", addr)
+		if err != nil {
+			return fmt.Errorf("failed to listen on %s: %w", addr, err)
+		}
 	}
 
 	s.mu.Lock()
@@ -111,6 +124,12 @@ func (s *Server) acceptLoop() {
 		}
 		s.conns[conn] = struct{}{}
 		s.mu.Unlock()
+
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetNoDelay(true)
+			_ = tc.SetReadBuffer(64 * 1024)
+			_ = tc.SetWriteBuffer(64 * 1024)
+		}
 
 		go func(c net.Conn) {
 			defer func() {

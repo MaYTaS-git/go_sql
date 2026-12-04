@@ -106,10 +106,17 @@ func (tx *Txn) Commit() error {
 		if r.IsDelete {
 			val = TombstoneValue
 		}
-		err := tx.engine.Set(k, val)
+		var err error
+		if r.IsDelete {
+			err = tx.engine.commitSingleKey(k, TombstoneValue)
+		} else {
+			err = tx.engine.commitSingleKey(k, r.Payload)
+		}
 		if err == nil {
 			epoch := tx.engine.tableEpoch[r.TableID&4095].Load()
 			tx.engine.rowCache.Put(r.TableID, r.PKBytes, commitTS, epoch, val, r.IsDelete, false)
+			tx.engine.noteTableWrite(r.TableID, commitTS)
+			tx.engine.recordCDC(r.TableID, r.PKBytes, val, r.IsDelete, commitTS)
 		}
 		tx.engine.stripeSeq[s].Add(1)
 		tx.engine.unlockStripe(s)
@@ -193,6 +200,8 @@ func (tx *Txn) Commit() error {
 	for _, r := range tx.pendingRows {
 		epoch := tx.engine.tableEpoch[r.TableID&4095].Load()
 		tx.engine.rowCache.Put(r.TableID, r.PKBytes, commitTS, epoch, r.Payload, r.IsDelete, false)
+		tx.engine.noteTableWrite(r.TableID, commitTS)
+		tx.engine.recordCDC(r.TableID, r.PKBytes, r.Payload, r.IsDelete, commitTS)
 	}
 	return nil
 }

@@ -45,6 +45,8 @@ func CompileVectorPredicate(expr parser.Expression, schema []catalog.Column) Vec
 				return &orVectorKernel{left: leftKernel, right: rightKernel}
 			}
 		}
+	default:
+		return compileExtraVectorPredicate(expr, schema)
 	}
 	return nil
 }
@@ -168,8 +170,13 @@ func makeComparisonKernel(colIdx int, op string, lit *parser.LiteralExpr, dt cat
 			return &boolCompareKernel{colIdx: colIdx, target: b}
 		}
 	case catalog.TypeString, catalog.TypeJSON, catalog.TypeUUID:
-		if s, ok := lit.Value.(string); ok && (op == "=" || op == "==" || op == "!=" || op == "<>") {
-			return &stringCompareKernel{colIdx: colIdx, op: op, target: s}
+		if s, ok := lit.Value.(string); ok {
+			if op == "=" || op == "==" || op == "!=" || op == "<>" {
+				return &stringCompareKernel{colIdx: colIdx, op: op, target: s}
+			}
+			if strings.EqualFold(op, "LIKE") || strings.EqualFold(op, "ILIKE") {
+				return compileLikeKernel(colIdx, op, s)
+			}
 		}
 	}
 	return nil

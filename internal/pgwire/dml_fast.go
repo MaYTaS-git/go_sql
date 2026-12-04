@@ -121,6 +121,7 @@ func tryFastInsertParams(w io.Writer, stmt *parser.InsertStmt, tbl *catalog.Tabl
 		_ = WriteErrorResponse(w, "ERROR", mapStorageErrCode(err), err.Error())
 		return true, err
 	}
+	planner.GlobalStats.AdjustRowDelta(tbl.ID, 1)
 
 	if hasRet {
 		if sendDesc {
@@ -239,6 +240,7 @@ func tryFastPointDeleteParams(w io.Writer, stmt *parser.DeleteStmt, tbl *catalog
 	if !deleted {
 		return true, WriteCommandComplete(w, "DELETE 0")
 	}
+	planner.GlobalStats.AdjustRowDelta(tbl.ID, -1)
 	return true, WriteCommandComplete(w, "DELETE 1")
 }
 

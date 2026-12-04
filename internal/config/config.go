@@ -72,6 +72,7 @@ func DefaultConfig() *Config {
 		CacheSizeMB:       512,
 		MaxOpenFiles:      500,
 		SyncWAL:           true,
+		WALGroupCommitUs:  250,
 		AuthMethod:        AuthTrust,
 		Superuser:         "postgres",
 		SuperuserPassword: "postgres",

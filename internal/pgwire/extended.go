@@ -65,7 +65,7 @@ func handleParse(w io.Writer, payload []byte, session *Session) {
 	inferredOIDs := inferParamOIDs(ast, session.Database, session.Catalog, paramCount, explicitOIDs)
 	resCols := previewResultCols(trimmed, ast, session)
 
-	session.Statements[stmtName] = &PreparedStmt{
+	prep := &PreparedStmt{
 		Name:       stmtName,
 		Query:      trimmed,
 		AST:        ast,
@@ -73,6 +73,16 @@ func handleParse(w io.Writer, payload []byte, session *Session) {
 		ParamOIDs:  inferredOIDs,
 		ResultCols: resCols,
 	}
+	if sel, ok := ast.(*parser.SelectStmt); ok && sel.From != "" {
+		_, _ = ensureFastTable(prep, sel.From, session.Database, session)
+	} else if ins, ok := ast.(*parser.InsertStmt); ok && ins.TableName != "" {
+		_, _ = ensureFastTable(prep, ins.TableName, session.Database, session)
+	} else if upd, ok := ast.(*parser.UpdateStmt); ok && upd.TableName != "" {
+		_, _ = ensureFastTable(prep, upd.TableName, session.Database, session)
+	} else if del, ok := ast.(*parser.DeleteStmt); ok && del.TableName != "" {
+		_, _ = ensureFastTable(prep, del.TableName, session.Database, session)
+	}
+	session.Statements[stmtName] = prep
 	_ = WriteParseComplete(w)
 }
 

@@ -1,0 +1,88 @@
+package executor
+
+import (
+	"bytes"
+
+	"github.com/cockroachdb/pebble"
+	"gosql/internal/storage"
+)
+
+func (p *ParallelScanExecutor) runMorselWorker(id int, lo, hi []byte, cacheOK bool, capOut *[]cachedChunk, capRows *int) error {
+	_ = id
+	iter, err := p.engine.NewIter(&pebble.IterOptions{LowerBound: lo, UpperBound: hi})
+	if err != nil {
+		return err
+	}
+	defer iter.Close()
+
+	var lastPK []byte
+	readTS := p.txn.ReadTS
+	chunk := AllocChunk(p.table.Columns)
+
+	for iter.First(); iter.Valid(); iter.Next() {
+		select {
+		case <-p.stopCh:
+			FreeChunk(chunk)
+			return nil
+		default:
+		}
+		key := iter.Key()
+		if len(key) < 14 {
+			continue
+		}
+		pk := key[6 : len(key)-8]
+		if len(lastPK) > 0 && bytes.Equal(lastPK, pk) {
+			continue
+		}
+		ts, err := storage.ExtractTimestampFromKey(key)
+		if err != nil || !storage.IsVisible(ts, readTS) {
+			continue
+		}
+		lastPK = append(lastPK[:0], pk...)
+		val := iter.Value()
+		if len(val) == 1 && val[0] == storage.TagTombstone {
+			continue
+		}
+		decodePayloadMasked(val, p.slotToOut, p.slotNeeded, p.decodeNone, chunk)
+		if chunk.Length == chunk.Capacity {
+			if cacheOK {
+				*capOut = append(*capOut, cloneChunkForCache(chunk, p.neededCols))
+				*capRows += chunk.Length
+			}
+			if p.emitOrDrop(chunk) {
+				chunk = AllocChunk(p.table.Columns)
+			} else {
+				chunk.Reset()
+			}
+		}
+	}
+	if chunk.Length > 0 {
+		if cacheOK {
+			*capOut = append(*capOut, cloneChunkForCache(chunk, p.neededCols))
+			*capRows += chunk.Length
+		}
+		if !p.emitOrDrop(chunk) {
+			FreeChunk(chunk)
+		}
+	} else {
+		FreeChunk(chunk)
+	}
+	return nil
+}
+
+func (p *ParallelScanExecutor) emitOrDrop(chunk *BatchChunk) bool {
+	if p.filter != nil {
+		n := p.filter.EvalVector(chunk, chunk.SelVector[:])
+		if n == 0 {
+			return false
+		}
+		chunk.Length = n
+		chunk.HasSel = true
+	}
+	select {
+	case p.outCh <- chunk:
+		return true
+	case <-p.stopCh:
+		return false
+	}
+}

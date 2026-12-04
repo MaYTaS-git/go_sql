@@ -118,6 +118,44 @@ func (h *HashJoinExecutor) Init() error {
 	// Ensure leftKeyExpr evaluates against leftSchema and rightKeyExpr against rightSchema
 	lKeyExpr, rKeyExpr := h.orientJoinKeys(leftSchema, rightSchema)
 
+	// Cost-Based Build Side Selection: for INNER equi-joins, always build hash table on smaller side.
+	if h.joinType == "INNER" && len(leftRows) < len(rightRows) {
+		leftHash := make(map[string][]int, len(leftRows))
+		for li, lr := range leftRows {
+			k, _ := EvalRow(lKeyExpr, leftSchema, lr)
+			if k != nil {
+				ks := fmt.Sprintf("%T:%v", k, k)
+				leftHash[ks] = append(leftHash[ks], li)
+			}
+		}
+		for _, rr := range rightRows {
+			k, _ := EvalRow(rKeyExpr, rightSchema, rr)
+			if k == nil {
+				continue
+			}
+			ks := fmt.Sprintf("%T:%v", k, k)
+			if lIndices, ok := leftHash[ks]; ok {
+				for _, li := range lIndices {
+					joined := make([]any, 0, h.leftWidth+h.rightWidth)
+					joined = append(joined, leftRows[li]...)
+					joined = append(joined, rr...)
+					if h.onExpr != nil {
+						res, err := EvalRow(h.onExpr, h.schema, joined)
+						if err != nil {
+							continue
+						}
+						b, ok := toBool(res)
+						if !ok || !b {
+							continue
+						}
+					}
+					h.outRows = append(h.outRows, joined)
+				}
+			}
+		}
+		return nil
+	}
+
 	rightMatched := make([]bool, len(rightRows))
 	rightHash := make(map[string][]int, len(rightRows))
 	for ri, rr := range rightRows {

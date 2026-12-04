@@ -8,6 +8,11 @@ import (
 	"github.com/cockroachdb/pebble"
 )
 
+const (
+	rowCacheWays       = 4
+	maxCachedPayloadSz = 2048
+)
+
 // GetRawRowInto retrieves the visible row payload at readTS using the MVCC point cache when possible.
 func (e *Engine) GetRawRowInto(tableID uint32, pkBytes []byte, readTS uint64, dst []byte) ([]byte, bool, error) {
 	epoch := e.tableEpoch[tableID&4095].Load()
@@ -99,10 +104,12 @@ func (e *Engine) writeCommittedRowLocked(s uint32, tableID uint32, pkBytes, val 
 	commitTS := clock.Now()
 	var keyBuf [72]byte
 	k := EncodeTableRowKeyInto(keyBuf[:0], tableID, pkBytes, commitTS)
-	err := e.Set(k, val)
+	err := e.commitSingleKey(k, val)
 	if err == nil {
 		epoch := e.tableEpoch[tableID&4095].Load()
 		e.rowCache.Put(tableID, pkBytes, commitTS, epoch, val, deleted, false)
+		e.noteTableWrite(tableID, commitTS)
+		e.recordCDC(tableID, pkBytes, val, deleted, commitTS)
 	}
 	e.stripeSeq[s].Add(1)
 	return err
@@ -110,42 +117,54 @@ func (e *Engine) writeCommittedRowLocked(s uint32, tableID uint32, pkBytes, val 
 
 type cacheSlot struct {
 	hash    uint64
+	ringPos uint64
+	ts      uint64
 	tableID uint32
 	epoch   uint32
-	ts      uint64
+	tick    uint32
 	pkLen   uint16
 	valLen  uint16
 	deleted bool
 	valid   bool
 	pk      [32]byte
-	val     [128]byte
+}
+
+type cacheBucket struct {
+	ways [rowCacheWays]cacheSlot
 }
 
 type rowCacheShard struct {
-	mu    sync.RWMutex
-	slots []cacheSlot
-	mask  uint64
+	mu       sync.RWMutex
+	buckets  []cacheBucket
+	mask     uint64
+	slab     []byte
+	ringHead uint64
+	clock    uint32
 }
 
-// shardedRowCache is a bounded direct-mapped MVCC-safe row cache stored value-inline to avoid GC scans.
+// shardedRowCache is a 4-way set-associative MVCC-safe row cache backed by GC-free shard slab rings.
 type shardedRowCache struct {
 	shards [64]rowCacheShard
 }
 
-func newShardedRowCache(totalSlots int) *shardedRowCache {
-	perShard := totalSlots / 64
-	if perShard < 32 {
-		perShard = 32
+func newShardedRowCache(totalSlots, cacheSizeMB int) *shardedRowCache {
+	perShardBuckets := (totalSlots / 64) / rowCacheWays
+	if perShardBuckets < 16 {
+		perShardBuckets = 16
 	}
-	// Round down/up to power of two for mask
-	sz := 32
-	for sz*2 <= perShard {
+	sz := 16
+	for sz*2 <= perShardBuckets {
 		sz *= 2
+	}
+	slabCap := 128 << 10
+	if cacheSizeMB >= 256 {
+		slabCap = 512 << 10
 	}
 	c := &shardedRowCache{}
 	for i := range c.shards {
-		c.shards[i].slots = make([]cacheSlot, sz)
+		c.shards[i].buckets = make([]cacheBucket, sz)
 		c.shards[i].mask = uint64(sz - 1)
+		c.shards[i].slab = make([]byte, slabCap)
 	}
 	return c
 }
@@ -170,25 +189,33 @@ func (c *shardedRowCache) Get(tableID uint32, pk []byte, readTS uint64, epoch ui
 	h := hashRowKey64(tableID, pk)
 	sh := &c.shards[h&63]
 	sh.mu.RLock()
-	sl := &sh.slots[(h>>6)&sh.mask]
-	if sl.valid && sl.hash == h && sl.tableID == tableID && sl.epoch == epoch && int(sl.pkLen) == len(pk) &&
-		sl.ts <= readTS && bytes.Equal(sl.pk[:sl.pkLen], pk) {
-		if sl.deleted {
-			sh.mu.RUnlock()
-			return nil, false, true
+	b := &sh.buckets[(h>>6)&sh.mask]
+	slabCap := uint64(len(sh.slab))
+	for i := range b.ways {
+		sl := &b.ways[i]
+		if sl.valid && sl.hash == h && sl.tableID == tableID && sl.epoch == epoch &&
+			int(sl.pkLen) == len(pk) && sl.ts <= readTS && bytes.Equal(sl.pk[:sl.pkLen], pk) {
+			if sl.deleted {
+				sh.mu.RUnlock()
+				return nil, false, true
+			}
+			if sh.ringHead-sl.ringPos <= slabCap {
+				off := int(sl.ringPos % slabCap)
+				if off+int(sl.valLen) <= len(sh.slab) {
+					out = append(dst[:0], sh.slab[off:off+int(sl.valLen)]...)
+					sh.mu.RUnlock()
+					return out, true, true
+				}
+			}
 		}
-		out = append(dst[:0], sl.val[:sl.valLen]...)
-		sh.mu.RUnlock()
-		return out, true, true
 	}
 	sh.mu.RUnlock()
 	return nil, false, false
 }
 
 func (c *shardedRowCache) Put(tableID uint32, pk []byte, ts uint64, epoch uint32, payload []byte, deleted bool, ifNewerOnly bool) {
-	if c == nil || len(pk) > 32 || (!deleted && len(payload) > 128) {
+	if c == nil || len(pk) > 32 || (!deleted && len(payload) > maxCachedPayloadSz) {
 		if c != nil && len(pk) <= 32 {
-			// Invalidate oversized payload slot so stale cached value isn't served
 			c.invalidate(tableID, pk)
 		}
 		return
@@ -196,24 +223,56 @@ func (c *shardedRowCache) Put(tableID uint32, pk []byte, ts uint64, epoch uint32
 	h := hashRowKey64(tableID, pk)
 	sh := &c.shards[h&63]
 	sh.mu.Lock()
-	sl := &sh.slots[(h>>6)&sh.mask]
-	if ifNewerOnly && sl.valid && sl.hash == h && sl.tableID == tableID && sl.epoch == epoch &&
-		int(sl.pkLen) == len(pk) && bytes.Equal(sl.pk[:sl.pkLen], pk) && sl.ts >= ts {
-		sh.mu.Unlock()
-		return
+	sh.clock++
+	b := &sh.buckets[(h>>6)&sh.mask]
+
+	targetIdx := -1
+	victimIdx := 0
+	minTick := ^uint32(0)
+	for i := range b.ways {
+		sl := &b.ways[i]
+		if sl.valid && sl.hash == h && sl.tableID == tableID && int(sl.pkLen) == len(pk) && bytes.Equal(sl.pk[:sl.pkLen], pk) {
+			if ifNewerOnly && sl.epoch == epoch && sl.ts >= ts {
+				sh.mu.Unlock()
+				return
+			}
+			targetIdx = i
+			break
+		}
+		if !sl.valid && targetIdx < 0 {
+			targetIdx = i
+		} else if sl.tick < minTick {
+			minTick = sl.tick
+			victimIdx = i
+		}
 	}
+	if targetIdx < 0 {
+		targetIdx = victimIdx
+	}
+	sl := &b.ways[targetIdx]
 	sl.hash = h
 	sl.tableID = tableID
 	sl.epoch = epoch
 	sl.ts = ts
+	sl.tick = sh.clock
 	sl.pkLen = uint16(len(pk))
 	sl.deleted = deleted
 	sl.valid = true
 	copy(sl.pk[:], pk)
-	if !deleted {
+	if !deleted && len(payload) > 0 {
+		slabCap := uint64(len(sh.slab))
+		rem := slabCap - (sh.ringHead % slabCap)
+		if uint64(len(payload)) > rem {
+			sh.ringHead += rem
+		}
+		pos := sh.ringHead
+		off := int(pos % slabCap)
+		copy(sh.slab[off:off+len(payload)], payload)
+		sh.ringHead = pos + uint64(len(payload))
+		sl.ringPos = pos
 		sl.valLen = uint16(len(payload))
-		copy(sl.val[:], payload)
 	} else {
+		sl.ringPos = sh.ringHead
 		sl.valLen = 0
 	}
 	sh.mu.Unlock()
@@ -223,14 +282,16 @@ func (c *shardedRowCache) invalidate(tableID uint32, pk []byte) {
 	h := hashRowKey64(tableID, pk)
 	sh := &c.shards[h&63]
 	sh.mu.Lock()
-	sl := &sh.slots[(h>>6)&sh.mask]
-	if sl.valid && sl.hash == h && sl.tableID == tableID && int(sl.pkLen) == len(pk) && bytes.Equal(sl.pk[:sl.pkLen], pk) {
-		sl.valid = false
+	b := &sh.buckets[(h>>6)&sh.mask]
+	for i := range b.ways {
+		sl := &b.ways[i]
+		if sl.valid && sl.hash == h && sl.tableID == tableID && int(sl.pkLen) == len(pk) && bytes.Equal(sl.pk[:sl.pkLen], pk) {
+			sl.valid = false
+		}
 	}
 	sh.mu.Unlock()
 }
 
-// decodeTableIDPrefix parses tableID from 't'/{tableID(4)}/0/... keys.
 func decodeTableIDFromRowPrefix(key []byte) (uint32, []byte, bool) {
 	if len(key) < 14 || key[0] != 't' || key[5] != 0 {
 		return 0, nil, false

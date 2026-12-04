@@ -12,18 +12,45 @@ import (
 )
 
 func tryExecutePointSelect(w io.Writer, s *parser.SelectStmt, formats []int16, sendDesc bool, session *Session) (bool, error) {
-	return tryExecutePointSelectParams(w, s, nil, formats, sendDesc, session)
+	return tryExecutePointSelectPrepared(w, s, nil, nil, formats, sendDesc, session)
 }
 
-func tryExecutePointSelectParams(w io.Writer, s *parser.SelectStmt, params []any, formats []int16, sendDesc bool, session *Session) (bool, error) {
-	if s.From == "" || s.FromSubquery != nil || len(s.CTEs) > 0 || len(s.Joins) > 0 ||
-		len(s.GroupBy) > 0 || s.Having != nil || len(s.OrderBy) > 0 || s.Union != nil ||
-		s.Where == nil || s.Offset != nil || s.Distinct {
-		return false, nil
+func tryExecutePointSelectPrepared(w io.Writer, s *parser.SelectStmt, params []any, prep *PreparedStmt, formats []int16, sendDesc bool, session *Session) (bool, error) {
+	var tbl *catalog.Table
+	var outCols []catalog.Column
+	var colIdx []int
+	var colStack [32]catalog.Column
+	var idxStack [32]int
+
+	if prep != nil && prep.FastEligible && prep.FastEpoch == session.Catalog.Epoch() && prep.FastTable != nil {
+		tbl = prep.FastTable
+		outCols = prep.FastOutCols
+		colIdx = prep.FastColIdx
+	} else {
+		if s.From == "" || s.FromSubquery != nil || len(s.CTEs) > 0 || len(s.Joins) > 0 ||
+			len(s.GroupBy) > 0 || s.Having != nil || len(s.OrderBy) > 0 || s.Union != nil ||
+			s.Where == nil || s.Offset != nil || s.Distinct {
+			return false, nil
+		}
+		if s.FromSchema != "" && !strings.EqualFold(s.FromSchema, "public") {
+			return false, nil
+		}
+		var ok bool
+		tbl, ok = ensureFastTable(prep, s.From, session.Database, session)
+		if !ok {
+			return false, nil
+		}
+		if prep != nil && prep.FastEligible {
+			outCols = prep.FastOutCols
+			colIdx = prep.FastColIdx
+		} else {
+			outCols, colIdx, ok = resolveSimpleProjectionInto(tbl, s.Items, colStack[:0], idxStack[:0])
+			if !ok {
+				return false, nil
+			}
+		}
 	}
-	if s.FromSchema != "" && !strings.EqualFold(s.FromSchema, "public") {
-		return false, nil
-	}
+
 	if s.Limit != nil {
 		lit, ok := s.Limit.(*parser.LiteralExpr)
 		if !ok {
@@ -35,22 +62,12 @@ func tryExecutePointSelectParams(w io.Writer, s *parser.SelectStmt, params []any
 		}
 	}
 
-	tbl, err := session.Catalog.GetTable(session.Database, s.From)
-	if err != nil {
-		return false, nil
-	}
 	var pkStack [64]byte
 	pkBytes := planner.ExtractSinglePKBytesParamsInto(pkStack[:0], tbl, s.Where, params)
 	if pkBytes == nil {
 		return false, nil
 	}
-
-	var colStack [32]catalog.Column
-	var idxStack [32]int
-	outCols, colIdx, ok := resolveSimpleProjectionInto(tbl, s.Items, colStack[:0], idxStack[:0])
-	if !ok {
-		return false, nil
-	}
+	var err error
 
 	var raw []byte
 	var found bool

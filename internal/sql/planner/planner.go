@@ -71,19 +71,45 @@ func (p *Planner) buildSelectPlan(stmt *parser.SelectStmt, dbName string, txn *s
 	var baseTable *catalog.Table
 	var err error
 	usedFastPointOrIndex := false
+	whereExpr := p.decorrelateWhere(stmt.Where, dbName, txn)
+	hasLimit := stmt.Limit != nil || stmt.Offset != nil
 
-	if stmt.FromSubquery == nil && len(stmt.Joins) == 0 && p.ctes[strings.ToLower(stmt.From)] == nil {
+	hasAgg := len(stmt.GroupBy) > 0 || stmt.Having != nil
+	if !hasAgg {
+		for _, item := range stmt.Items {
+			if isAggregateExpr(item.Expr) {
+				hasAgg = true
+				break
+			}
+		}
+	}
+
+	if stmt.FromSubquery == nil && len(stmt.Joins) == 0 && p.ctes[strings.ToLower(stmt.From)] == nil &&
+		(stmt.FromSchema == "" || strings.EqualFold(stmt.FromSchema, "public")) {
 		if tbl, tblErr := p.catalog.GetTable(dbName, stmt.From); tblErr == nil {
 			baseTable = tbl
-			if stmt.Where != nil {
-				if pkBytes := ExtractSinglePKBytes(tbl, stmt.Where); pkBytes != nil {
+			if whereExpr != nil {
+				if pkBytes := ExtractSinglePKBytes(tbl, whereExpr); pkBytes != nil {
 					current = executor.NewPointGetExecutor(tbl, txn, pkBytes)
 					usedFastPointOrIndex = true
-				} else if idx, idxBytes := ExtractIndexLookup(tbl, stmt.Where); idxBytes != nil {
-					current = executor.NewIndexScanExecutor(tbl, idx, txn, p.engine, idxBytes)
-					if binOp, ok := stmt.Where.(*parser.BinaryOpExpr); ok && (binOp.Op == "=" || binOp.Op == "==") {
-						usedFastPointOrIndex = true
+				} else if spec := ExtractBestIndexPlan(tbl, whereExpr, hasLimit, GlobalStats); spec != nil {
+					ix := executor.NewIndexRangeScanExecutor(tbl, spec.Index, txn, p.engine, spec.Ranges)
+					if needed, allCols := computeNeededCols(tbl, stmt); !allCols {
+						ix.SetNeededCols(needed)
 					}
+					current = ix
+					usedFastPointOrIndex = spec.FullyCovered
+				}
+			}
+			if current == nil && hasAgg {
+				if aggExec, ok := tryBuildParallelScalarAgg(tbl, stmt, whereExpr, txn, p.engine); ok {
+					return applyUnionIfAny(p, applyLimitOffset(aggExec, stmt), stmt, dbName, txn)
+				}
+			}
+			if current == nil {
+				if psExec, consumed := buildBaseScanOrParallel(tbl, stmt, whereExpr, hasAgg, txn, p.engine); psExec != nil {
+					current = psExec
+					usedFastPointOrIndex = consumed
 				}
 			}
 		}
@@ -110,8 +136,8 @@ func (p *Planner) buildSelectPlan(stmt *parser.SelectStmt, dbName string, txn *s
 			}
 			jType := join.Type
 			onExpr := join.On
-			if strings.EqualFold(jType, "CROSS") && onExpr == nil && stmt.Where != nil {
-				if lk, rk := extractCrossEquiJoin(stmt.Where, current.Schema(), rightExec.Schema()); lk != nil {
+			if strings.EqualFold(jType, "CROSS") && onExpr == nil && whereExpr != nil {
+				if lk, rk := extractCrossEquiJoin(whereExpr, current.Schema(), rightExec.Schema()); lk != nil {
 					jType = "INNER"
 					onExpr = &parser.BinaryOpExpr{Left: lk, Op: "=", Right: rk}
 				}
@@ -128,18 +154,8 @@ func (p *Planner) buildSelectPlan(stmt *parser.SelectStmt, dbName string, txn *s
 		pushProjectionDown(scanExec, baseTable, stmt)
 	}
 
-	if !usedFastPointOrIndex && stmt.Where != nil {
-		current = executor.NewFilterExecutor(current, stmt.Where)
-	}
-
-	hasAgg := len(stmt.GroupBy) > 0 || stmt.Having != nil
-	if !hasAgg {
-		for _, item := range stmt.Items {
-			if isAggregateExpr(item.Expr) {
-				hasAgg = true
-				break
-			}
-		}
+	if !usedFastPointOrIndex && whereExpr != nil {
+		current = executor.NewFilterExecutor(current, whereExpr)
 	}
 
 	if hasAgg {
@@ -182,6 +198,29 @@ func (p *Planner) buildSelectPlan(stmt *parser.SelectStmt, dbName string, txn *s
 	}
 
 	return applyUnionIfAny(p, current, stmt, dbName, txn)
+}
+
+func applyLimitOffset(exec executor.Executor, stmt *parser.SelectStmt) executor.Executor {
+	var limitVal int64 = -1
+	var offsetVal int64
+	if stmt.Limit != nil {
+		if lit, ok := stmt.Limit.(*parser.LiteralExpr); ok {
+			if n, ok := lit.Value.(int64); ok {
+				limitVal = n
+			}
+		}
+	}
+	if stmt.Offset != nil {
+		if lit, ok := stmt.Offset.(*parser.LiteralExpr); ok {
+			if n, ok := lit.Value.(int64); ok {
+				offsetVal = n
+			}
+		}
+	}
+	if limitVal >= 0 || offsetVal > 0 {
+		return executor.NewLimitExecutor(exec, limitVal, offsetVal)
+	}
+	return exec
 }
 
 func (p *Planner) resolveRelation(schema, table, alias string, sub *parser.SelectStmt, dbName string, txn *storage.Txn) (executor.Executor, *catalog.Table, error) {

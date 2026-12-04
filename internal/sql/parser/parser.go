@@ -161,6 +161,10 @@ func (p *Parser) Parse() (Statement, error) {
 		}
 	}
 
+	if p.cur.Type == TokenIdent && strings.EqualFold(p.cur.Value, "ANALYZE") {
+		return p.parseAnalyze()
+	}
+
 	if p.cur.Type == TokenSymbol && p.cur.Value == "(" {
 		return p.parseSelectWithCTE()
 	}
@@ -180,6 +184,10 @@ func (p *Parser) parseInsert() (Statement, error) {
 	}
 
 	var cols []string
+	if p.cur.Type == TokenIdent && strings.EqualFold(p.cur.Value, "ANALYZE") {
+		return p.parseAnalyze()
+	}
+
 	if p.cur.Type == TokenSymbol && p.cur.Value == "(" {
 		p.nextToken()
 		for {

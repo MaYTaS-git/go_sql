@@ -6,9 +6,9 @@ import (
 	"gosql/internal/sql/parser"
 )
 
-func pushProjectionDown(scan *executor.ScanExecutor, tbl *catalog.Table, stmt *parser.SelectStmt) {
-	if scan == nil || tbl == nil || len(stmt.Joins) > 0 || stmt.FromSubquery != nil {
-		return
+func computeNeededCols(tbl *catalog.Table, stmt *parser.SelectStmt) ([]bool, bool) {
+	if tbl == nil || len(stmt.Joins) > 0 || stmt.FromSubquery != nil {
+		return nil, true
 	}
 	needed := make([]bool, len(tbl.Columns))
 	allCols := false
@@ -25,7 +25,7 @@ func pushProjectionDown(scan *executor.ScanExecutor, tbl *catalog.Table, stmt *p
 		markExprCols(it.Expr, tbl, needed, &allCols)
 	}
 	if allCols {
-		return
+		return nil, true
 	}
 	markExprCols(stmt.Where, tbl, needed, &allCols)
 	for _, g := range stmt.GroupBy {
@@ -35,6 +35,14 @@ func pushProjectionDown(scan *executor.ScanExecutor, tbl *catalog.Table, stmt *p
 	for _, o := range stmt.OrderBy {
 		markExprCols(o.Expr, tbl, needed, &allCols)
 	}
+	return needed, allCols
+}
+
+func pushProjectionDown(scan *executor.ScanExecutor, tbl *catalog.Table, stmt *parser.SelectStmt) {
+	if scan == nil {
+		return
+	}
+	needed, allCols := computeNeededCols(tbl, stmt)
 	if allCols {
 		return
 	}

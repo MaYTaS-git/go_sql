@@ -26,15 +26,23 @@ func (l *pebbleLogger) Fatalf(format string, args ...any) {
 
 // Engine wraps the Pebble LSM storage engine.
 type Engine struct {
-	db         *pebble.DB
-	cache      *pebble.Cache
-	syncWAL    atomic.Bool
-	stripes    [1024]sync.Mutex
-	stripeSeq  [1024]atomic.Uint64
-	tableEpoch [4096]atomic.Uint32
-	rowCache   *shardedRowCache
-	mu         sync.RWMutex
-	closed     bool
+	db             *pebble.DB
+	cache          *pebble.Cache
+	syncWAL        atomic.Bool
+	groupCommitUs  atomic.Int64
+	stripes        [1024]sync.Mutex
+	stripeSeq      [1024]atomic.Uint64
+	tableEpoch     [4096]atomic.Uint32
+	tableCommitSeq [4096]atomic.Uint64
+	tableMaxTS     [4096]atomic.Uint64
+	rowCache       *shardedRowCache
+	cdc            *CDCLog
+	gcMu           sync.Mutex
+	gcActive       bool
+	gcLastBatch    int
+	gcPending      []*gcRequest
+	mu             sync.RWMutex
+	closed         bool
 }
 
 // OpenEngine initializes a new Pebble storage instance with tuned performance options.
@@ -79,7 +87,7 @@ func OpenEngine(dataDir string, cacheSizeMB int, maxOpenFiles int, syncWAL bool)
 	eng := &Engine{
 		db:       db,
 		cache:    cache,
-		rowCache: newShardedRowCache(rcSlots),
+		rowCache: newShardedRowCache(rcSlots, cacheSizeMB),
 	}
 	eng.syncWAL.Store(syncWAL)
 	return eng, nil
@@ -118,7 +126,7 @@ func OpenMemEngine(cacheSizeMB int) (*Engine, error) {
 	eng := &Engine{
 		db:       db,
 		cache:    cache,
-		rowCache: newShardedRowCache(rcSlots),
+		rowCache: newShardedRowCache(rcSlots, cacheSizeMB),
 	}
 	eng.syncWAL.Store(false)
 	return eng, nil
@@ -223,6 +231,7 @@ func (e *Engine) DeleteRange(start, end []byte) error {
 		// Bump table epoch so point cache entries for truncated/dropped tables are instantly invalidated
 		tid := uint32(start[1])<<24 | uint32(start[2])<<16 | uint32(start[3])<<8 | uint32(start[4])
 		e.tableEpoch[tid&4095].Add(1)
+		e.tableCommitSeq[tid&4095].Add(1)
 	}
 	return e.db.DeleteRange(start, end, opts)
 }
@@ -280,20 +289,4 @@ func (e *Engine) NewIndexedBatch() *pebble.Batch {
 		return nil
 	}
 	return e.db.NewIndexedBatch()
-}
-
-// ApplyBatch commits a write batch to storage atomically.
-func (e *Engine) ApplyBatch(b *pebble.Batch) error {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-
-	if e.closed {
-		return fmt.Errorf("storage engine is closed")
-	}
-
-	opts := pebble.NoSync
-	if e.syncWAL.Load() {
-		opts = pebble.Sync
-	}
-	return b.Commit(opts)
 }

@@ -1,6 +1,7 @@
 package pgwire
 
 import (
+	"bufio"
 	"context"
 
 	"gosql/internal/catalog"
@@ -10,14 +11,20 @@ import (
 	"gosql/internal/storage"
 )
 
-// PreparedStmt stores a parsed SQL statement and its parameter/result metadata.
+// PreparedStmt stores a parsed SQL statement and its parameter/result/precompiled metadata.
 type PreparedStmt struct {
-	Name       string
-	Query      string
-	AST        parser.Statement
-	MaxParam   int
-	ParamOIDs  []uint32
-	ResultCols []catalog.Column
+	Name         string
+	Query        string
+	AST          parser.Statement
+	MaxParam     int
+	ParamOIDs    []uint32
+	ResultCols   []catalog.Column
+	FastEpoch    uint64
+	FastTable    *catalog.Table
+	FastColIdx   []int
+	FastOutCols  []catalog.Column
+	FastRowDesc  []byte
+	FastEligible bool
 }
 
 // Portal stores a bound PreparedStmt ready for Execute streaming.
@@ -60,6 +67,8 @@ type Session struct {
 	RowScratch       []byte
 	RowRawBuf        []byte
 	RowBuf           []any
+	Reader           *bufio.Reader
+	FlushFn          func() error
 	Ctx              context.Context
 	Cancel           context.CancelFunc
 }

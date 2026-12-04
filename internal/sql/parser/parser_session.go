@@ -219,9 +219,34 @@ func (p *Parser) parseCopy() (Statement, error) {
 	fromStdin := false
 	if p.cur.Type == TokenKeyword && p.cur.Value == "FROM" {
 		fromStdin = true
+		p.nextToken()
+		if p.cur.Type == TokenKeyword && p.cur.Value == "STDIN" {
+			p.nextToken()
+		}
 	}
+	delim := "\t"
 	for p.cur.Type != TokenEOF && !(p.cur.Type == TokenSymbol && p.cur.Value == ";") {
+		if strings.EqualFold(p.cur.Value, "CSV") {
+			delim = ","
+		} else if strings.EqualFold(p.cur.Value, "DELIMITER") {
+			p.nextToken()
+			if p.cur.Type == TokenString && len(p.cur.Value) > 0 {
+				delim = p.cur.Value
+			}
+		}
 		p.nextToken()
 	}
-	return &CopyStmt{TableName: tbl, Columns: cols, FromStdin: fromStdin, Delimiter: "\t"}, nil
+	return &CopyStmt{TableName: tbl, Columns: cols, FromStdin: fromStdin, Delimiter: delim}, nil
+}
+
+func (p *Parser) parseAnalyze() (Statement, error) {
+	p.nextToken() // ANALYZE
+	if p.cur.Type == TokenEOF || (p.cur.Type == TokenSymbol && p.cur.Value == ";") {
+		return &AnalyzeStmt{}, nil
+	}
+	schema, tbl, err := p.parseQualifiedName()
+	if err != nil {
+		return nil, err
+	}
+	return &AnalyzeStmt{Schema: schema, TableName: tbl}, nil
 }

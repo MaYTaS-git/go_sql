@@ -1,6 +1,7 @@
 package pgwire
 
 import (
+	"bufio"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -129,6 +130,38 @@ func ReadMessageHeader(r io.Reader) (byte, int32, error) {
 		return 0, 0, fmt.Errorf("invalid message length %d for type %c", length, msgType)
 	}
 	return msgType, length, nil
+}
+
+// ReadMessageBuffered reads a full PG wire frame with zero intermediate payload copy when buffered.
+func ReadMessageBuffered(r *bufio.Reader, msgBuf *[]byte) (byte, []byte, error) {
+	hdr, err := r.Peek(5)
+	if err != nil {
+		return 0, nil, err
+	}
+	msgType := hdr[0]
+	length := int32(binary.BigEndian.Uint32(hdr[1:5]))
+	if length < 4 || length > 64*1024*1024 {
+		return 0, nil, fmt.Errorf("invalid message length %d for type %c", length, msgType)
+	}
+	need := int(length - 4)
+	total := 5 + need
+	if total <= r.Size() && r.Buffered() >= total {
+		frame, err := r.Peek(total)
+		if err == nil {
+			_, _ = r.Discard(total)
+			return msgType, frame[5:total], nil
+		}
+	}
+	_, _ = r.Discard(5)
+	if cap(*msgBuf) < need {
+		*msgBuf = make([]byte, need)
+	} else {
+		*msgBuf = (*msgBuf)[:need]
+	}
+	if _, err := io.ReadFull(r, *msgBuf); err != nil {
+		return 0, nil, err
+	}
+	return msgType, *msgBuf, nil
 }
 
 // readCString reads a null-terminated string from buf at offset, advancing offset.

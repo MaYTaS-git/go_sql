@@ -236,3 +236,11 @@ type CopyStmt struct {
 }
 
 func (s *CopyStmt) statementNode() {}
+
+// AnalyzeStmt represents ANALYZE [table].
+type AnalyzeStmt struct {
+	Schema    string
+	TableName string
+}
+
+func (s *AnalyzeStmt) statementNode() {}

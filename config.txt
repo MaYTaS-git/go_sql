@@ -19,6 +19,7 @@ data_dir = ./data
 cache_size_mb = 512
 max_open_files = 500
 sync_wal = true
+wal_group_commit_us = 250
 
 # Security & Authentication (trust, password, md5, scram-sha-256)
 auth_method = trust

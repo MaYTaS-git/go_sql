@@ -93,6 +93,7 @@ func HandleDropIndex(w io.Writer, stmt *parser.DropIndexStmt, session *Session) 
 					_ = session.Engine.DeleteRange(prefix, upper)
 				}
 				tbl.Indexes = slices.Delete(tbl.Indexes, i, i+1)
+				session.Catalog.MarkChanged()
 				_ = session.Catalog.SaveToStorage(session.Engine)
 				return WriteCommandComplete(w, "DROP INDEX")
 			}
@@ -142,6 +143,7 @@ func HandleAlterTable(w io.Writer, stmt *parser.AlterTableStmt, session *Session
 		_ = WriteErrorResponse(w, "ERROR", "42601", err.Error())
 		return err
 	}
+	session.Catalog.MarkChanged()
 	_ = session.Catalog.SaveToStorage(session.Engine)
 	return WriteCommandComplete(w, "ALTER TABLE")
 }

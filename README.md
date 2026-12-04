@@ -29,14 +29,16 @@
 
 ## Key Features
 
-- **PostgreSQL Wire Compatibility (`pgwire` v3):** Works out-of-the-box with `psql`, `DBeaver`, `pgx`, Prisma, Django, Hibernate, and GORM.
+- **PostgreSQL Wire Compatibility (`pgwire` v3):** Works out-of-the-box with `psql`, `DBeaver`, `pgx`, `lib/pq`, `GORM`, `psycopg2`, `psycopg3`, `asyncpg`, `SQLAlchemy`, `node-postgres`, `postgres.js`, `Drizzle`, `Sequelize`, and `TypeORM`.
 - **Zero-Dependency Single Binary:** Pure Go (`CGO_ENABLED=0`) producing a standalone executable with no external runtime dependencies.
+- **Native Embedded Go Client (`pkg/gosql`):** Optional in-process SQL engine handle (`gosql.Open` / `gosql.OpenInMemory`) bypassing TCP sockets completely for sub-microsecond Go point reads and writes.
+- **Adaptive WAL Group Commit & 4-Way Slab Row Cache:** Coalesces concurrent durable (`sync_wal = true`) WAL commits into shared `pebble.Sync` batches (`wal_group_commit_us`) and caches rows up to 2 KB across 64 4-way set-associative shards with per-stripe seqlocks.
+- **Morsel Parallel Engine & MVCC Columnar Cache:** Executes multi-core key-range table scans, bitset-intersected vector predicates (`BETWEEN`, `IN`, `LIKE`, `IS NULL`, `NOT`), ungrouped parallel scalar aggregations, and MVCC snapshot columnar caching (`GlobalColumnCache`).
+- **Cost-Based Planner, Composite/Covering Indexes & `ANALYZE`:** Selects multi-column prefix, range, `BETWEEN`, `IN`, and zero-lookup covering index-only scans alongside smaller-side hash-join building and subquery decorrelation.
+- **Wire Protocol Pipelining, Unix Sockets & `COPY FROM STDIN`:** Precompiles `PreparedStmt` schemas and `RowDescription` wire frames, uses zero-copy buffered frame peeking and `[512]byte` stack writers, supports `host = unix://...` domain sockets, and streams `COPY ... FROM STDIN` CSV/text batches.
+- **Cluster WAL CDC Replication & Consistent-Hash Router (`internal/cluster`):** Built-in TCP WAL change-data capture streaming (`-repl-listen`, `-leader`) and deterministic consistent-hash sharding (`ShardRouter`).
 - **Native AI Vector Search (`pgvector` Alternative):** Native `VECTOR(dim)` data type with cosine distance (`<=>`), Euclidean L2 (`<->`), and inner product (`<#>`) operators.
-- **Vectorized Columnar Execution:** Processes 1024-row chunk vectors with compiled zero-box comparison kernels (2.26M rows/s filter rate).
-- **Supervisor Watchdog Auto-Recovery:** Automatic crash restart within milliseconds and crash logging to `crash.log`.
-- **Developer-Friendly Actionable Diagnostics:** Rich error pointers (`^^^`) and Levenshtein typo suggestions (*"Did you mean ...?"*).
-- **Embedded Developer Web Dashboard:** Single-page dark-mode web console served on `http://localhost:9090/dashboard`.
-- **Hot Online Backup (`gosql dump`):** Stream live table schemas and rows to standard SQL without taking the database offline.
+- **Supervisor Watchdog, Diagnostics & Online Backup:** 250ms auto-restart supervisor, syntax error pointers (`^^^`), `gosql dump`, and web dashboard on `http://localhost:9090/dashboard`.
 
 ---
 
@@ -65,7 +67,35 @@ postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable
 
 ### Quick Code Snippets Across Languages
 
-#### 1. Go (`database/sql`, `pgx`, or `GORM`)
+#### 0. Embedded Go In-Process API (`pkg/gosql` — Zero TCP)
+```go
+import (
+    "context"
+    "gosql/pkg/gosql"
+)
+
+func main() {
+    db, err := gosql.OpenInMemory() // or gosql.Open("./data", gosql.DefaultOptions())
+    if err != nil {
+        panic(err)
+    }
+    defer db.Close()
+
+    ctx := context.Background()
+    _, _ = db.Exec(ctx, "CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR, balance DOUBLE)")
+    _, _ = db.Exec(ctx, "INSERT INTO users (id, name, balance) VALUES ($1, $2, $3)", int64(1), "Alice", 99.5)
+
+    rows, _ := db.Query(ctx, "SELECT name, balance FROM users WHERE id = $1", int64(1))
+    defer rows.Close()
+    if rows.Next() {
+        var name string
+        var bal float64
+        _ = rows.Scan(&name, &bal)
+    }
+}
+```
+
+#### 1. Go Wire Driver (`database/sql`, `pgx`, or `GORM`)
 ```go
 import (
     "database/sql"
@@ -180,11 +210,13 @@ The main executable runs the database server, background supervisor, and subcomm
 | Flag | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `-config <path>` | string | `""` (auto-detect) | Path to configuration file (`config.txt`, `gosql.conf`, `gosql.txt`). |
-| `-host <addr>` | string | `0.0.0.0` | Network interface to bind the PostgreSQL wire listener. |
+| `-host <addr>` | string | `0.0.0.0` | Network interface (`0.0.0.0`) or Unix domain socket (`unix:///tmp/gosql.sock`). |
 | `-port <port>` | int | `5432` | TCP port for PostgreSQL wire listener. |
 | `-data-dir <path>`| string | `./data` | File path for Pebble LSM storage engine and WAL logs. |
 | `-log-level <lvl>`| string | `info` | Logging verbosity: `debug`, `info`, `warn`, `error`. |
 | `-supervised` | bool | `false` | Enable supervisor watchdog with 250ms automatic crash recovery. |
+| `-repl-listen <addr>` | string | `""` | Enable Primary WAL CDC replication stream TCP listener (e.g. `:5433`). |
+| `-leader <addr>` | string | `""` | Connect as a Read-Replica following Primary WAL stream (e.g. `127.0.0.1:5433`). |
 | `-version` | bool | `false` | Print engine version and exit. |
 
 #### Examples:
@@ -245,7 +277,10 @@ High-throughput stress benchmarking harness measuring write/read TPS, vectorized
 | :--- | :--- | :--- | :--- |
 | `-rows <num>` | int | `1000000` | Number of operations for read and write workload tests. |
 | `-concurrency <n>`| int | `8` | Number of parallel worker goroutines. |
-| `-output <file>` | string | `""` | Optional file path to persist benchmark results (e.g. `performance.txt`). |
+| `-cache <mb>` | int | `1024` | Pebble storage cache size in MB. |
+| `-mem` | bool | `false` | Use 100% pure in-memory Pebble VFS storage. |
+| `-data-dir <path>`| string | `""` | Custom directory for benchmark storage. |
+| `-output <file>` | string | `performance.txt` | Output file path to persist benchmark metrics. |
 
 #### Example:
 ```powershell
@@ -359,7 +394,7 @@ LIMIT 2;
 --   <#>  : Negative Inner Product
 ```
 
-### ACID Transactions & Savepoints
+### ACID Transactions, Savepoints, Bulk `COPY`, & Statistics (`ANALYZE`)
 ```sql
 BEGIN;
 INSERT INTO products VALUES (3, 'Keyboard', 75.00, true);
@@ -369,6 +404,10 @@ UPDATE products SET price = 80.00 WHERE id = 3;
 
 ROLLBACK TO SAVEPOINT step1;
 COMMIT;
+
+-- High-speed streaming COPY ingestion & Cost-Based Optimizer stats update
+COPY products (id, title, price, in_stock) FROM STDIN WITH (FORMAT csv);
+ANALYZE products;
 ```
 
 ---
@@ -414,9 +453,14 @@ port = 5432
 
 # Storage Engine Settings
 data_dir = ./data
-cache_size_mb = 1024
-max_open_files = 1000
-sync_wal = false
+cache_size_mb = 512
+max_open_files = 500
+sync_wal = true
+wal_group_commit_us = 250
+
+# Server Limits
+max_connections = 1000
+connection_timeout = 30s
 
 # Security & Authentication (trust, password, md5)
 auth_method = trust

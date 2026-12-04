@@ -46,6 +46,11 @@ func DispatchQuery(w io.Writer, queryStr string, session *Session) error {
 	return nil
 }
 
+// ExecuteBoundStmt executes an already parsed/bound AST statement using the session context.
+func ExecuteBoundStmt(w io.Writer, stmt parser.Statement, session *Session) error {
+	return dispatchSingleStmt(w, stmt, session)
+}
+
 func dispatchSingleStmt(w io.Writer, stmt parser.Statement, session *Session) error {
 	if session.InError && !isAllowedInAbortedTxn(stmt) {
 		_ = WriteErrorResponse(w, "ERROR", "25P02", "current transaction is aborted, commands ignored until end of transaction block")
@@ -95,9 +100,9 @@ func executeStatement(w io.Writer, stmt parser.Statement, resultFormats []int16,
 	case *parser.DeleteStmt:
 		return HandleDelete(w, s, resultFormats, sendDesc, session)
 	case *parser.CopyStmt:
-		err := fmt.Errorf("COPY protocol streaming is not supported yet")
-		_ = WriteErrorResponse(w, "ERROR", "0A000", err.Error())
-		return err
+		return handleCopyStmt(w, s, session)
+	case *parser.AnalyzeStmt:
+		return handleAnalyzeStmt(w, s, session)
 	case *parser.SelectStmt:
 		return handleSelectStmt(w, s, resultFormats, sendDesc, session)
 	default:
@@ -218,4 +223,38 @@ func sendSingleStringRow(w io.Writer, colName, value string, formats []int16, se
 		return err
 	}
 	return WriteCommandComplete(w, tag)
+}
+
+func handleAnalyzeStmt(w io.Writer, stmt *parser.AnalyzeStmt, session *Session) error {
+	dbName := session.Database
+	if stmt.Schema != "" && !strings.EqualFold(stmt.Schema, "public") {
+		dbName = stmt.Schema
+	}
+	txn, isImp := session.GetOrStartTxn(true)
+	if isImp {
+		defer txn.Rollback()
+	}
+
+	var targets []string
+	if stmt.TableName != "" {
+		targets = []string{stmt.TableName}
+	} else {
+		names, err := session.Catalog.ListTables(dbName)
+		if err == nil {
+			targets = names
+		}
+	}
+
+	for _, tName := range targets {
+		tbl, err := session.Catalog.GetTable(dbName, tName)
+		if err != nil {
+			_ = WriteErrorResponse(w, "ERROR", "42P01", err.Error())
+			return err
+		}
+		if _, err := planner.ComputeTableStats(tbl, session.Engine, txn); err != nil {
+			_ = WriteErrorResponse(w, "ERROR", "XX000", err.Error())
+			return err
+		}
+	}
+	return WriteCommandComplete(w, "ANALYZE")
 }

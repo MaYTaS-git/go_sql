@@ -27,7 +27,9 @@ func handleDescribe(w io.Writer, payload []byte, session *Session) {
 			return
 		}
 		_ = WriteParameterDescription(w, stmt.ParamOIDs)
-		if len(stmt.ResultCols) > 0 {
+		if len(stmt.FastRowDesc) > 0 && stmt.FastEpoch == session.Catalog.Epoch() {
+			_, _ = w.Write(stmt.FastRowDesc)
+		} else if len(stmt.ResultCols) > 0 {
 			_ = WriteRowDescription(w, stmt.ResultCols)
 		} else {
 			_ = WriteNoData(w)
@@ -103,22 +105,22 @@ func tryExecuteFastPortal(w io.Writer, portal *Portal, maxRows int, session *Ses
 		if maxRows != 0 {
 			return false, nil
 		}
-		return tryExecutePointSelectParams(w, s, portal.Params, portal.ResultFormats, false, session)
+		return tryExecutePointSelectPrepared(w, s, portal.Params, portal.Stmt, portal.ResultFormats, false, session)
 	case *parser.InsertStmt:
-		tbl, err := session.Catalog.GetTable(session.Database, s.TableName)
-		if err != nil {
+		tbl, ok := ensureFastTable(portal.Stmt, s.TableName, session.Database, session)
+		if !ok {
 			return false, nil
 		}
 		return tryFastInsertParams(w, s, tbl, portal.Params, portal.ResultFormats, false, session)
 	case *parser.UpdateStmt:
-		tbl, err := session.Catalog.GetTable(session.Database, s.TableName)
-		if err != nil {
+		tbl, ok := ensureFastTable(portal.Stmt, s.TableName, session.Database, session)
+		if !ok {
 			return false, nil
 		}
 		return tryFastPointUpdateParams(w, s, tbl, portal.Params, session)
 	case *parser.DeleteStmt:
-		tbl, err := session.Catalog.GetTable(session.Database, s.TableName)
-		if err != nil {
+		tbl, ok := ensureFastTable(portal.Stmt, s.TableName, session.Database, session)
+		if !ok {
 			return false, nil
 		}
 		return tryFastPointDeleteParams(w, s, tbl, portal.Params, session)

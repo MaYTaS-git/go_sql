@@ -90,6 +90,36 @@ func (tx *Txn) Commit() error {
 	}
 	tx.isActive = false
 
+	// Fast-Path: Single-row autocommit non-indexed write bypasses map iteration, stripe slice, and NewBatch.
+	if !tx.explicit && tx.hasSingle && len(tx.pendingRows) == 0 && len(tx.pendingIdx) == 0 {
+		r := tx.singleRow
+		s := StripeForKey(r.TableID, r.PKBytes)
+		tx.engine.lockStripe(s)
+		tx.engine.stripeSeq[s].Add(1)
+
+		commitTS := tx.clock.Now()
+		tx.CommitTS = commitTS
+
+		var keyBuf [72]byte
+		k := EncodeTableRowKeyInto(keyBuf[:0], r.TableID, r.PKBytes, commitTS)
+		val := r.Payload
+		if r.IsDelete {
+			val = TombstoneValue
+		}
+		err := tx.engine.Set(k, val)
+		if err == nil {
+			epoch := tx.engine.tableEpoch[r.TableID&4095].Load()
+			tx.engine.rowCache.Put(r.TableID, r.PKBytes, commitTS, epoch, val, r.IsDelete, false)
+		}
+		tx.engine.stripeSeq[s].Add(1)
+		tx.engine.unlockStripe(s)
+		tx.hasSingle = false
+		return err
+	}
+
+	if tx.hasSingle {
+		tx.promoteSingleLocked()
+	}
 	if tx.isReadOnly || (len(tx.pendingRows) == 0 && len(tx.pendingIdx) == 0) {
 		return nil
 	}
@@ -97,16 +127,19 @@ func (tx *Txn) Commit() error {
 	stripes := tx.collectStripesLocked()
 	for _, s := range stripes {
 		tx.engine.lockStripe(s)
+		tx.engine.stripeSeq[s].Add(1)
 	}
 	defer func() {
 		for i := len(stripes) - 1; i >= 0; i-- {
+			tx.engine.stripeSeq[stripes[i]].Add(1)
 			tx.engine.unlockStripe(stripes[i])
 		}
 	}()
 
 	if tx.explicit {
+		var pBuf [64]byte
 		for _, r := range tx.pendingRows {
-			prefix := EncodeRowPrefix(r.TableID, r.PKBytes)
+			prefix := EncodeRowPrefixInto(pBuf[:0], r.TableID, r.PKBytes)
 			latestTS, hasVer, err := tx.latestKeyTS(prefix)
 			if err != nil {
 				return err
@@ -153,27 +186,31 @@ func (tx *Txn) Commit() error {
 		}
 	}
 
-	return tx.engine.ApplyBatch(batch)
+	if err := tx.engine.ApplyBatch(batch); err != nil {
+		return err
+	}
+
+	for _, r := range tx.pendingRows {
+		epoch := tx.engine.tableEpoch[r.TableID&4095].Load()
+		tx.engine.rowCache.Put(r.TableID, r.PKBytes, commitTS, epoch, r.Payload, r.IsDelete, false)
+	}
+	return nil
 }
 
 func (tx *Txn) collectStripesLocked() []uint32 {
 	stripes := make([]uint32, 0, len(tx.pendingRows))
-	for k := range tx.pendingRows {
-		var h uint32 = 2166136261
-		for i := 0; i < len(k); i++ {
-			h ^= uint32(k[i])
-			h *= 16777619
-		}
-		stripes = append(stripes, h&1023)
+	for _, r := range tx.pendingRows {
+		stripes = append(stripes, StripeForKey(r.TableID, r.PKBytes))
 	}
 	slices.Sort(stripes)
 	return slices.Compact(stripes)
 }
 
 func (tx *Txn) latestKeyTS(prefix []byte) (uint64, bool, error) {
+	var upperBuf [64]byte
 	iter, err := tx.engine.NewIter(&pebble.IterOptions{
 		LowerBound: prefix,
-		UpperBound: PrefixUpperBound(prefix),
+		UpperBound: PrefixUpperBoundInto(upperBuf[:0], prefix),
 	})
 	if err != nil {
 		return 0, false, err

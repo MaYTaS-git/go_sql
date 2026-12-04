@@ -1,71 +1,96 @@
 package planner
 
 import (
-	"container/list"
 	"sync"
 
 	"gosql/internal/sql/parser"
 )
 
-type cacheItem struct {
-	key  string
-	stmt parser.Statement
+const numPlanShards = 32
+
+type planShard struct {
+	mu      sync.RWMutex
+	entries map[string]parser.Statement
+	ring    []string
+	nextIdx int
 }
 
-// PlanCache caches parsed SQL AST statements using an O(1) LRU cache.
+// PlanCache caches parsed SQL AST statements across 32 lock-striped RWMutex shards.
 type PlanCache struct {
-	mu       sync.Mutex
-	capacity int
-	entries  map[string]*list.Element
-	lru      *list.List
+	shards [numPlanShards]planShard
+	perCap int
 }
 
 // GlobalPlanCache is the shared query statement cache.
 var GlobalPlanCache = NewPlanCache(4096)
 
-// NewPlanCache creates an LRU query plan cache.
+// NewPlanCache creates a lock-striped query plan cache.
 func NewPlanCache(capacity int) *PlanCache {
-	if capacity <= 0 {
-		capacity = 1024
+	perCap := capacity / numPlanShards
+	if perCap < 32 {
+		perCap = 32
 	}
-	return &PlanCache{
-		capacity: capacity,
-		entries:  make(map[string]*list.Element, capacity),
-		lru:      list.New(),
+	c := &PlanCache{perCap: perCap}
+	for i := range c.shards {
+		c.shards[i].entries = make(map[string]parser.Statement, perCap)
+		c.shards[i].ring = make([]string, 0, perCap)
 	}
+	return c
 }
 
-// Get retrieves a cached AST statement and promotes it to MRU.
+func hashQuery32(q string) uint32 {
+	var h uint32 = 2166136261
+	for i := 0; i < len(q); i++ {
+		h ^= uint32(q[i])
+		h *= 16777619
+	}
+	return h
+}
+
+func hashBytes32(q []byte) uint32 {
+	var h uint32 = 2166136261
+	for _, b := range q {
+		h ^= uint32(b)
+		h *= 16777619
+	}
+	return h
+}
+
+// Get retrieves a cached AST statement under an RLock without mutating LRU pointers.
 func (c *PlanCache) Get(query string) (parser.Statement, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	elem, ok := c.entries[query]
-	if !ok {
-		return nil, false
-	}
-	c.lru.MoveToFront(elem)
-	return elem.Value.(*cacheItem).stmt, true
+	sh := &c.shards[hashQuery32(query)&(numPlanShards-1)]
+	sh.mu.RLock()
+	stmt, ok := sh.entries[query]
+	sh.mu.RUnlock()
+	return stmt, ok
 }
 
-// Put stores a parsed statement in the LRU cache.
-func (c *PlanCache) Put(query string, stmt parser.Statement) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// GetBytes retrieves a cached AST statement from a byte slice without allocating a string.
+func (c *PlanCache) GetBytes(query []byte) (parser.Statement, bool) {
+	sh := &c.shards[hashBytes32(query)&(numPlanShards-1)]
+	sh.mu.RLock()
+	stmt, ok := sh.entries[string(query)]
+	sh.mu.RUnlock()
+	return stmt, ok
+}
 
-	if elem, exists := c.entries[query]; exists {
-		c.lru.MoveToFront(elem)
-		elem.Value.(*cacheItem).stmt = stmt
+// Put stores a parsed statement using bounded per-shard ring eviction.
+func (c *PlanCache) Put(query string, stmt parser.Statement) {
+	sh := &c.shards[hashQuery32(query)&(numPlanShards-1)]
+	sh.mu.Lock()
+	if _, exists := sh.entries[query]; exists {
+		sh.entries[query] = stmt
+		sh.mu.Unlock()
 		return
 	}
-
-	if c.lru.Len() >= c.capacity {
-		oldest := c.lru.Back()
-		if oldest != nil {
-			c.lru.Remove(oldest)
-			delete(c.entries, oldest.Value.(*cacheItem).key)
-		}
+	if len(sh.ring) < c.perCap {
+		sh.ring = append(sh.ring, query)
+	} else {
+		oldKey := sh.ring[sh.nextIdx]
+		delete(sh.entries, oldKey)
+		sh.ring[sh.nextIdx] = query
+		sh.nextIdx = (sh.nextIdx + 1) % c.perCap
 	}
-
-	elem := c.lru.PushFront(&cacheItem{key: query, stmt: stmt})
-	c.entries[query] = elem
+	sh.entries[query] = stmt
+	sh.mu.Unlock()
 }

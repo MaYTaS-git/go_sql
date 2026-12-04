@@ -99,13 +99,22 @@ func accumulateValue(st *aggItemState, v any) {
 		}
 	case "MIN":
 		if st.minVal == nil || compareValues(v, st.minVal) < 0 {
+			if s, ok := v.(string); ok {
+				v = strings.Clone(s)
+			}
 			st.minVal = v
 		}
 	case "MAX":
 		if st.maxVal == nil || compareValues(v, st.maxVal) > 0 {
+			if s, ok := v.(string); ok {
+				v = strings.Clone(s)
+			}
 			st.maxVal = v
 		}
 	case "ARRAY_AGG":
+		if s, ok := v.(string); ok {
+			v = strings.Clone(s)
+		}
 		st.arrVals = append(st.arrVals, v)
 	}
 }

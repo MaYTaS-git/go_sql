@@ -43,6 +43,7 @@ type Table struct {
 	NextIndexID  uint32         `json:"next_index_id"`
 	NumSlots     int            `json:"num_slots"`
 	AutoIncr     int64          `json:"auto_incr"`
+	SlotToOut    []int          `json:"-"`
 	autoSeq      atomic.Int64   `json:"-"`
 }
 
@@ -57,7 +58,31 @@ func (t *Table) InitRuntime() {
 		}
 		t.NumSlots = len(t.Columns)
 	}
+	t.rebuildSlotToOut()
 	t.autoSeq.Store(t.AutoIncr)
+}
+
+func (t *Table) rebuildSlotToOut() {
+	slots := t.SlotCount()
+	m := make([]int, slots)
+	for i := range m {
+		m[i] = -1
+	}
+	for outIdx := range t.Columns {
+		sl := t.GetSlot(outIdx)
+		if sl >= 0 && sl < len(m) {
+			m[sl] = outIdx
+		}
+	}
+	t.SlotToOut = m
+}
+
+// GetSlotToOut returns the cached physical-slot to active-column-index mapping.
+func (t *Table) GetSlotToOut() []int {
+	if len(t.SlotToOut) == 0 && len(t.Columns) > 0 {
+		t.rebuildSlotToOut()
+	}
+	return t.SlotToOut
 }
 
 // RebuildColMap rebuilds the internal column name lookup map.
@@ -136,6 +161,7 @@ func (t *Table) AddColumn(col Column) error {
 	t.NumSlots++
 	t.Columns = append(t.Columns, col)
 	t.RebuildColMap()
+	t.rebuildSlotToOut()
 	return nil
 }
 
@@ -153,5 +179,6 @@ func (t *Table) DropColumn(name string) error {
 	}
 	t.Columns = append(t.Columns[:idx], t.Columns[idx+1:]...)
 	t.RebuildColMap()
+	t.rebuildSlotToOut()
 	return nil
 }

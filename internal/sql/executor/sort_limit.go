@@ -167,6 +167,7 @@ func (s *SortExecutor) Init() error {
 		for i := 0; i < chunk.Length; i++ {
 			row := make([]any, len(schema))
 			chunk.GetRow(i, row)
+			CloneRowStrings(row)
 			keys := make([]any, len(s.orderBy))
 			for oi, ord := range s.orderBy {
 				keys[oi], _ = EvalRow(ord.Expr, schema, row)

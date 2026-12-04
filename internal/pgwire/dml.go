@@ -16,6 +16,9 @@ func HandleInsert(w io.Writer, stmt *parser.InsertStmt, formats []int16, sendDes
 		_ = WriteErrorResponse(w, "ERROR", "42P01", err.Error())
 		return err
 	}
+	if handled, err := tryFastInsert(w, stmt, tbl, session); handled {
+		return err
+	}
 
 	colPositions := make([]int, 0, len(tbl.Columns))
 	if len(stmt.Columns) > 0 {
@@ -41,7 +44,7 @@ func HandleInsert(w io.Writer, stmt *parser.InsertStmt, formats []int16, sendDes
 		}
 	}
 
-	slotToOut := buildSlotToOut(tbl)
+	slotToOut := tbl.GetSlotToOut()
 	seenBatchPK := make(map[string]struct{}, len(stmt.Values))
 	seenBatchUnique := make(map[string]struct{})
 	var returningRows [][]any
@@ -187,6 +190,9 @@ func HandleUpdate(w io.Writer, stmt *parser.UpdateStmt, formats []int16, sendDes
 		_ = WriteErrorResponse(w, "ERROR", "42P01", err.Error())
 		return err
 	}
+	if handled, err := tryFastPointUpdate(w, stmt, tbl, session); handled {
+		return err
+	}
 	txn, isImplicit := session.GetOrStartTxn(false)
 	rollbackIfImp := func() {
 		if isImplicit {
@@ -194,7 +200,7 @@ func HandleUpdate(w io.Writer, stmt *parser.UpdateStmt, formats []int16, sendDes
 		}
 	}
 
-	slotToOut := buildSlotToOut(tbl)
+	slotToOut := tbl.GetSlotToOut()
 	targets, err := collectMatchingRows(tbl, stmt.Where, slotToOut, txn, session.Engine)
 	if err != nil {
 		rollbackIfImp()

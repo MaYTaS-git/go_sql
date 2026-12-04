@@ -70,7 +70,11 @@ func (p *Parser) parseSelectTail(sel *SelectStmt) (Statement, error) {
 func (p *Parser) parseOptionalAlias() string {
 	if p.cur.Type == TokenKeyword && p.cur.Value == "AS" {
 		p.nextToken()
+		isKW := p.cur.Type == TokenKeyword
 		alias, _ := p.expectIdent()
+		if isKW {
+			return strings.ToLower(alias)
+		}
 		return alias
 	}
 	if p.cur.Type == TokenIdent && !isReservedKeyword(p.cur.Value) {
@@ -84,7 +88,11 @@ func (p *Parser) parseOptionalAlias() string {
 func (p *Parser) parseOptionalTableAlias() string {
 	if p.cur.Type == TokenKeyword && p.cur.Value == "AS" {
 		p.nextToken()
+		isKW := p.cur.Type == TokenKeyword
 		alias, _ := p.expectIdent()
+		if isKW {
+			return strings.ToLower(alias)
+		}
 		return alias
 	}
 	if p.cur.Type == TokenIdent && !isReservedKeyword(p.cur.Value) {

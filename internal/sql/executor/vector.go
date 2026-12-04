@@ -2,6 +2,7 @@ package executor
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 
 	"gosql/internal/catalog"
@@ -17,6 +18,7 @@ type ColumnVector struct {
 	Int64s   []int64
 	Float64s []float64
 	Strings  []string
+	StrArena []byte
 	Bytes    [][]byte
 	Bools    []bool
 	Vectors  [][]float64
@@ -53,6 +55,7 @@ func (cv *ColumnVector) ResetN(n int) {
 		clear(cv.Float64s[:n])
 	case catalog.TypeString, catalog.TypeJSON, catalog.TypeUUID, catalog.TypeNumeric:
 		clear(cv.Strings[:n])
+		cv.StrArena = cv.StrArena[:0]
 	case catalog.TypeBytes:
 		clear(cv.Bytes[:n])
 	case catalog.TypeVector:
@@ -61,9 +64,19 @@ func (cv *ColumnVector) ResetN(n int) {
 		clear(cv.Int64s[:n])
 		clear(cv.Float64s[:n])
 		clear(cv.Strings[:n])
+		cv.StrArena = cv.StrArena[:0]
 		clear(cv.Bytes[:n])
 		clear(cv.Bools[:n])
 		clear(cv.Vectors[:n])
+	}
+}
+
+// CloneRowStrings replaces chunk-arena-backed strings in row with independent heap strings.
+func CloneRowStrings(row []any) {
+	for i, v := range row {
+		if s, ok := v.(string); ok {
+			row[i] = strings.Clone(s)
+		}
 	}
 }
 

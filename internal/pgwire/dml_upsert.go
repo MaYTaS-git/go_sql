@@ -18,6 +18,9 @@ func HandleDelete(w io.Writer, stmt *parser.DeleteStmt, formats []int16, sendDes
 		_ = WriteErrorResponse(w, "ERROR", "42P01", err.Error())
 		return err
 	}
+	if handled, err := tryFastPointDelete(w, stmt, tbl, session); handled {
+		return err
+	}
 	txn, isImplicit := session.GetOrStartTxn(false)
 	rollbackIfImp := func() {
 		if isImplicit {
@@ -25,7 +28,7 @@ func HandleDelete(w io.Writer, stmt *parser.DeleteStmt, formats []int16, sendDes
 		}
 	}
 
-	slotToOut := buildSlotToOut(tbl)
+	slotToOut := tbl.GetSlotToOut()
 	targets, err := collectMatchingRows(tbl, stmt.Where, slotToOut, txn, session.Engine)
 	if err != nil {
 		rollbackIfImp()

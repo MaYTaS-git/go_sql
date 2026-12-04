@@ -81,11 +81,20 @@ func NewAggregateExecutorWithHaving(child Executor, groupBy []parser.Expression,
 	}
 }
 
+func isAggregateFunc(name string) bool {
+	switch strings.ToUpper(name) {
+	case "COUNT", "SUM", "AVG", "MIN", "MAX", "ARRAY_AGG":
+		return true
+	default:
+		return false
+	}
+}
+
 func (a *AggregateExecutor) initGroupStates(childSchema []catalog.Column) []aggItemState {
 	states := make([]aggItemState, len(a.items))
 	for i, item := range a.items {
 		fn, ok := item.Expr.(*parser.FuncCallExpr)
-		if !ok {
+		if !ok || !isAggregateFunc(fn.Name) {
 			continue
 		}
 		st := aggItemState{
@@ -159,6 +168,7 @@ func (a *AggregateExecutor) Init() error {
 			if !ok {
 				rowCopy := make([]any, len(rowBuf))
 				copy(rowCopy, rowBuf)
+				CloneRowStrings(rowCopy)
 				grp = &aggGroup{
 					firstRow: rowCopy,
 					states:   a.initGroupStates(childSchema),

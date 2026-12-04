@@ -67,21 +67,22 @@ func decodeBindParam(raw []byte, fmtCode int16, oid catalog.OID) any {
 		return string(raw)
 	}
 
-	s := string(raw)
 	switch oid {
 	case catalog.OIDBool:
-		low := strings.ToLower(s)
-		return low == "t" || low == "true" || low == "1"
+		if len(raw) == 1 {
+			return raw[0] == 't' || raw[0] == 'T' || raw[0] == '1'
+		}
+		return strings.EqualFold(string(raw), "true")
 	case catalog.OIDInt2, catalog.OIDInt4, catalog.OIDInt8:
-		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if n, err := strconv.ParseInt(string(raw), 10, 64); err == nil {
 			return n
 		}
 	case catalog.OIDFloat4, catalog.OIDFloat8:
-		if f, err := strconv.ParseFloat(s, 64); err == nil {
+		if f, err := strconv.ParseFloat(string(raw), 64); err == nil {
 			return f
 		}
 	}
-	return s
+	return string(raw)
 }
 
 func inferParamOIDs(ast parser.Statement, dbName string, cat *catalog.Catalog, paramCount int, explicit []uint32) []uint32 {

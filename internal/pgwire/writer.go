@@ -6,7 +6,6 @@ import (
 	"strconv"
 
 	"gosql/internal/catalog"
-	"gosql/pkg/util"
 )
 
 // WriteAuthenticationOk writes AuthenticationOk (R, len 8, code 0).
@@ -32,18 +31,15 @@ func WriteAuthenticationCleartextPassword(w io.Writer) error {
 // WriteParameterStatus writes ParameterStatus ('S', name\0, value\0).
 func WriteParameterStatus(w io.Writer, name, value string) error {
 	payloadLen := 4 + len(name) + 1 + len(value) + 1
-	buf := util.GetBuffer()
-	defer util.PutBuffer(buf)
-
-	buf.WriteByte(TypeParameterStatus)
-	var lenB [4]byte
-	binary.BigEndian.PutUint32(lenB[:], uint32(payloadLen))
-	buf.Write(lenB[:])
-	buf.WriteString(name)
-	buf.WriteByte(0)
-	buf.WriteString(value)
-	buf.WriteByte(0)
-	_, err := w.Write(buf.Bytes())
+	var stack [256]byte
+	buf := stack[:0]
+	buf = append(buf, TypeParameterStatus, 0, 0, 0, 0)
+	binary.BigEndian.PutUint32(buf[1:5], uint32(payloadLen))
+	buf = append(buf, name...)
+	buf = append(buf, 0)
+	buf = append(buf, value...)
+	buf = append(buf, 0)
+	_, err := w.Write(buf)
 	return err
 }
 
@@ -97,7 +93,13 @@ func writeFixed5(w io.Writer, msgType byte) error {
 // WriteParameterDescription writes ParameterDescription ('t') with parameter OIDs.
 func WriteParameterDescription(w io.Writer, oids []uint32) error {
 	totalLen := 4 + 2 + len(oids)*4
-	buf := make([]byte, 1+totalLen)
+	var stack [128]byte
+	var buf []byte
+	if 1+totalLen <= len(stack) {
+		buf = stack[:1+totalLen]
+	} else {
+		buf = make([]byte, 1+totalLen)
+	}
 	buf[0] = TypeParamDesc
 	binary.BigEndian.PutUint32(buf[1:5], uint32(totalLen))
 	binary.BigEndian.PutUint16(buf[5:7], uint16(len(oids)))
@@ -115,20 +117,14 @@ func WriteRowDescription(w io.Writer, cols []catalog.Column) error {
 
 // WriteRowDescriptionFormats writes RowDescription ('T') with optional per-column format codes.
 func WriteRowDescriptionFormats(w io.Writer, cols []catalog.Column, formats []int16) error {
-	buf := util.GetBuffer()
-	defer util.PutBuffer(buf)
-
-	buf.WriteByte(TypeRowDescription)
-	var lenPlaceholder [4]byte
-	buf.Write(lenPlaceholder[:])
-
-	var numCols [2]byte
-	binary.BigEndian.PutUint16(numCols[:], uint16(len(cols)))
-	buf.Write(numCols[:])
+	var stack [512]byte
+	buf := stack[:0]
+	buf = append(buf, TypeRowDescription, 0, 0, 0, 0)
+	buf = binary.BigEndian.AppendUint16(buf, uint16(len(cols)))
 
 	for i, col := range cols {
-		buf.WriteString(col.Name)
-		buf.WriteByte(0)
+		buf = append(buf, col.Name...)
+		buf = append(buf, 0)
 
 		var fmtCode int16
 		if len(formats) == 1 {
@@ -144,28 +140,24 @@ func WriteRowDescriptionFormats(w io.Writer, cols []catalog.Column, formats []in
 		binary.BigEndian.PutUint16(fieldBuf[10:12], uint16(col.Type.TypeSize()))
 		binary.BigEndian.PutUint32(fieldBuf[12:16], 0xFFFFFFFF)
 		binary.BigEndian.PutUint16(fieldBuf[16:18], uint16(fmtCode))
-		buf.Write(fieldBuf[:])
+		buf = append(buf, fieldBuf[:]...)
 	}
 
-	data := buf.Bytes()
-	binary.BigEndian.PutUint32(data[1:5], uint32(len(data)-1))
-	_, err := w.Write(data)
+	binary.BigEndian.PutUint32(buf[1:5], uint32(len(buf)-1))
+	_, err := w.Write(buf)
 	return err
 }
 
 // WriteCommandComplete writes CommandComplete ('C', tag\0).
 func WriteCommandComplete(w io.Writer, tag string) error {
 	payloadLen := 4 + len(tag) + 1
-	buf := util.GetBuffer()
-	defer util.PutBuffer(buf)
-
-	buf.WriteByte(TypeCommandComplete)
-	var lenB [4]byte
-	binary.BigEndian.PutUint32(lenB[:], uint32(payloadLen))
-	buf.Write(lenB[:])
-	buf.WriteString(tag)
-	buf.WriteByte(0)
-	_, err := w.Write(buf.Bytes())
+	var stack [64]byte
+	buf := stack[:0]
+	buf = append(buf, TypeCommandComplete, 0, 0, 0, 0)
+	binary.BigEndian.PutUint32(buf[1:5], uint32(payloadLen))
+	buf = append(buf, tag...)
+	buf = append(buf, 0)
+	_, err := w.Write(buf)
 	return err
 }
 
@@ -176,41 +168,35 @@ func WriteErrorResponse(w io.Writer, severity, code, message string) error {
 
 // WriteDetailedErrorResponse writes rich ErrorResponse ('E') with Hint, Detail, and Position.
 func WriteDetailedErrorResponse(w io.Writer, severity, code, message, detail, hint string, position int) error {
-	buf := util.GetBuffer()
-	defer util.PutBuffer(buf)
+	var stack [512]byte
+	buf := stack[:0]
+	buf = append(buf, TypeErrorResponse, 0, 0, 0, 0)
 
-	buf.WriteByte(TypeErrorResponse)
-	var lenPlaceholder [4]byte
-	buf.Write(lenPlaceholder[:])
-
-	buf.WriteByte('S')
-	buf.WriteString(severity)
-	buf.WriteByte(0)
-	buf.WriteByte('C')
-	buf.WriteString(code)
-	buf.WriteByte(0)
-	buf.WriteByte('M')
-	buf.WriteString(message)
-	buf.WriteByte(0)
+	buf = append(buf, 'S')
+	buf = append(buf, severity...)
+	buf = append(buf, 0, 'C')
+	buf = append(buf, code...)
+	buf = append(buf, 0, 'M')
+	buf = append(buf, message...)
+	buf = append(buf, 0)
 	if detail != "" {
-		buf.WriteByte('D')
-		buf.WriteString(detail)
-		buf.WriteByte(0)
+		buf = append(buf, 'D')
+		buf = append(buf, detail...)
+		buf = append(buf, 0)
 	}
 	if hint != "" {
-		buf.WriteByte('H')
-		buf.WriteString(hint)
-		buf.WriteByte(0)
+		buf = append(buf, 'H')
+		buf = append(buf, hint...)
+		buf = append(buf, 0)
 	}
 	if position > 0 {
-		buf.WriteByte('P')
-		buf.WriteString(strconv.Itoa(position))
-		buf.WriteByte(0)
+		buf = append(buf, 'P')
+		buf = strconv.AppendInt(buf, int64(position), 10)
+		buf = append(buf, 0)
 	}
-	buf.WriteByte(0)
+	buf = append(buf, 0)
 
-	data := buf.Bytes()
-	binary.BigEndian.PutUint32(data[1:5], uint32(len(data)-1))
-	_, err := w.Write(data)
+	binary.BigEndian.PutUint32(buf[1:5], uint32(len(buf)-1))
+	_, err := w.Write(buf)
 	return err
 }

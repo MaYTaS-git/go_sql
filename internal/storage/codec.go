@@ -218,15 +218,31 @@ func EncodeIndexTableUpperBound(tableID uint32) []byte {
 
 // PrefixUpperBound returns the exclusive upper bound for a key prefix (standard PrefixNext).
 func PrefixUpperBound(prefix []byte) []byte {
+	return PrefixUpperBoundInto(nil, prefix)
+}
+
+// PrefixUpperBoundInto writes the exclusive upper bound for prefix into dst.
+func PrefixUpperBoundInto(dst, prefix []byte) []byte {
 	for i := len(prefix) - 1; i >= 0; i-- {
 		if prefix[i] < 0xFF {
-			bound := make([]byte, i+1)
-			copy(bound, prefix[:i+1])
-			bound[i]++
-			return bound
+			dst = append(dst[:0], prefix[:i+1]...)
+			dst[i]++
+			return dst
 		}
 	}
-	return nil // no upper bound if all 0xFF
+	return nil
+}
+
+// StripeForKey computes a deterministic stripe lock bucket for (tableID, pkBytes).
+func StripeForKey(tableID uint32, pkBytes []byte) uint32 {
+	var h uint32 = 2166136261
+	h ^= tableID
+	h *= 16777619
+	for _, b := range pkBytes {
+		h ^= uint32(b)
+		h *= 16777619
+	}
+	return h & 1023
 }
 
 // ExtractPKFromIndexKey extracts the primary key bytes from a secondary index key.

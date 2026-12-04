@@ -32,6 +32,9 @@ func previewResultCols(query string, ast parser.Statement, session *Session) []c
 	case *parser.DeleteStmt:
 		return returningSchema(session.Catalog, session.Database, s.TableName, s.Returning)
 	case *parser.SelectStmt:
+		if cols, ok := previewSimpleSelectCols(s, session); ok {
+			return cols
+		}
 		maxP := planner.MaxParamIndex(s)
 		boundStmt := parser.Statement(s)
 		if maxP > 0 {
@@ -58,19 +61,40 @@ func previewResultCols(query string, ast parser.Statement, session *Session) []c
 }
 
 func executePortal(w io.Writer, portal *Portal, maxRows int, session *Session) error {
-	stmt := portal.BoundAST
-	if stmt == nil {
-		stmt = portal.Stmt.AST
-	}
-	if stmt == nil {
+	if portal.Stmt.AST == nil {
 		return WriteEmptyQueryResponse(w)
 	}
 
 	if session.InError {
-		if !isAllowedInAbortedTxn(stmt) {
+		if !isAllowedInAbortedTxn(portal.Stmt.AST) {
 			_ = WriteErrorResponse(w, "ERROR", "25P02", "current transaction is aborted, commands ignored until end of transaction block")
 			return fmt.Errorf("transaction aborted")
 		}
+	}
+
+	if portal.BoundAST == nil && portal.ActivePlan == nil {
+		handled, err := tryExecuteFastPortal(w, portal, maxRows, session)
+		if err != nil {
+			if session.InTxn {
+				session.InError = true
+			}
+			return err
+		}
+		if handled {
+			return nil
+		}
+		bound, err := planner.BindStatementParams(portal.Stmt.AST, portal.Params)
+		if err != nil {
+			_ = WriteErrorResponse(w, "ERROR", "08P01", err.Error())
+			session.InPipeErr = true
+			return err
+		}
+		portal.BoundAST = bound
+	}
+
+	stmt := portal.BoundAST
+	if stmt == nil {
+		stmt = portal.Stmt.AST
 	}
 
 	sel, isSelect := stmt.(*parser.SelectStmt)
@@ -180,17 +204,68 @@ func executePortal(w io.Writer, portal *Portal, maxRows int, session *Session) e
 	}
 }
 
+func previewSimpleSelectCols(s *parser.SelectStmt, session *Session) ([]catalog.Column, bool) {
+	if s.From == "" || s.FromSubquery != nil || len(s.CTEs) > 0 || len(s.Joins) > 0 ||
+		len(s.GroupBy) > 0 || s.Having != nil || s.Union != nil {
+		return nil, false
+	}
+	if s.FromSchema != "" && !strings.EqualFold(s.FromSchema, "public") {
+		return nil, false
+	}
+	tbl, err := session.Catalog.GetTable(session.Database, s.From)
+	if err != nil {
+		return nil, false
+	}
+	outCols, _, ok := resolveSimpleProjection(tbl, s.Items)
+	if !ok {
+		return nil, false
+	}
+	return outCols, true
+}
+
 func buildSlotToOut(table *catalog.Table) []int {
-	slots := table.SlotCount()
-	slotToOut := make([]int, slots)
-	for i := range slotToOut {
-		slotToOut[i] = -1
+	return table.GetSlotToOut()
+}
+
+func resolveSimpleProjection(tbl *catalog.Table, items []parser.SelectItem) ([]catalog.Column, []int, bool) {
+	return resolveSimpleProjectionInto(tbl, items, nil, nil)
+}
+
+func resolveSimpleProjectionInto(tbl *catalog.Table, items []parser.SelectItem, outCols []catalog.Column, colIdx []int) ([]catalog.Column, []int, bool) {
+	if len(items) == 1 && items[0].IsAll {
+		return tbl.Columns, nil, true
 	}
-	for outIdx := range table.Columns {
-		sl := table.GetSlot(outIdx)
-		if sl >= 0 && sl < len(slotToOut) {
-			slotToOut[sl] = outIdx
+	outCols = outCols[:0]
+	colIdx = colIdx[:0]
+	for _, it := range items {
+		if it.IsAll {
+			for i, c := range tbl.Columns {
+				outCols = append(outCols, c)
+				colIdx = append(colIdx, i)
+			}
+			continue
 		}
+		cr, ok := it.Expr.(*parser.ColumnRefExpr)
+		if !ok {
+			return nil, nil, false
+		}
+		if cr.Name == "*" {
+			for i, c := range tbl.Columns {
+				outCols = append(outCols, c)
+				colIdx = append(colIdx, i)
+			}
+			continue
+		}
+		col, idx, found := tbl.GetColumn(cr.Name)
+		if !found {
+			return nil, nil, false
+		}
+		outC := *col
+		if it.Alias != "" {
+			outC.Name = it.Alias
+		}
+		outCols = append(outCols, outC)
+		colIdx = append(colIdx, idx)
 	}
-	return slotToOut
+	return outCols, colIdx, true
 }

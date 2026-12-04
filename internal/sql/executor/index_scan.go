@@ -24,24 +24,13 @@ type IndexScanExecutor struct {
 
 // NewIndexScanExecutor creates a secondary index lookup operator for an equality predicate.
 func NewIndexScanExecutor(table *catalog.Table, idx catalog.Index, txn *storage.Txn, engine *storage.Engine, valBytes []byte) *IndexScanExecutor {
-	slots := table.SlotCount()
-	slotToOut := make([]int, slots)
-	for i := range slotToOut {
-		slotToOut[i] = -1
-	}
-	for outIdx := range table.Columns {
-		sl := table.GetSlot(outIdx)
-		if sl >= 0 && sl < len(slotToOut) {
-			slotToOut[sl] = outIdx
-		}
-	}
 	return &IndexScanExecutor{
 		table:     table,
 		index:     idx,
 		txn:       txn,
 		engine:    engine,
 		keyBytes:  valBytes,
-		slotToOut: slotToOut,
+		slotToOut: table.GetSlotToOut(),
 	}
 }
 

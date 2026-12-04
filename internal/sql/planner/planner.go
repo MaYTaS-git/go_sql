@@ -108,15 +108,25 @@ func (p *Planner) buildSelectPlan(stmt *parser.SelectStmt, dbName string, txn *s
 			if err != nil {
 				return nil, err
 			}
-			var leftKey, rightKey parser.Expression
-			if binOp, ok := join.On.(*parser.BinaryOpExpr); ok && (binOp.Op == "=" || binOp.Op == "==") {
-				leftKey = binOp.Left
-				rightKey = binOp.Right
+			jType := join.Type
+			onExpr := join.On
+			if strings.EqualFold(jType, "CROSS") && onExpr == nil && stmt.Where != nil {
+				if lk, rk := extractCrossEquiJoin(stmt.Where, current.Schema(), rightExec.Schema()); lk != nil {
+					jType = "INNER"
+					onExpr = &parser.BinaryOpExpr{Left: lk, Op: "=", Right: rk}
+				}
 			}
-			current = executor.NewTypedHashJoinExecutor(current, rightExec, join.Type, leftKey, rightKey)
+			leftKey, rightKey := extractJoinEquiPair(onExpr)
+			var residual parser.Expression
+			if binOp, ok := onExpr.(*parser.BinaryOpExpr); !ok || (binOp.Op != "=" && binOp.Op != "==") {
+				residual = onExpr
+			}
+			current = executor.NewTypedHashJoinExecutorWithOn(current, rightExec, jType, leftKey, rightKey, residual)
 		}
 	}
-	_ = baseTable
+	if scanExec, ok := current.(*executor.ScanExecutor); ok && baseTable != nil {
+		pushProjectionDown(scanExec, baseTable, stmt)
+	}
 
 	if !usedFastPointOrIndex && stmt.Where != nil {
 		current = executor.NewFilterExecutor(current, stmt.Where)

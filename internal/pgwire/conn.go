@@ -14,89 +14,11 @@ import (
 
 	"gosql/internal/catalog"
 	"gosql/internal/config"
-	"gosql/internal/sql/executor"
-	"gosql/internal/sql/parser"
+	"gosql/internal/sql/planner"
 	"gosql/internal/storage"
 	"gosql/internal/telemetry"
 	"gosql/pkg/logger"
 )
-
-// PreparedStmt stores a parsed SQL statement and its parameter/result metadata.
-type PreparedStmt struct {
-	Name       string
-	Query      string
-	AST        parser.Statement
-	ParamOIDs  []uint32
-	ResultCols []catalog.Column
-}
-
-// Portal stores a bound PreparedStmt ready for Execute streaming.
-type Portal struct {
-	Name          string
-	Stmt          *PreparedStmt
-	BoundAST      parser.Statement
-	Params        []any
-	ResultFormats []int16
-	ActivePlan    executor.Executor
-	PendingChunk  *executor.BatchChunk
-	PendingRow    int
-	ActiveTxn     *storage.Txn
-	IsImplicitTxn bool
-	Schema        []catalog.Column
-	RowsSent      int
-}
-
-// Session encapsulates connection context, prepared statements, portals, and transaction state.
-type Session struct {
-	PID        int32
-	Secret     int32
-	User       string
-	Database   string
-	InTxn      bool
-	InError    bool
-	InPipeErr  bool
-	ActiveTxn  *storage.Txn
-	Catalog    *catalog.Catalog
-	Engine     *storage.Engine
-	Clock      *storage.Clock
-	Config     *config.Config
-	Statements map[string]*PreparedStmt
-	Portals    map[string]*Portal
-	RowScratch []byte
-	RowBuf     []any
-	Ctx        context.Context
-	Cancel     context.CancelFunc
-}
-
-// GetOrStartTxn returns the active transaction or creates an implicit transaction.
-func (s *Session) GetOrStartTxn(readOnly bool) (*storage.Txn, bool) {
-	if s.InTxn && s.ActiveTxn != nil {
-		return s.ActiveTxn, false
-	}
-	return storage.NewTxn(s.Engine, s.Clock, readOnly), true
-}
-
-func (s *Session) txStatusByte() byte {
-	if s.InError {
-		return TxStatusError
-	}
-	if s.InTxn {
-		return TxStatusInTxn
-	}
-	return TxStatusIdle
-}
-
-func (s *Session) closeAllPortals() {
-	for k, p := range s.Portals {
-		if p.ActivePlan != nil {
-			_ = p.ActivePlan.Close()
-		}
-		if p.IsImplicitTxn && p.ActiveTxn != nil {
-			_ = p.ActiveTxn.Rollback()
-		}
-		delete(s.Portals, k)
-	}
-}
 
 // HandleConnection executes the PostgreSQL connection handshake and request loop.
 func HandleConnection(conn net.Conn, cat *catalog.Catalog, engine *storage.Engine, clock *storage.Clock, cfg *config.Config) {
@@ -257,9 +179,15 @@ func runConnection(conn net.Conn, cat *catalog.Catalog, engine *storage.Engine, 
 
 		switch msgType {
 		case TypeQuery:
-			queryStr := string(bytes.TrimRight(msgBuf, "\x00"))
+			rawQ := bytes.TrimSpace(bytes.TrimRight(msgBuf, "\x00"))
 			telemetry.TotalQueries.Add(1)
-			_ = DispatchQuery(fw, queryStr, session)
+			if len(rawQ) == 0 || (len(rawQ) == 1 && rawQ[0] == ';') {
+				_ = WriteEmptyQueryResponse(fw)
+			} else if ast, ok := planner.GlobalPlanCache.GetBytes(rawQ); ok {
+				_ = dispatchSingleStmt(fw, ast, session)
+			} else {
+				_ = DispatchQuery(fw, string(rawQ), session)
+			}
 			_ = WriteReadyForQuery(fw, session.txStatusByte())
 			_ = fw.Flush()
 		case TypeParse:

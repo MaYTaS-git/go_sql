@@ -18,23 +18,12 @@ type PointGetExecutor struct {
 
 // NewPointGetExecutor creates a new point lookup executor.
 func NewPointGetExecutor(table *catalog.Table, txn *storage.Txn, pkBytes []byte) *PointGetExecutor {
-	slots := table.SlotCount()
-	slotToOut := make([]int, slots)
-	for i := range slotToOut {
-		slotToOut[i] = -1
-	}
-	for outIdx := range table.Columns {
-		sl := table.GetSlot(outIdx)
-		if sl >= 0 && sl < len(slotToOut) {
-			slotToOut[sl] = outIdx
-		}
-	}
 	return &PointGetExecutor{
 		table:     table,
 		txn:       txn,
 		pkBytes:   pkBytes,
 		schema:    table.Columns,
-		slotToOut: slotToOut,
+		slotToOut: table.GetSlotToOut(),
 	}
 }
 

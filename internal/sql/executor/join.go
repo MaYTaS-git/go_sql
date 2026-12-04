@@ -15,6 +15,7 @@ type HashJoinExecutor struct {
 	joinType     string
 	leftKeyExpr  parser.Expression
 	rightKeyExpr parser.Expression
+	onExpr       parser.Expression
 	schema       []catalog.Column
 	leftWidth    int
 	rightWidth   int
@@ -30,6 +31,11 @@ func NewHashJoinExecutor(left, right Executor, leftKey, rightKey parser.Expressi
 
 // NewTypedHashJoinExecutor creates a Hash Join operator honoring join semantics.
 func NewTypedHashJoinExecutor(left, right Executor, joinType string, leftKey, rightKey parser.Expression) *HashJoinExecutor {
+	return NewTypedHashJoinExecutorWithOn(left, right, joinType, leftKey, rightKey, nil)
+}
+
+// NewTypedHashJoinExecutorWithOn creates a Hash Join operator with optional full ON residual predicate.
+func NewTypedHashJoinExecutorWithOn(left, right Executor, joinType string, leftKey, rightKey, onExpr parser.Expression) *HashJoinExecutor {
 	lSchema := left.Schema()
 	rSchema := right.Schema()
 	outSchema := make([]catalog.Column, 0, len(lSchema)+len(rSchema))
@@ -46,6 +52,7 @@ func NewTypedHashJoinExecutor(left, right Executor, joinType string, leftKey, ri
 		joinType:     strings.ToUpper(joinType),
 		leftKeyExpr:  leftKey,
 		rightKeyExpr: rightKey,
+		onExpr:       onExpr,
 		schema:       outSchema,
 		leftWidth:    len(lSchema),
 		rightWidth:   len(rSchema),
@@ -69,12 +76,40 @@ func (h *HashJoinExecutor) Init() error {
 	rightRows := collectAllRows(h.right, len(rightSchema))
 
 	if h.joinType == "CROSS" || h.leftKeyExpr == nil || h.rightKeyExpr == nil {
+		rightMatched := make([]bool, len(rightRows))
 		for _, lr := range leftRows {
-			for _, rr := range rightRows {
+			matched := false
+			for ri, rr := range rightRows {
 				joined := make([]any, 0, h.leftWidth+h.rightWidth)
 				joined = append(joined, lr...)
 				joined = append(joined, rr...)
+				if h.onExpr != nil {
+					res, err := EvalRow(h.onExpr, h.schema, joined)
+					if err != nil {
+						continue
+					}
+					b, ok := toBool(res)
+					if !ok || !b {
+						continue
+					}
+				}
+				matched = true
+				rightMatched[ri] = true
 				h.outRows = append(h.outRows, joined)
+			}
+			if !matched && (h.joinType == "LEFT" || h.joinType == "FULL") {
+				joined := make([]any, h.leftWidth+h.rightWidth)
+				copy(joined, lr)
+				h.outRows = append(h.outRows, joined)
+			}
+		}
+		if h.joinType == "RIGHT" || h.joinType == "FULL" {
+			for ri, rr := range rightRows {
+				if !rightMatched[ri] {
+					joined := make([]any, h.leftWidth+h.rightWidth)
+					copy(joined[h.leftWidth:], rr)
+					h.outRows = append(h.outRows, joined)
+				}
 			}
 		}
 		return nil
@@ -100,11 +135,21 @@ func (h *HashJoinExecutor) Init() error {
 			ks := fmt.Sprintf("%T:%v", k, k)
 			if rIndices, ok := rightHash[ks]; ok {
 				for _, ri := range rIndices {
-					matchedAny = true
-					rightMatched[ri] = true
 					joined := make([]any, 0, h.leftWidth+h.rightWidth)
 					joined = append(joined, lr...)
 					joined = append(joined, rightRows[ri]...)
+					if h.onExpr != nil {
+						res, err := EvalRow(h.onExpr, h.schema, joined)
+						if err != nil {
+							continue
+						}
+						b, ok := toBool(res)
+						if !ok || !b {
+							continue
+						}
+					}
+					matchedAny = true
+					rightMatched[ri] = true
 					h.outRows = append(h.outRows, joined)
 				}
 			}
@@ -147,6 +192,7 @@ func collectAllRows(exec Executor, width int) [][]any {
 		for i := 0; i < chunk.Length; i++ {
 			row := make([]any, width)
 			chunk.GetRow(i, row)
+			CloneRowStrings(row)
 			rows = append(rows, row)
 		}
 	}

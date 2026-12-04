@@ -9,7 +9,6 @@ import (
 	"gosql/internal/catalog"
 	"gosql/internal/sql/parser"
 	"gosql/internal/sql/planner"
-	"gosql/internal/telemetry"
 )
 
 func handleParse(w io.Writer, payload []byte, session *Session) {
@@ -24,13 +23,18 @@ func handleParse(w io.Writer, payload []byte, session *Session) {
 
 	numParams := int(binary.BigEndian.Uint16(payload[off : off+2]))
 	off += 2
-	explicitOIDs := make([]uint32, numParams)
-	for i := range numParams {
-		if off+4 > len(payload) {
-			break
+	var explicitOIDs []uint32
+	if numParams > 0 {
+		explicitOIDs = make([]uint32, numParams)
+		for i := range numParams {
+			if off+4 > len(payload) {
+				break
+			}
+			explicitOIDs[i] = binary.BigEndian.Uint32(payload[off : off+4])
+			off += 4
 		}
-		explicitOIDs[i] = binary.BigEndian.Uint32(payload[off : off+4])
-		off += 4
+	} else {
+		off += 0
 	}
 
 	trimmed := strings.TrimSpace(query)
@@ -65,6 +69,7 @@ func handleParse(w io.Writer, payload []byte, session *Session) {
 		Name:       stmtName,
 		Query:      trimmed,
 		AST:        ast,
+		MaxParam:   maxParam,
 		ParamOIDs:  inferredOIDs,
 		ResultCols: resCols,
 	}
@@ -88,15 +93,26 @@ func handleBind(w io.Writer, payload []byte, session *Session) {
 		return
 	}
 
+	isUnnamed := portalName == ""
 	numFmt := int(binary.BigEndian.Uint16(payload[off : off+2]))
 	off += 2
-	paramFmts := make([]int16, numFmt)
-	for i := range numFmt {
-		if off+2 > len(payload) {
-			break
+	var paramFmts []int16
+	if numFmt > 0 {
+		if isUnnamed {
+			if cap(session.BindParamFmts) < numFmt {
+				session.BindParamFmts = make([]int16, numFmt)
+			}
+			paramFmts = session.BindParamFmts[:numFmt]
+		} else {
+			paramFmts = make([]int16, numFmt)
 		}
-		paramFmts[i] = int16(binary.BigEndian.Uint16(payload[off : off+2]))
-		off += 2
+		for i := range numFmt {
+			if off+2 > len(payload) {
+				break
+			}
+			paramFmts[i] = int16(binary.BigEndian.Uint16(payload[off : off+2]))
+			off += 2
+		}
 	}
 
 	if off+2 > len(payload) {
@@ -107,7 +123,17 @@ func handleBind(w io.Writer, payload []byte, session *Session) {
 	numVals := int(binary.BigEndian.Uint16(payload[off : off+2]))
 	off += 2
 
-	params := make([]any, numVals)
+	var params []any
+	if numVals > 0 {
+		if isUnnamed {
+			if cap(session.BindParams) < numVals {
+				session.BindParams = make([]any, numVals)
+			}
+			params = session.BindParams[:numVals]
+		} else {
+			params = make([]any, numVals)
+		}
+	}
 	for i := range numVals {
 		if off+4 > len(payload) {
 			break
@@ -142,130 +168,64 @@ func handleBind(w io.Writer, payload []byte, session *Session) {
 	if off+2 <= len(payload) {
 		numRes := int(binary.BigEndian.Uint16(payload[off : off+2]))
 		off += 2
-		resFmts = make([]int16, numRes)
-		for i := range numRes {
-			if off+2 > len(payload) {
-				break
+		if numRes > 0 {
+			if isUnnamed {
+				if cap(session.BindResFmts) < numRes {
+					session.BindResFmts = make([]int16, numRes)
+				}
+				resFmts = session.BindResFmts[:numRes]
+			} else {
+				resFmts = make([]int16, numRes)
 			}
-			resFmts[i] = int16(binary.BigEndian.Uint16(payload[off : off+2]))
-			off += 2
+			for i := range numRes {
+				if off+2 > len(payload) {
+					break
+				}
+				resFmts[i] = int16(binary.BigEndian.Uint16(payload[off : off+2]))
+				off += 2
+			}
 		}
 	}
 
 	var boundAST parser.Statement
 	if stmt.AST != nil {
-		var err error
-		boundAST, err = planner.BindStatementParams(stmt.AST, params)
-		if err != nil {
-			_ = WriteErrorResponse(w, "ERROR", "08P01", err.Error())
-			session.InPipeErr = true
-			return
+		if numVals < stmt.MaxParam {
+			var err error
+			if boundAST, err = planner.BindStatementParams(stmt.AST, params); err != nil {
+				_ = WriteErrorResponse(w, "ERROR", "08P01", err.Error())
+				session.InPipeErr = true
+				return
+			}
+		} else if stmt.MaxParam == 0 && len(params) == 0 {
+			boundAST = stmt.AST
 		}
 	}
 
-	if old, ok := session.Portals[portalName]; ok && old.ActivePlan != nil {
-		_ = old.ActivePlan.Close()
-	}
-	session.Portals[portalName] = &Portal{
-		Name:          portalName,
-		Stmt:          stmt,
-		BoundAST:      boundAST,
-		Params:        params,
-		ResultFormats: resFmts,
-		Schema:        stmt.ResultCols,
+	if isUnnamed {
+		if session.hasUnnamedPortal {
+			session.resetPortalResources(&session.unnamedPortal)
+		}
+		session.unnamedPortal = Portal{
+			Name:          "",
+			Stmt:          stmt,
+			BoundAST:      boundAST,
+			Params:        params,
+			ResultFormats: resFmts,
+			Schema:        stmt.ResultCols,
+		}
+		session.hasUnnamedPortal = true
+	} else {
+		if old, ok := session.Portals[portalName]; ok {
+			session.resetPortalResources(old)
+		}
+		session.Portals[portalName] = &Portal{
+			Name:          portalName,
+			Stmt:          stmt,
+			BoundAST:      boundAST,
+			Params:        params,
+			ResultFormats: resFmts,
+			Schema:        stmt.ResultCols,
+		}
 	}
 	_ = WriteBindComplete(w)
-}
-
-func handleDescribe(w io.Writer, payload []byte, session *Session) {
-	if len(payload) < 2 {
-		_ = WriteErrorResponse(w, "ERROR", "08P01", "malformed Describe message")
-		session.InPipeErr = true
-		return
-	}
-	kind := payload[0]
-	off := 1
-	name, _ := readCString(payload, &off)
-
-	if kind == 'S' {
-		stmt, ok := session.Statements[name]
-		if !ok {
-			_ = WriteErrorResponse(w, "ERROR", "26000", fmt.Sprintf("prepared statement %q does not exist", name))
-			session.InPipeErr = true
-			return
-		}
-		_ = WriteParameterDescription(w, stmt.ParamOIDs)
-		if len(stmt.ResultCols) > 0 {
-			_ = WriteRowDescription(w, stmt.ResultCols)
-		} else {
-			_ = WriteNoData(w)
-		}
-		return
-	}
-
-	if kind == 'P' {
-		portal, ok := session.Portals[name]
-		if !ok {
-			_ = WriteErrorResponse(w, "ERROR", "34000", fmt.Sprintf("portal %q does not exist", name))
-			session.InPipeErr = true
-			return
-		}
-		if len(portal.Schema) > 0 {
-			_ = WriteRowDescriptionFormats(w, portal.Schema, portal.ResultFormats)
-		} else {
-			_ = WriteNoData(w)
-		}
-		return
-	}
-
-	_ = WriteErrorResponse(w, "ERROR", "08P01", fmt.Sprintf("unknown Describe target %c", kind))
-	session.InPipeErr = true
-}
-
-func handleExecute(w io.Writer, payload []byte, session *Session) {
-	off := 0
-	portalName, _ := readCString(payload, &off)
-	var maxRows uint32
-	if off+4 <= len(payload) {
-		maxRows = binary.BigEndian.Uint32(payload[off : off+4])
-	}
-
-	portal, ok := session.Portals[portalName]
-	if !ok {
-		_ = WriteErrorResponse(w, "ERROR", "34000", fmt.Sprintf("portal %q does not exist", portalName))
-		session.InPipeErr = true
-		return
-	}
-
-	telemetry.TotalQueries.Add(1)
-	if portal.Stmt.Query == "" || portal.Stmt.Query == ";" {
-		_ = WriteEmptyQueryResponse(w)
-		return
-	}
-
-	if err := executePortal(w, portal, int(maxRows), session); err != nil {
-		session.InPipeErr = true
-	}
-}
-
-func handleClose(w io.Writer, payload []byte, session *Session) {
-	if len(payload) < 2 {
-		_ = WriteErrorResponse(w, "ERROR", "08P01", "malformed Close message")
-		session.InPipeErr = true
-		return
-	}
-	kind := payload[0]
-	off := 1
-	name, _ := readCString(payload, &off)
-	if kind == 'S' {
-		delete(session.Statements, name)
-	} else if kind == 'P' {
-		if p, ok := session.Portals[name]; ok {
-			if p.ActivePlan != nil {
-				_ = p.ActivePlan.Close()
-			}
-			delete(session.Portals, name)
-		}
-	}
-	_ = WriteCloseComplete(w)
 }

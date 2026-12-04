@@ -25,19 +25,14 @@ func NewClock() *Clock {
 	return c
 }
 
-// Now returns the next monotonic timestamp.
+// Now returns the next strictly monotonic timestamp via a single atomic increment.
 func (c *Clock) Now() uint64 {
-	for {
-		cur := c.lastTS.Load()
-		now := uint64(time.Now().UnixNano())
-		next := now
-		if next <= cur {
-			next = cur + 1
-		}
-		if c.lastTS.CompareAndSwap(cur, next) {
-			return next
-		}
-	}
+	return c.lastTS.Add(1)
+}
+
+// Last returns the latest timestamp observed via an atomic load without contending on the cache line.
+func (c *Clock) Last() uint64 {
+	return c.lastTS.Load()
 }
 
 // IsVisible returns true if a record written at writeTS is visible to a reader at readTS.

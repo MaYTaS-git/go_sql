@@ -28,7 +28,7 @@ func scanLiveTableRows(tbl *catalog.Table, tx *storage.Txn, engine *storage.Engi
 
 	pending := tx.PendingTableRows(tbl.ID)
 	seen := make(map[string]struct{}, len(pending))
-	slotToOut := buildSlotToOut(tbl)
+	slotToOut := tbl.GetSlotToOut()
 	readTS := tx.ReadTS
 
 	var rows []scannedRow
@@ -84,22 +84,36 @@ func scanLiveTableRows(tbl *catalog.Table, tx *storage.Txn, engine *storage.Engi
 }
 
 func encodeRowBySlots(tbl *catalog.Table, vals []any) []byte {
+	return encodeRowBySlotsInto(make([]byte, 0, tbl.SlotCount()*10+2), tbl, vals)
+}
+
+func encodeRowBySlotsInto(dst []byte, tbl *catalog.Table, vals []any) []byte {
 	slots := tbl.SlotCount()
-	slotVals := make([]any, slots)
+	var stack [32]any
+	var slotVals []any
+	if slots <= len(stack) {
+		slotVals = stack[:slots]
+	} else {
+		slotVals = make([]any, slots)
+	}
 	for i, v := range vals {
 		sl := tbl.GetSlot(i)
 		if sl >= 0 && sl < len(slotVals) {
 			slotVals[sl] = v
 		}
 	}
-	return storage.EncodeRowPayloadInto(make([]byte, 0, slots*10+2), slotVals)
+	return storage.EncodeRowPayloadInto(dst[:0], slotVals)
 }
 
 func encodePKForRow(tbl *catalog.Table, vals []any) []byte {
+	return encodePKForRowInto(nil, tbl, vals)
+}
+
+func encodePKForRowInto(dst []byte, tbl *catalog.Table, vals []any) []byte {
 	if len(tbl.PrimaryKey) == 0 {
-		return storage.EncodeInt64(nil, tbl.NextAutoID())
+		return storage.EncodeInt64(dst[:0], tbl.NextAutoID())
 	}
-	var buf []byte
+	buf := dst[:0]
 	for _, pkID := range tbl.PrimaryKey {
 		for i, c := range tbl.Columns {
 			if c.ID == pkID {
@@ -137,7 +151,7 @@ func checkUniqueIndexConflict(tbl *catalog.Table, idx catalog.Index, idxBytes, m
 		return false, nil, nil
 	}
 	if pendRows := tx.PendingTableRows(tbl.ID); len(pendRows) > 0 {
-		slotToOut := buildSlotToOut(tbl)
+		slotToOut := tbl.GetSlotToOut()
 		vals := make([]any, len(tbl.Columns))
 		for _, pend := range pendRows {
 			if pend.IsDelete || bytes.Equal(pend.PKBytes, myPK) {

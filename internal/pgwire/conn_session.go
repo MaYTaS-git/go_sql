@@ -1,0 +1,133 @@
+package pgwire
+
+import (
+	"context"
+
+	"gosql/internal/catalog"
+	"gosql/internal/config"
+	"gosql/internal/sql/executor"
+	"gosql/internal/sql/parser"
+	"gosql/internal/storage"
+)
+
+// PreparedStmt stores a parsed SQL statement and its parameter/result metadata.
+type PreparedStmt struct {
+	Name       string
+	Query      string
+	AST        parser.Statement
+	MaxParam   int
+	ParamOIDs  []uint32
+	ResultCols []catalog.Column
+}
+
+// Portal stores a bound PreparedStmt ready for Execute streaming.
+type Portal struct {
+	Name          string
+	Stmt          *PreparedStmt
+	BoundAST      parser.Statement
+	Params        []any
+	ResultFormats []int16
+	ActivePlan    executor.Executor
+	PendingChunk  *executor.BatchChunk
+	PendingRow    int
+	ActiveTxn     *storage.Txn
+	IsImplicitTxn bool
+	Schema        []catalog.Column
+	RowsSent      int
+}
+
+// Session encapsulates connection context, prepared statements, portals, and transaction state.
+type Session struct {
+	PID              int32
+	Secret           int32
+	User             string
+	Database         string
+	InTxn            bool
+	InError          bool
+	InPipeErr        bool
+	ActiveTxn        *storage.Txn
+	Catalog          *catalog.Catalog
+	Engine           *storage.Engine
+	Clock            *storage.Clock
+	Config           *config.Config
+	Statements       map[string]*PreparedStmt
+	Portals          map[string]*Portal
+	unnamedPortal    Portal
+	hasUnnamedPortal bool
+	BindParamFmts    []int16
+	BindParams       []any
+	BindResFmts      []int16
+	RowScratch       []byte
+	RowRawBuf        []byte
+	RowBuf           []any
+	Ctx              context.Context
+	Cancel           context.CancelFunc
+}
+
+// GetOrStartTxn returns the active transaction or creates an implicit transaction.
+func (s *Session) GetOrStartTxn(readOnly bool) (*storage.Txn, bool) {
+	if s.InTxn && s.ActiveTxn != nil {
+		return s.ActiveTxn, false
+	}
+	return storage.NewTxn(s.Engine, s.Clock, readOnly), true
+}
+
+func (s *Session) txStatusByte() byte {
+	if s.InError {
+		return TxStatusError
+	}
+	if s.InTxn {
+		return TxStatusInTxn
+	}
+	return TxStatusIdle
+}
+
+func (s *Session) getPortal(name string) (*Portal, bool) {
+	if name == "" {
+		if !s.hasUnnamedPortal {
+			return nil, false
+		}
+		return &s.unnamedPortal, true
+	}
+	p, ok := s.Portals[name]
+	return p, ok
+}
+
+func (s *Session) resetPortalResources(p *Portal) {
+	if p.ActivePlan != nil {
+		_ = p.ActivePlan.Close()
+		p.ActivePlan = nil
+	}
+	if p.IsImplicitTxn && p.ActiveTxn != nil {
+		_ = p.ActiveTxn.Rollback()
+		p.ActiveTxn = nil
+		p.IsImplicitTxn = false
+	}
+}
+
+func (s *Session) closePortal(name string) {
+	if name == "" {
+		if s.hasUnnamedPortal {
+			s.resetPortalResources(&s.unnamedPortal)
+			s.unnamedPortal = Portal{}
+			s.hasUnnamedPortal = false
+		}
+		return
+	}
+	if p, ok := s.Portals[name]; ok {
+		s.resetPortalResources(p)
+		delete(s.Portals, name)
+	}
+}
+
+func (s *Session) closeAllPortals() {
+	if s.hasUnnamedPortal {
+		s.resetPortalResources(&s.unnamedPortal)
+		s.unnamedPortal = Portal{}
+		s.hasUnnamedPortal = false
+	}
+	for k, p := range s.Portals {
+		s.resetPortalResources(p)
+		delete(s.Portals, k)
+	}
+}

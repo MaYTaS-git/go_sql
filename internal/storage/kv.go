@@ -26,12 +26,15 @@ func (l *pebbleLogger) Fatalf(format string, args ...any) {
 
 // Engine wraps the Pebble LSM storage engine.
 type Engine struct {
-	db      *pebble.DB
-	cache   *pebble.Cache
-	syncWAL atomic.Bool
-	stripes [1024]sync.Mutex
-	mu      sync.RWMutex
-	closed  bool
+	db         *pebble.DB
+	cache      *pebble.Cache
+	syncWAL    atomic.Bool
+	stripes    [1024]sync.Mutex
+	stripeSeq  [1024]atomic.Uint64
+	tableEpoch [4096]atomic.Uint32
+	rowCache   *shardedRowCache
+	mu         sync.RWMutex
+	closed     bool
 }
 
 // OpenEngine initializes a new Pebble storage instance with tuned performance options.
@@ -69,9 +72,14 @@ func OpenEngine(dataDir string, cacheSizeMB int, maxOpenFiles int, syncWAL bool)
 		return nil, fmt.Errorf("failed to open pebble db at %s: %w", cleanDir, err)
 	}
 
+	rcSlots := 4096
+	if cacheSizeMB >= 256 {
+		rcSlots = 65536
+	}
 	eng := &Engine{
-		db:    db,
-		cache: cache,
+		db:       db,
+		cache:    cache,
+		rowCache: newShardedRowCache(rcSlots),
 	}
 	eng.syncWAL.Store(syncWAL)
 	return eng, nil
@@ -103,9 +111,14 @@ func OpenMemEngine(cacheSizeMB int) (*Engine, error) {
 		return nil, fmt.Errorf("failed to open in-memory pebble db: %w", err)
 	}
 
+	rcSlots := 4096
+	if cacheSizeMB >= 256 {
+		rcSlots = 65536
+	}
 	eng := &Engine{
-		db:    db,
-		cache: cache,
+		db:       db,
+		cache:    cache,
+		rowCache: newShardedRowCache(rcSlots),
 	}
 	eng.syncWAL.Store(false)
 	return eng, nil
@@ -205,6 +218,11 @@ func (e *Engine) DeleteRange(start, end []byte) error {
 	opts := pebble.NoSync
 	if e.syncWAL.Load() {
 		opts = pebble.Sync
+	}
+	if len(start) >= 5 && start[0] == 't' {
+		// Bump table epoch so point cache entries for truncated/dropped tables are instantly invalidated
+		tid := uint32(start[1])<<24 | uint32(start[2])<<16 | uint32(start[3])<<8 | uint32(start[4])
+		e.tableEpoch[tid&4095].Add(1)
 	}
 	return e.db.DeleteRange(start, end, opts)
 }

@@ -19,38 +19,43 @@ func DispatchQuery(w io.Writer, queryStr string, session *Session) error {
 		return WriteEmptyQueryResponse(w)
 	}
 
-	var stmts []parser.Statement
 	if ast, ok := planner.GlobalPlanCache.Get(trimmed); ok {
-		stmts = []parser.Statement{ast}
-	} else {
-		var err error
-		stmts, err = parser.ParseAllSQL(trimmed)
-		if err != nil {
-			_ = handleSyntaxError(w, trimmed, err)
-			if session.InTxn {
-				session.InError = true
-			}
-			return err
+		return dispatchSingleStmt(w, ast, session)
+	}
+
+	stmts, err := parser.ParseAllSQL(trimmed)
+	if err != nil {
+		_ = handleSyntaxError(w, trimmed, err)
+		if session.InTxn {
+			session.InError = true
 		}
-		if len(stmts) == 0 {
-			return WriteEmptyQueryResponse(w)
-		}
-		if len(stmts) == 1 && !strings.Contains(strings.TrimSuffix(trimmed, ";"), ";") {
-			planner.GlobalPlanCache.Put(trimmed, stmts[0])
-		}
+		return err
+	}
+	if len(stmts) == 0 {
+		return WriteEmptyQueryResponse(w)
+	}
+	if len(stmts) == 1 && !strings.Contains(strings.TrimSuffix(trimmed, ";"), ";") {
+		planner.GlobalPlanCache.Put(trimmed, stmts[0])
 	}
 
 	for _, stmt := range stmts {
-		if session.InError && !isAllowedInAbortedTxn(stmt) {
-			_ = WriteErrorResponse(w, "ERROR", "25P02", "current transaction is aborted, commands ignored until end of transaction block")
-			return fmt.Errorf("transaction aborted")
-		}
-		if err := executeStatement(w, stmt, nil, true, session); err != nil {
-			if session.InTxn {
-				session.InError = true
-			}
+		if err := dispatchSingleStmt(w, stmt, session); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func dispatchSingleStmt(w io.Writer, stmt parser.Statement, session *Session) error {
+	if session.InError && !isAllowedInAbortedTxn(stmt) {
+		_ = WriteErrorResponse(w, "ERROR", "25P02", "current transaction is aborted, commands ignored until end of transaction block")
+		return fmt.Errorf("transaction aborted")
+	}
+	if err := executeStatement(w, stmt, nil, true, session); err != nil {
+		if session.InTxn {
+			session.InError = true
+		}
+		return err
 	}
 	return nil
 }

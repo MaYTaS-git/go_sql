@@ -12,6 +12,10 @@ import (
 )
 
 func tryExecutePointSelect(w io.Writer, s *parser.SelectStmt, formats []int16, sendDesc bool, session *Session) (bool, error) {
+	return tryExecutePointSelectParams(w, s, nil, formats, sendDesc, session)
+}
+
+func tryExecutePointSelectParams(w io.Writer, s *parser.SelectStmt, params []any, formats []int16, sendDesc bool, session *Session) (bool, error) {
 	if s.From == "" || s.FromSubquery != nil || len(s.CTEs) > 0 || len(s.Joins) > 0 ||
 		len(s.GroupBy) > 0 || s.Having != nil || len(s.OrderBy) > 0 || s.Union != nil ||
 		s.Where == nil || s.Offset != nil || s.Distinct {
@@ -35,20 +39,28 @@ func tryExecutePointSelect(w io.Writer, s *parser.SelectStmt, formats []int16, s
 	if err != nil {
 		return false, nil
 	}
-	pkBytes := planner.ExtractSinglePKBytes(tbl, s.Where)
+	var pkStack [64]byte
+	pkBytes := planner.ExtractSinglePKBytesParamsInto(pkStack[:0], tbl, s.Where, params)
 	if pkBytes == nil {
 		return false, nil
 	}
 
-	outCols, colIdx, ok := resolveSimpleProjection(tbl, s.Items)
+	var colStack [32]catalog.Column
+	var idxStack [32]int
+	outCols, colIdx, ok := resolveSimpleProjectionInto(tbl, s.Items, colStack[:0], idxStack[:0])
 	if !ok {
 		return false, nil
 	}
 
-	txn, isImplicit := session.GetOrStartTxn(true)
-	raw, found, err := txn.GetRawRow(tbl.ID, pkBytes)
-	if isImplicit {
-		_ = txn.Rollback()
+	var raw []byte
+	var found bool
+	if !session.InTxn || session.ActiveTxn == nil {
+		raw, found, err = session.Engine.GetRawRowInto(tbl.ID, pkBytes, session.Clock.Last(), session.RowRawBuf[:0])
+		if raw != nil {
+			session.RowRawBuf = raw
+		}
+	} else {
+		raw, found, err = session.ActiveTxn.GetRawRow(tbl.ID, pkBytes)
 	}
 	if err != nil {
 		_ = WriteErrorResponse(w, "ERROR", "XX000", err.Error())
@@ -65,28 +77,30 @@ func tryExecutePointSelect(w io.Writer, s *parser.SelectStmt, formats []int16, s
 		return true, WriteCommandComplete(w, "SELECT 0")
 	}
 
+	handledRow, err := WriteDataRowFromRawPayload(w, raw, tbl, outCols, colIdx, formats, &session.RowScratch)
+	if err != nil {
+		return true, err
+	}
+	if handledRow {
+		return true, WriteCommandComplete(w, "SELECT 1")
+	}
+
 	need := len(tbl.Columns)
 	if cap(session.RowBuf) < need {
 		session.RowBuf = make([]any, need)
 	} else {
 		session.RowBuf = session.RowBuf[:need]
 	}
-	slotToOut := buildSlotToOut(tbl)
-	if err := storage.DecodeRowSlotsInto(raw, slotToOut, session.RowBuf); err != nil {
+	if err := storage.DecodeRowSlotsInto(raw, tbl.GetSlotToOut(), session.RowBuf); err != nil {
 		_ = WriteErrorResponse(w, "ERROR", "XX000", err.Error())
 		return true, err
 	}
 
-	var projStack [32]any
 	var projVals []any
 	if len(outCols) == len(tbl.Columns) && colIdx == nil {
 		projVals = session.RowBuf
 	} else {
-		if len(outCols) <= len(projStack) {
-			projVals = projStack[:len(outCols)]
-		} else {
-			projVals = make([]any, len(outCols))
-		}
+		projVals = make([]any, len(outCols))
 		for i, src := range colIdx {
 			projVals[i] = session.RowBuf[src]
 		}
@@ -96,45 +110,6 @@ func tryExecutePointSelect(w io.Writer, s *parser.SelectStmt, formats []int16, s
 		return true, err
 	}
 	return true, WriteCommandComplete(w, "SELECT 1")
-}
-
-func resolveSimpleProjection(tbl *catalog.Table, items []parser.SelectItem) ([]catalog.Column, []int, bool) {
-	if len(items) == 1 && items[0].IsAll {
-		return tbl.Columns, nil, true
-	}
-	outCols := make([]catalog.Column, 0, len(items))
-	colIdx := make([]int, 0, len(items))
-	for _, it := range items {
-		if it.IsAll {
-			for i, c := range tbl.Columns {
-				outCols = append(outCols, c)
-				colIdx = append(colIdx, i)
-			}
-			continue
-		}
-		cr, ok := it.Expr.(*parser.ColumnRefExpr)
-		if !ok {
-			return nil, nil, false
-		}
-		if cr.Name == "*" {
-			for i, c := range tbl.Columns {
-				outCols = append(outCols, c)
-				colIdx = append(colIdx, i)
-			}
-			continue
-		}
-		col, idx, found := tbl.GetColumn(cr.Name)
-		if !found {
-			return nil, nil, false
-		}
-		outC := *col
-		if it.Alias != "" {
-			outC.Name = it.Alias
-		}
-		outCols = append(outCols, outC)
-		colIdx = append(colIdx, idx)
-	}
-	return outCols, colIdx, true
 }
 
 func handleTxnStmt(w io.Writer, stmt *parser.TxnStmt, session *Session) error {

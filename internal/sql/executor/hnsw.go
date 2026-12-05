@@ -33,7 +33,7 @@ type HNSWIndex struct {
 	levelMult   float64
 	maxLevel    int
 	entryID     int32
-	vecs        []float64
+	vecs        []float32
 	levels      []uint8
 	l0Neighbors []int32
 	l0Counts    []uint8
@@ -41,6 +41,7 @@ type HNSWIndex struct {
 	nodePKs     [][]byte
 	pkMap       map[string]int32
 	deleted     []bool
+	nodeMu      []sync.Mutex
 	rng         uint64
 }
 
@@ -72,7 +73,7 @@ func (h *HNSWIndex) Reserve(n, dim int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if dim > 0 && cap(h.vecs) < n*dim {
-		v := make([]float64, len(h.vecs), n*dim)
+		v := make([]float32, len(h.vecs), n*dim)
 		copy(v, h.vecs)
 		h.vecs = v
 	}
@@ -95,6 +96,8 @@ func (h *HNSWIndex) Reserve(n, dim int) {
 		dl := make([]bool, len(h.deleted), n)
 		copy(dl, h.deleted)
 		h.deleted = dl
+		nm := make([]sync.Mutex, len(h.nodeMu), n)
+		h.nodeMu = nm
 	}
 }
 
@@ -113,40 +116,28 @@ func (h *HNSWIndex) nextRandLevel() int {
 	return lvl
 }
 
-func (h *HNSWIndex) distPrepared(q []float64, id int32) float64 {
+func (h *HNSWIndex) distPrepared32(q []float32, id int32) float32 {
 	v := h.vecs[int(id)*h.dim : (int(id)+1)*h.dim]
 	switch h.metric {
 	case MetricCosine:
-		return 1.0 - InnerProduct(q, v)
+		return 1.0 - InnerProduct32(q, v)
 	case MetricIP:
-		return -InnerProduct(q, v)
+		return -InnerProduct32(q, v)
 	default:
-		return L2DistanceSquared(q, v)
+		return L2DistanceSquared32(q, v)
 	}
 }
 
-func (h *HNSWIndex) distNodes(aID, bID int32) float64 {
+func (h *HNSWIndex) distNodes32(aID, bID int32) float32 {
 	va := h.vecs[int(aID)*h.dim : (int(aID)+1)*h.dim]
 	vb := h.vecs[int(bID)*h.dim : (int(bID)+1)*h.dim]
 	switch h.metric {
 	case MetricCosine:
-		return 1.0 - InnerProduct(va, vb)
+		return 1.0 - InnerProduct32(va, vb)
 	case MetricIP:
-		return -InnerProduct(va, vb)
+		return -InnerProduct32(va, vb)
 	default:
-		return L2DistanceSquared(va, vb)
-	}
-}
-
-func normalizeVecInto(dst, src []float64) {
-	norm := InnerProduct(src, src)
-	if norm <= 0 {
-		copy(dst, src)
-		return
-	}
-	inv := 1.0 / math.Sqrt(norm)
-	for i := range src {
-		dst[i] = src[i] * inv
+		return L2DistanceSquared32(va, vb)
 	}
 }
 
@@ -156,8 +147,11 @@ func (h *HNSWIndex) Upsert(pk []byte, rawVec []float64) {
 		return
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	h.upsertLocked(pk, rawVec)
+	h.mu.Unlock()
+}
 
+func (h *HNSWIndex) upsertLocked(pk []byte, rawVec []float64) {
 	if h.dim == 0 {
 		h.dim = len(rawVec)
 	}
@@ -172,9 +166,11 @@ func (h *HNSWIndex) Upsert(pk []byte, rawVec []float64) {
 	lvl := h.nextRandLevel()
 
 	off := len(h.vecs)
-	h.vecs = append(h.vecs, rawVec...)
+	h.vecs = append(h.vecs, make([]float32, h.dim)...)
 	if h.metric == MetricCosine {
-		normalizeVecInto(h.vecs[off:off+h.dim], rawVec)
+		normalizeVec32Into(h.vecs[off:off+h.dim], rawVec)
+	} else {
+		convertVec32Into(h.vecs[off:off+h.dim], rawVec)
 	}
 	h.levels = append(h.levels, uint8(lvl))
 	h.l0Counts = append(h.l0Counts, 0)
@@ -194,6 +190,7 @@ func (h *HNSWIndex) Upsert(pk []byte, rawVec []float64) {
 	pkClone := bytes.Clone(pk)
 	h.nodePKs = append(h.nodePKs, pkClone)
 	h.deleted = append(h.deleted, false)
+	h.nodeMu = append(h.nodeMu, sync.Mutex{})
 	h.pkMap[string(pkClone)] = id
 
 	q := h.vecs[off : off+h.dim]
@@ -208,7 +205,7 @@ func (h *HNSWIndex) Upsert(pk []byte, rawVec []float64) {
 	defer hnswScratchPool.Put(sc)
 
 	curr := h.entryID
-	currDist := h.distPrepared(q, curr)
+	currDist := h.distPrepared32(q, curr)
 	for lc := h.maxLevel; lc > lvl; lc-- {
 		curr, currDist = h.greedyStepLocked(q, curr, currDist, lc)
 	}

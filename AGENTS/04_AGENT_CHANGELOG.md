@@ -237,3 +237,32 @@
   - Go microbenchmarks: `BenchmarkPreparedBatchInsert1K-8` **`470.5 µs`**, `BenchmarkPreparedPointSelect-8` **`80.39 ns`**, `BenchmarkEmbeddedPointSelect-8` **`319.8 ns`**, `BenchmarkVectorizedGroupBy100K-8` **`493.0 µs`**, `BenchmarkVectorCosineDist128D-8` **`146.2 ns`** (`0 allocs`).
   - `cmd/bench` (1M ops / 8T): Mem reads **`2.57M ops/s`**, writes `857K ops/s`, agg **`755.9M rows/s`**, mixed **`2.31M ops/s`**; Disk reads **`2.24M ops/s`**, agg **`617.7M rows/s`**, mixed `1.58M ops/s`.
   - Cross-DB comparison (`db_compare`): `ExecBatch` `100K` at **`1.82M rows/s`** Mem / **`1.06M rows/s`** Disk (`SQL Multi-Row` `701K rows/s` Disk), `1M` Cold #1 query at **`409.8M rows/s`** (`Filter+Agg`, `2.44 ms`) / **`496.8M rows/s`** (`GROUP BY`, `2.01 ms`), Disk reopen cold query at **`18.04M rows/s`** (`5.54 ms`), and HNSW 10K 128D build in **`810 ms`** with **`18.49 µs/query`** (**`54,092 QPS`**).
+
+
+---
+
+### #1 Rank Across Benchmarks Optimization Sprint (Lock-Free PK Guard, `ExecColumns`/Zero-AST SQL, Zone Maps & Fused Agg, Parallel Top-K, Parallel LE Codec, Flat HashJoin, Parallel `float32` HNSW)
+- **Storage PK Absence Fast Path (`internal/storage/`):**
+  - `pk_guard.go`, `kv.go`, `batch_commit.go`, `row_cache.go`, `txn_savepoint.go`: Added lock-free atomic `pkTableGuard` (lazy Pebble empty-table check, monotonic 8-byte `max8` watermark, 512K-bit atomic Bloom filter, sorted strict-ascending batch verification), cutting single-row PK insert absence verification from Pebble iterator seeks down to atomic register loads.
+- **Zero-AST SQL & Vectorized Ingestion (`internal/sql/parser/`, `internal/pgwire/`, `pkg/gosql/`, `internal/storage/row_codec.go`, `internal/sql/executor/column_cache_ingest.go`):**
+  - `parser/ast.go`, `parser.go`, `parser_dml_fast.go`, `pgwire/dml_fast.go`, `dml_raw.go`: Added flat `RawTuples [][]any` fast literal parsing for multi-row `INSERT ... VALUES (...), (...)` bypassing `*LiteralExpr` AST heap trees.
+  - `storage/row_codec.go` (`AppendEncodedValue`), `pkg/gosql/prepared.go`, `prepared_fast.go`, `batch_cols.go`, `executor/column_cache_ingest.go`: Precompiled slot maps eliminating `[32]any` stack shuffling on prepared `Exec`, and added `Stmt.ExecColumns` + `GlobalColumnCache.AppendTypedColumns` for zero-boxing columnar bulk inserts.
+- **Zone Maps, Branchless Fused Agg, Parallel Top-K & Parallel LE Snapshot Reload (`internal/sql/executor/`, `internal/sql/planner/`):**
+  - `column_cache.go`, `column_cache_live.go`, `column_cache_zone.go`, `column_cache_zone_eval.go`: Added `colZoneStats` (`Min`/`Max`/`AnyNull`/`AllNull`) and `evalChunkZoneMap` (`ZoneSkipAll` / `ZoneMatchAll` / `ZoneMixed`).
+  - `agg_fused.go`, `agg_fused_kernels.go`, `parallel_agg.go`, `parallel_scan.go`: Added O(1) zone-map metadata `MIN`/`MAX`/`COUNT`, 8x-unrolled no-null sums, and 4x branchless IEEE-754/int64 bitmask fused filter+aggregates.
+  - `parallel_topk.go`, `parallel_topk_kernels.go`, `planner/planner.go`, `planner_parallel.go`: Added multi-core zone-ordered `ParallelTopKSortExecutor` with bound pruning and late materialization of only the top `K` winners.
+  - `column_cache_persist.go`, `column_cache_codec.go`: Upgraded persisted snapshots to `"GCO2"` with native Little-Endian bulk slice copy, zero-null bitmap elision, persisted zone stats, and parallel multi-worker chunk decoding.
+- **Flat Open-Addressed `int32` HashJoin & Parallel `float32` HNSW (`internal/sql/executor/`):**
+  - `join_fast.go`, `join_flat.go`, `join_flat_gather.go`: Replaced `map[int64][]uint64` per-key heap slices with contiguous bucket-linked `int32` arrays and vectorized per-column gather (`INNER`/`LEFT` join).
+  - `vector_math32.go`, `hnsw.go`, `hnsw_heap.go`, `hnsw_search.go`, `hnsw_build.go`, `hnsw_edges.go`, `hnsw_persist.go`, `hnsw_registry.go`: Switched HNSW storage/scoring to normalized 8x-unrolled `float32`, added concurrent `BuildBulk` with per-node `nodeMu` locking, and persisted `"HNS3"` `float32` graphs.
+- **Post-Edit Verification & Uncontended Benchmarks (`Go 1.27.3`, `CGO_ENABLED=0`, `windows/amd64`, 8-core i5-11320H):**
+  - `ALL_FILES_LE_300_OK`, `go vet ./...`, and `go test -count=1 ./...` (including [opt_round2_test.go](file:///C:/Users/rohit/Desktop/satyam/projects/go_sql/pkg/gosql/opt_round2_test.go)) passed across all 10 tested packages.
+  - Go package microbenchmarks: `BenchmarkPreparedPointSelect-8` **`79.46 ns/op`** (`13 B`, `1 alloc`), `BenchmarkPreparedPointInsert-8` **`938.8 ns/op`** (`492 B`, `1 alloc`), `BenchmarkPreparedBatchInsert1K-8` **`496.3 µs/op`**, `BenchmarkVectorizedGroupBy100K-8` **`515.2 µs/op`**, `BenchmarkVectorCosineDist128D-8` **`147.6 ns/op`** (`0 allocs`).
+  - `cmd/bench` (1M ops / 8T): Mem point reads **`2.69M ops/s`**, mixed R/W **`2.57M ops/s`**, filter **`944.1M ops/s`**, agg **`2.875B ops/s` (`347.88 µs`)**; Disk point reads **`2.66M ops/s`**, agg **`1.009B ops/s` (`991.52 µs`)**.
+  - Cross-DB comparisons (`db_compare`, DuckDB 2.0.1 C++, SQLite 3.53.4 C, `modernc.org/sqlite`, Pebble, BadgerDB v4, bbolt):
+    - 100K Batch Insert (`ExecColumns`): GoSQL **`2.35M rows/s`** (`42.58 ms` Mem) / **`1.29M`** Disk vs DuckDB (`1.74M` / `1.54M`), SQLite C (`1.07M` / `799K`), `modernc` (`424K` / `304K`).
+    - 10K Single-Row Insert: GoSQL **`1.086M ops/s` (`0.92 µs` Mem)** / **`841K ops/s` (`1.19 µs` Disk)** vs `modernc` (`3.42 µs` / `30.43 µs`), DuckDB (`1011.69 µs` / `1722.59 µs`).
+    - 8T Point PK Reads: GoSQL **`10.38M ops/s` (`0.096 µs` Disk)** / **`10.08M ops/s` (`0.099 µs` Mem)** vs Pebble (`6.25M` Disk / `4.36M` Mem), bbolt (`1.32M`), BadgerDB (`899K`).
+    - 100K Top-10 Sort: GoSQL **`500.1M rows/s` (`200 µs` Mem)** / **`285.1M` (`351 µs` Disk)** vs DuckDB (`8.14 ms` / `6.74 ms`), SQLite C (`20.0 ms`); 1M Top-10 Sort Warm **`4.98B rows/s` (`201 µs`)** vs DuckDB (`2.84–3.21 ms`).
+    - 1M Filter+Agg (`balance > 5M AND active = 1`): GoSQL **`610.6M rows/s` (`1.638 ms`)** vs DuckDB (`462.8M` Mem / `540.6M` Disk); 1M single-filter fused branchless **`5.62B rows/s` (`178 µs`)**; 100K `INNER JOIN` **`4.91M rows/s` (`20 ms` Mem)** vs DuckDB (`45.3–54.4 ms`), SQLite C (`66–67 ms`).
+    - HNSW 10K 128D Vector Search: **`165 ms`** Mem / **`197 ms`** Disk build, **`11.06 µs/query`** (**`90,416 QPS`** Mem) / **`19.96 µs/query`** (**`50,100 QPS`** Disk).

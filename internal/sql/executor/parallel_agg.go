@@ -119,18 +119,29 @@ func (p *ParallelScalarAggExecutor) aggFromCachedChunks(meta *AggregateExecutor,
 				}
 			}
 			for idx := sIdx; idx < eIdx; idx++ {
-				if p.filter == nil && directOK {
-					accumulateDirectFromCache(chunks[idx], p.table.Columns, st, nil, chunks[idx].Length)
+				ch := chunks[idx]
+				zm := ZoneMatchAll
+				if p.filter != nil {
+					zm = evalChunkZoneMap(p.filter, ch)
+					if zm == ZoneSkipAll {
+						continue
+					}
+					if zm == ZoneMixed && directOK && tryFusedFilterAggCache(ch, p.filter, p.table.Columns, st) {
+						continue
+					}
+				}
+				if directOK && (p.filter == nil || zm == ZoneMatchAll) {
+					accumulateDirectFromCacheOpt(ch, p.table.Columns, st)
 					continue
 				}
-				borrowCachedChunkInto(chunks[idx], p.needed, chunk)
-				if p.filter != nil {
+				borrowCachedChunkInto(ch, p.needed, chunk)
+				if p.filter != nil && zm != ZoneMatchAll {
 					n := p.filter.EvalVector(chunk, chunk.SelVector[:])
 					if n == 0 {
 						continue
 					}
 					if directOK {
-						accumulateDirectFromCache(chunks[idx], p.table.Columns, st, chunk.SelVector[:n], n)
+						accumulateDirectFromCache(ch, p.table.Columns, st, chunk.SelVector[:n], n)
 						continue
 					}
 					chunk.Length = n

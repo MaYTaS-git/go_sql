@@ -17,6 +17,9 @@ func tryFastInsert(w io.Writer, stmt *parser.InsertStmt, tbl *catalog.Table, ses
 }
 
 func tryFastInsertParams(w io.Writer, stmt *parser.InsertStmt, tbl *catalog.Table, params []any, formats []int16, sendDesc bool, session *Session) (bool, error) {
+	if len(stmt.RawTuples) > 0 {
+		return handleRawInsert(w, stmt, tbl, session)
+	}
 	if stmt.OnConflict != nil || len(tbl.Indexes) > 0 || len(tbl.Columns) > 32 {
 		return false, nil
 	}
@@ -274,27 +277,4 @@ func evalFastParamExpr(expr parser.Expression, cols []catalog.Column, row []any,
 		v, err := executor.EvalRow(expr, cols, row)
 		return v, true, err
 	}
-}
-
-func exprHasParam(expr parser.Expression) bool {
-	if expr == nil {
-		return false
-	}
-	switch e := expr.(type) {
-	case *parser.ParamExpr:
-		return true
-	case *parser.BinaryOpExpr:
-		return exprHasParam(e.Left) || exprHasParam(e.Right)
-	case *parser.UnaryOpExpr:
-		return exprHasParam(e.Expr)
-	case *parser.CastExpr:
-		return exprHasParam(e.Expr)
-	case *parser.FuncCallExpr:
-		for _, a := range e.Args {
-			if exprHasParam(a) {
-				return true
-			}
-		}
-	}
-	return false
 }

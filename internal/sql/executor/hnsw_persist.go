@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
+	"sync"
 )
 
 // MarshalBinary serializes the HNSW graph compactly for Pebble persistence.
@@ -13,13 +14,13 @@ func (h *HNSWIndex) MarshalBinary() []byte {
 
 	n := len(h.levels)
 	var b []byte
-	b = binary.BigEndian.AppendUint32(b, 0x484E5358) // "HNSX" (with m0Cap)
+	b = binary.BigEndian.AppendUint32(b, 0x484E5333) // "HNS3" (float32)
 	b = binary.BigEndian.AppendUint32(b, uint32(h.dim))
 	b = append(b, byte(h.metric), byte(h.m), byte(h.m0), byte(h.m0Cap), byte(h.maxLevel+1))
 	b = binary.BigEndian.AppendUint32(b, uint32(h.entryID))
 	b = binary.BigEndian.AppendUint32(b, uint32(n))
 	for _, f := range h.vecs {
-		b = binary.BigEndian.AppendUint64(b, math.Float64bits(f))
+		b = binary.LittleEndian.AppendUint32(b, math.Float32bits(f))
 	}
 	b = append(b, h.levels...)
 	b = append(b, h.l0Counts...)
@@ -46,9 +47,14 @@ func (h *HNSWIndex) MarshalBinary() []byte {
 }
 
 func unmarshalHNSWBinary(b []byte) *HNSWIndex {
-	if len(b) < 21 || binary.BigEndian.Uint32(b[0:4]) != 0x484E5358 {
+	if len(b) < 21 {
 		return nil
 	}
+	magic := binary.BigEndian.Uint32(b[0:4])
+	if magic != 0x484E5358 && magic != 0x484E5333 {
+		return nil
+	}
+	isV3 := magic == 0x484E5333
 	dim := int(binary.BigEndian.Uint32(b[4:8]))
 	metric := VectorMetric(b[8])
 	m := int(b[9])
@@ -58,13 +64,24 @@ func unmarshalHNSWBinary(b []byte) *HNSWIndex {
 	entryID := int32(binary.BigEndian.Uint32(b[13:17]))
 	n := int(binary.BigEndian.Uint32(b[17:21]))
 	pos := 21
-	if pos+n*dim*8+n*2+n*m0Cap*4 > len(b) {
+	elemBytes := 8
+	if isV3 {
+		elemBytes = 4
+	}
+	if pos+n*dim*elemBytes+n*2+n*m0Cap*4 > len(b) {
 		return nil
 	}
-	vecs := make([]float64, n*dim)
-	for i := range vecs {
-		vecs[i] = math.Float64frombits(binary.BigEndian.Uint64(b[pos : pos+8]))
-		pos += 8
+	vecs := make([]float32, n*dim)
+	if isV3 {
+		for i := range vecs {
+			vecs[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[pos : pos+4]))
+			pos += 4
+		}
+	} else {
+		for i := range vecs {
+			vecs[i] = float32(math.Float64frombits(binary.BigEndian.Uint64(b[pos : pos+8])))
+			pos += 8
+		}
 	}
 	levels := bytes.Clone(b[pos : pos+n])
 	pos += n
@@ -122,6 +139,6 @@ func unmarshalHNSWBinary(b []byte) *HNSWIndex {
 		dim: dim, metric: metric, m: m, m0: m0, m0Cap: m0Cap, efConst: 40,
 		levelMult: 1.0 / math.Log(float64(m)), maxLevel: maxLvl, entryID: entryID,
 		vecs: vecs, levels: levels, l0Neighbors: l0Neighbors, l0Counts: l0Counts,
-		upper: upper, nodePKs: nodePKs, pkMap: pkMap, deleted: deleted, rng: 0x9e3779b97f4a7c15,
+		upper: upper, nodePKs: nodePKs, pkMap: pkMap, deleted: deleted, nodeMu: make([]sync.Mutex, n), rng: 0x9e3779b97f4a7c15,
 	}
 }

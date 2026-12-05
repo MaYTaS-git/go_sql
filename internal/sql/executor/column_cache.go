@@ -17,6 +17,7 @@ type cachedColVec struct {
 	Strings  []string
 	Bools    []bool
 	StrArena []byte
+	Zone     colZoneStats
 }
 
 type cachedChunk struct {
@@ -250,5 +251,7 @@ func cloneChunkForCache(chunk *BatchChunk, needed []bool) cachedChunk {
 		}
 		cols[ci] = dst
 	}
-	return cachedChunk{Length: n, Cols: cols}
+	out := cachedChunk{Length: n, Cols: cols}
+	computeChunkZoneStats(&out)
+	return out
 }

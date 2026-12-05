@@ -103,6 +103,7 @@ type InsertStmt struct {
 	TableName  string
 	Columns    []string
 	Values     [][]Expression
+	RawTuples  [][]any
 	OnConflict *UpsertClause
 	Returning  []SelectItem
 }

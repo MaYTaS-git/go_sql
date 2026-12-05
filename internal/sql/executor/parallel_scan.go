@@ -204,9 +204,17 @@ func (p *ParallelScanExecutor) Next() (*BatchChunk, error) {
 			p.cacheChunk = c
 		}
 		for p.cachedPos < len(p.cached) {
-			borrowCachedChunkInto(p.cached[p.cachedPos], p.neededCols, p.cacheChunk)
+			src := p.cached[p.cachedPos]
 			p.cachedPos++
+			zm := ZoneMatchAll
 			if p.filter != nil {
+				zm = evalChunkZoneMap(p.filter, src)
+				if zm == ZoneSkipAll {
+					continue
+				}
+			}
+			borrowCachedChunkInto(src, p.neededCols, p.cacheChunk)
+			if p.filter != nil && zm != ZoneMatchAll {
 				n := p.filter.EvalVector(p.cacheChunk, p.cacheChunk.SelVector[:])
 				if n == 0 {
 					continue

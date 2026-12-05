@@ -30,65 +30,69 @@ func EncodeRowPayload(values []any) []byte {
 // EncodeRowPayloadInto appends an encoded row payload into buf and returns the extended slice.
 func EncodeRowPayloadInto(buf []byte, values []any) []byte {
 	buf = binary.BigEndian.AppendUint16(buf, uint16(len(values)))
-
 	for _, v := range values {
-		if v == nil {
-			buf = append(buf, TagNull)
-			continue
-		}
-		switch val := v.(type) {
-		case bool:
-			if val {
-				buf = append(buf, TagBoolTrue)
-			} else {
-				buf = append(buf, TagBoolFalse)
-			}
-		case int:
-			buf = append(buf, TagInt64)
-			buf = binary.BigEndian.AppendUint64(buf, uint64(val))
-		case int16:
-			buf = append(buf, TagInt64)
-			buf = binary.BigEndian.AppendUint64(buf, uint64(int64(val)))
-		case int32:
-			buf = append(buf, TagInt64)
-			buf = binary.BigEndian.AppendUint64(buf, uint64(int64(val)))
-		case int64:
-			buf = append(buf, TagInt64)
-			buf = binary.BigEndian.AppendUint64(buf, uint64(val))
-		case float32:
-			buf = append(buf, TagFloat64)
-			buf = binary.BigEndian.AppendUint64(buf, math.Float64bits(float64(val)))
-		case float64:
-			buf = append(buf, TagFloat64)
-			buf = binary.BigEndian.AppendUint64(buf, math.Float64bits(val))
-		case string:
-			buf = append(buf, TagString)
-			buf = binary.BigEndian.AppendUint32(buf, uint32(len(val)))
-			buf = append(buf, val...)
-		case []byte:
-			buf = append(buf, TagBytes)
-			buf = binary.BigEndian.AppendUint32(buf, uint32(len(val)))
-			buf = append(buf, val...)
-		case []float64:
-			buf = append(buf, TagVector)
-			buf = binary.BigEndian.AppendUint32(buf, uint32(len(val)))
-			for _, f := range val {
-				buf = binary.BigEndian.AppendUint64(buf, math.Float64bits(f))
-			}
-		case []float32:
-			buf = append(buf, TagVector)
-			buf = binary.BigEndian.AppendUint32(buf, uint32(len(val)))
-			for _, f := range val {
-				buf = binary.BigEndian.AppendUint64(buf, math.Float64bits(float64(f)))
-			}
-		default:
-			str := fmt.Sprintf("%v", val)
-			buf = append(buf, TagString)
-			buf = binary.BigEndian.AppendUint32(buf, uint32(len(str)))
-			buf = append(buf, str...)
-		}
+		buf = AppendEncodedValue(buf, v)
 	}
 	return buf
+}
+
+// AppendEncodedValue appends a single tagged value to a binary row payload buffer.
+func AppendEncodedValue(buf []byte, v any) []byte {
+	if v == nil {
+		return append(buf, TagNull)
+	}
+	switch val := v.(type) {
+	case bool:
+		if val {
+			return append(buf, TagBoolTrue)
+		}
+		return append(buf, TagBoolFalse)
+	case int:
+		buf = append(buf, TagInt64)
+		return binary.BigEndian.AppendUint64(buf, uint64(val))
+	case int16:
+		buf = append(buf, TagInt64)
+		return binary.BigEndian.AppendUint64(buf, uint64(int64(val)))
+	case int32:
+		buf = append(buf, TagInt64)
+		return binary.BigEndian.AppendUint64(buf, uint64(int64(val)))
+	case int64:
+		buf = append(buf, TagInt64)
+		return binary.BigEndian.AppendUint64(buf, uint64(val))
+	case float32:
+		buf = append(buf, TagFloat64)
+		return binary.BigEndian.AppendUint64(buf, math.Float64bits(float64(val)))
+	case float64:
+		buf = append(buf, TagFloat64)
+		return binary.BigEndian.AppendUint64(buf, math.Float64bits(val))
+	case string:
+		buf = append(buf, TagString)
+		buf = binary.BigEndian.AppendUint32(buf, uint32(len(val)))
+		return append(buf, val...)
+	case []byte:
+		buf = append(buf, TagBytes)
+		buf = binary.BigEndian.AppendUint32(buf, uint32(len(val)))
+		return append(buf, val...)
+	case []float64:
+		buf = append(buf, TagVector)
+		buf = binary.BigEndian.AppendUint32(buf, uint32(len(val)))
+		for _, f := range val {
+			buf = binary.BigEndian.AppendUint64(buf, math.Float64bits(f))
+		}
+		return buf
+	case []float32:
+		buf = append(buf, TagVector)
+		buf = binary.BigEndian.AppendUint32(buf, uint32(len(val)))
+		for _, f := range val {
+			buf = binary.BigEndian.AppendUint64(buf, math.Float64bits(float64(f)))
+		}
+		return buf
+	default:
+		str := fmt.Sprintf("%v", val)
+		buf = append(buf, TagString)
+		buf = binary.BigEndian.AppendUint32(buf, uint32(len(str)))
+		return append(buf, str...)
+	}
 }
 
 // DecodeRowPayload unpacks column values from a binary row payload into a newly allocated slice.

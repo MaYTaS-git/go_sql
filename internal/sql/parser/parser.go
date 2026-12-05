@@ -211,33 +211,9 @@ func (p *Parser) parseInsert() (Statement, error) {
 		return nil, err
 	}
 
-	var allValues [][]Expression
-	for {
-		if err := p.expectSymbol("("); err != nil {
-			return nil, err
-		}
-		var rowValues []Expression
-		for {
-			val, err := p.ParseExpression()
-			if err != nil {
-				return nil, err
-			}
-			rowValues = append(rowValues, val)
-			if p.cur.Type == TokenSymbol && p.cur.Value == "," {
-				p.nextToken()
-				continue
-			}
-			break
-		}
-		if err := p.expectSymbol(")"); err != nil {
-			return nil, err
-		}
-		allValues = append(allValues, rowValues)
-		if p.cur.Type == TokenSymbol && p.cur.Value == "," {
-			p.nextToken()
-			continue
-		}
-		break
+	allValues, rawTuples, err := p.parseInsertValuesFast()
+	if err != nil {
+		return nil, err
 	}
 
 	var upsert *UpsertClause
@@ -253,11 +229,17 @@ func (p *Parser) parseInsert() (Statement, error) {
 		return nil, err
 	}
 
+	if (upsert != nil || len(returning) > 0) && len(rawTuples) > 0 {
+		allValues = rawTuplesToExprs(rawTuples)
+		rawTuples = nil
+	}
+
 	return &InsertStmt{
 		Schema:     schema,
 		TableName:  tblName,
 		Columns:    cols,
 		Values:     allValues,
+		RawTuples:  rawTuples,
 		OnConflict: upsert,
 		Returning:  returning,
 	}, nil

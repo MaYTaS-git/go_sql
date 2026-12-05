@@ -164,3 +164,117 @@ func buildBaseScanOrParallel(tbl *catalog.Table, stmt *parser.SelectStmt, where 
 	}
 	return out, consumedWhere
 }
+
+func tryBuildParallelTopKSort(tbl *catalog.Table, stmt *parser.SelectStmt, where parser.Expression, txn *storage.Txn, engine *storage.Engine) (executor.Executor, bool) {
+	if tbl == nil || engine == nil || txn == nil || txn.HasPendingWrites() {
+		return nil, false
+	}
+	if len(stmt.Joins) > 0 || stmt.FromSubquery != nil || stmt.Distinct || len(stmt.OrderBy) != 1 || stmt.Limit == nil {
+		return nil, false
+	}
+	if stmt.FromSchema != "" && !strings.EqualFold(stmt.FromSchema, "public") {
+		return nil, false
+	}
+	litLim, okL := stmt.Limit.(*parser.LiteralExpr)
+	if !okL {
+		return nil, false
+	}
+	limitVal, okI := litLim.Value.(int64)
+	if !okI || limitVal < 0 {
+		return nil, false
+	}
+	var offsetVal int64
+	if stmt.Offset != nil {
+		litOff, okO := stmt.Offset.(*parser.LiteralExpr)
+		if !okO {
+			return nil, false
+		}
+		off, okOI := litOff.Value.(int64)
+		if !okOI || off < 0 {
+			return nil, false
+		}
+		offsetVal = off
+	}
+	topK := int(limitVal + offsetVal)
+	if topK <= 0 || topK > 16384 {
+		return nil, false
+	}
+	crSort, okS := stmt.OrderBy[0].Expr.(*parser.ColumnRefExpr)
+	if !okS {
+		return nil, false
+	}
+	alias := stmt.FromAlias
+	if crSort.Table != "" && !strings.EqualFold(crSort.Table, tbl.Name) && (alias == "" || !strings.EqualFold(crSort.Table, alias)) {
+		return nil, false
+	}
+	sortColDef, sortCol, okC := tbl.GetColumn(crSort.Name)
+	if !okC || sortColDef.Type == catalog.TypeBytes || sortColDef.Type == catalog.TypeVector {
+		return nil, false
+	}
+
+	var vp executor.VectorPredicate
+	if where != nil {
+		vp = executor.CompileVectorPredicate(where, tbl.Columns)
+		if vp == nil {
+			return nil, false
+		}
+	}
+
+	projCols := make([]int, 0, len(stmt.Items))
+	outSchema := make([]catalog.Column, 0, len(stmt.Items))
+	for _, it := range stmt.Items {
+		if it.IsAll {
+			if it.Table != "" && !strings.EqualFold(it.Table, tbl.Name) && (alias == "" || !strings.EqualFold(it.Table, alias)) {
+				return nil, false
+			}
+			for ci, c := range tbl.Columns {
+				projCols = append(projCols, ci)
+				outSchema = append(outSchema, c)
+			}
+			continue
+		}
+		cr, ok := it.Expr.(*parser.ColumnRefExpr)
+		if !ok {
+			return nil, false
+		}
+		if cr.Table != "" && !strings.EqualFold(cr.Table, tbl.Name) && (alias == "" || !strings.EqualFold(cr.Table, alias)) {
+			return nil, false
+		}
+		colDef, ci, ok := tbl.GetColumn(cr.Name)
+		if !ok {
+			return nil, false
+		}
+		projCols = append(projCols, ci)
+		oc := *colDef
+		if it.Alias != "" {
+			oc.Name = it.Alias
+		}
+		outSchema = append(outSchema, oc)
+	}
+
+	needed := make([]bool, len(tbl.Columns))
+	needed[sortCol] = true
+	for _, ci := range projCols {
+		needed[ci] = true
+	}
+	allCols := false
+	if where != nil {
+		markExprCols(where, tbl, needed, &allCols)
+	}
+	if !allCols {
+		allTrue := true
+		for _, n := range needed {
+			if !n {
+				allTrue = false
+				break
+			}
+		}
+		allCols = allTrue
+	}
+	if allCols {
+		needed = nil
+	}
+
+	exec := executor.NewParallelTopKSortExecutor(tbl, txn, engine, stmt.Items, where, vp, needed, stmt.OrderBy, sortCol, topK, projCols, outSchema)
+	return exec, true
+}

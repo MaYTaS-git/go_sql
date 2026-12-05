@@ -30,46 +30,6 @@ func allocMutableCachedChunk(cols []catalog.Column) *cachedChunk {
 	return c
 }
 
-func freezeTailChunk(tail *cachedChunk) cachedChunk {
-	n := tail.Length
-	cols := make([]cachedColVec, len(tail.Cols))
-	for i := range tail.Cols {
-		src := &tail.Cols[i]
-		dst := cachedColVec{Nulls: make([]bool, n)}
-		copy(dst.Nulls, src.Nulls[:n])
-		if src.Bools != nil {
-			dst.Bools = make([]bool, n)
-			copy(dst.Bools, src.Bools[:n])
-		} else if src.Int64s != nil {
-			dst.Int64s = make([]int64, n)
-			copy(dst.Int64s, src.Int64s[:n])
-		} else if src.Float64s != nil {
-			dst.Float64s = make([]float64, n)
-			copy(dst.Float64s, src.Float64s[:n])
-		} else if src.Strings != nil {
-			dst.Strings = make([]string, n)
-			if len(src.StrArena) > 0 {
-				arena := make([]byte, len(src.StrArena))
-				copy(arena, src.StrArena)
-				baseSrc := uintptr(unsafe.Pointer(&src.StrArena[0]))
-				for r := 0; r < n; r++ {
-					s := src.Strings[r]
-					if !src.Nulls[r] && len(s) > 0 {
-						p := uintptr(unsafe.Pointer(unsafe.StringData(s)))
-						off := int(p - baseSrc)
-						if off >= 0 && off+len(s) <= len(arena) {
-							dst.Strings[r] = unsafe.String(&arena[off], len(s))
-						}
-					}
-				}
-				dst.StrArena = arena
-			}
-		}
-		cols[i] = dst
-	}
-	return cachedChunk{Length: n, Cols: cols}
-}
-
 // AppendRawBatch incrementally appends uniquely inserted payloads into an active columnar cache snapshot.
 func (c *ColumnCache) AppendRawBatch(engineID uint64, tbl *catalog.Table, prevSeq, newSeq, commitTS uint64, rows []storage.BatchRow) {
 	if c == nil || tbl == nil || len(rows) == 0 || len(rows) > maxCachedTableRowsTotal {
@@ -122,6 +82,7 @@ func (c *ColumnCache) AppendRawBatch(engineID uint64, tbl *catalog.Table, prevSe
 		decodePayloadIntoCached(rows[i].Payload, slotToOut, tbl.Columns, snap.tail)
 		if snap.tail.Length == DefaultBatchSize {
 			if len(snap.tail.Cols) > 0 {
+				computeChunkZoneStats(snap.tail)
 				snap.sealed = append(snap.sealed, *snap.tail)
 			}
 			snap.tail = allocMutableCachedChunk(tbl.Columns)

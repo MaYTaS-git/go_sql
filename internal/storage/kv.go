@@ -31,6 +31,7 @@ type Engine struct {
 	tableIntentSeq [4096]atomic.Uint64
 	colSavedBits   [64]atomic.Uint64
 	colPersistMu   sync.Mutex
+	pkGuards       [4096]atomic.Pointer[pkTableGuard]
 	rowCache       *shardedRowCache
 	cdc            *CDCLog
 	gcMu           sync.Mutex
@@ -236,6 +237,7 @@ func (e *Engine) DeleteRange(start, end []byte) error {
 		// Bump table epoch so point cache entries for truncated/dropped tables are instantly invalidated
 		tid := uint32(start[1])<<24 | uint32(start[2])<<16 | uint32(start[3])<<8 | uint32(start[4])
 		e.markColSnapDirty(tid)
+		e.resetPKGuard(tid)
 		e.tableEpoch[tid&4095].Add(1)
 		e.tableCommitSeq[tid&4095].Add(1)
 	}
@@ -246,7 +248,6 @@ func (e *Engine) DeleteRange(start, end []byte) error {
 func (e *Engine) CompactAll() error {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-
 	if e.closed {
 		return fmt.Errorf("storage engine is closed")
 	}
@@ -257,7 +258,6 @@ func (e *Engine) CompactAll() error {
 func (e *Engine) Flush() error {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-
 	if e.closed {
 		return fmt.Errorf("storage engine is closed")
 	}

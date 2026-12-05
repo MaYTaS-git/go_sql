@@ -8,7 +8,6 @@ import (
 	"gosql/internal/catalog"
 	"gosql/internal/config"
 	"gosql/internal/pgwire"
-	"gosql/internal/sql/executor"
 	"gosql/internal/sql/parser"
 	"gosql/internal/sql/planner"
 	"gosql/internal/storage"
@@ -28,11 +27,19 @@ type Stmt struct {
 	isFastIns  bool
 	insPos     [32]int
 	insPosLen  int
-	hasPKCol   bool
-	hasHNSW    bool
-	pkColIdx   int
-	pkColType  catalog.DataType
-	slotCount  int
+	hasPKCol    bool
+	hasHNSW     bool
+	pkColIdx    int
+	pkSlot      int
+	pkColType   catalog.DataType
+	slotCount   int
+	fastCompile bool
+	slotMode    [32]uint8 // 0=null, 1=lit, 2=param, 3=serial
+	slotParam   [32]int
+	slotLit     [32]any
+	slotNullable [32]bool
+	slotSerial   [32]bool
+	argParam    [32]int
 }
 
 // Prepare compiles and caches metadata for query so repeated Exec/Query calls avoid parsing and catalog lookups.
@@ -119,8 +126,10 @@ func (s *Stmt) refreshMetadata() {
 		s.hasPKCol = true
 		s.hasHNSW = hasOnlyHNSWIndex(tbl)
 		s.pkColIdx = pkIdx
+		s.pkSlot = tbl.GetSlot(pkIdx)
 		s.pkColType = tbl.Columns[pkIdx].Type
 		s.slotCount = tbl.SlotCount()
+		s.compileFastInsert(tbl, st, posLen)
 		s.isFastIns = true
 	}
 }
@@ -241,54 +250,4 @@ func (s *Stmt) Exec(ctx context.Context, args ...any) (int64, error) {
 	return discard.lastCount, nil
 }
 
-func (s *Stmt) execFastInsertLocked(tbl *catalog.Table, args []any) (int64, bool, error) {
-	ins := s.ast.(*parser.InsertStmt)
-	var vals [32]any
-	row := vals[:len(tbl.Columns)]
-	for i, ex := range ins.Values[0] {
-		switch e := ex.(type) {
-		case *parser.LiteralExpr:
-			row[s.insPos[i]] = e.Value
-		case *parser.ParamExpr:
-			if e.Index < 1 || e.Index > len(args) {
-				return 0, false, nil
-			}
-			row[s.insPos[i]] = args[e.Index-1]
-		default:
-			return 0, false, nil
-		}
-	}
-	for i := range tbl.Columns {
-		c := &tbl.Columns[i]
-		if !c.Nullable && row[i] == nil && !c.IsSerial {
-			return 0, false, nil
-		}
-		if c.IsSerial && row[i] == nil {
-			row[i] = tbl.NextAutoID()
-		}
-	}
-	var pkBuf [64]byte
-	pk := encodeKeyTypedInto(pkBuf[:0], s.pkColType, row[s.pkColIdx])
-	if pk == nil {
-		return 0, false, nil
-	}
-	var slotVals [32]any
-	for i, v := range row {
-		sl := tbl.GetSlot(i)
-		if sl >= 0 && sl < s.slotCount {
-			slotVals[sl] = v
-		}
-	}
-	var plBuf [256]byte
-	payload := storage.EncodeRowPayloadInto(plBuf[:0], slotVals[:s.slotCount])
-	prevSeq, newSeq, commitTS, err := s.db.engine.PutCommittedRowIfAbsentVer(tbl.ID, pk, payload, s.db.clock)
-	if err != nil {
-		return 0, true, err
-	}
-	executor.GlobalColumnCache.AppendRawRow(s.db.engine.ID(), tbl, prevSeq, newSeq, commitTS, payload)
-	if s.hasHNSW {
-		executor.GlobalHNSW.UpsertRow(s.db.engine, tbl.ID, pk, row)
-	}
-	planner.GlobalStats.AdjustRowDelta(tbl.ID, 1)
-	return 1, true, nil
-}
+// Moved optimized execFastInsertLocked & compileFastInsert to batch_cols.go to keep files concise.

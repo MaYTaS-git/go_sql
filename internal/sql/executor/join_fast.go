@@ -8,6 +8,8 @@ import (
 )
 
 type fastJoinState struct {
+	flat        *flatIntHash
+	flatNext    int32
 	buildInt    map[int64][]uint64
 	buildStr    map[string][]uint64
 	isInt       bool
@@ -88,6 +90,10 @@ func buildHashFromChunks(st *fastJoinState, chunks []*BatchChunk, keyCol int) {
 		total += ch.Length
 	}
 	if st.isInt {
+		if fl := buildFlatIntHash(chunks, keyCol); fl != nil {
+			st.flat = fl
+			return
+		}
 		m := make(map[int64][]uint64, total)
 		for ci, ch := range chunks {
 			cv := &ch.Columns[keyCol]
@@ -177,6 +183,9 @@ func freeOwnedChunks(chunks []*BatchChunk) {
 
 func (h *HashJoinExecutor) nextFastJoin() (*BatchChunk, error) {
 	st := h.fast
+	if st.flat != nil {
+		return h.nextFlatIntJoin()
+	}
 	if h.outChunk == nil {
 		h.outChunk = AllocChunk(h.schema)
 	} else {
@@ -280,16 +289,8 @@ func copyRowColsToOut(dst *BatchChunk, dstRow int, src *BatchChunk, srcRow, colO
 			d.Float64s[dstRow] = s.Float64s[srcRow]
 		case catalog.TypeString, catalog.TypeJSON, catalog.TypeUUID, catalog.TypeNumeric:
 			d.Strings[dstRow] = appendArenaStr(d, s.Strings[srcRow])
-		case catalog.TypeBytes:
-			b := s.Bytes[srcRow]
-			cp := make([]byte, len(b))
-			copy(cp, b)
-			d.Bytes[dstRow] = cp
-		case catalog.TypeVector:
-			v := s.Vectors[srcRow]
-			cp := make([]float64, len(v))
-			copy(cp, v)
-			d.Vectors[dstRow] = cp
+		default:
+			copyCellSlow(d, dstRow, s, srcRow)
 		}
 	}
 }

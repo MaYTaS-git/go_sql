@@ -50,23 +50,17 @@ func (r *HNSWRegistry) RegisterAndBuild(engine *storage.Engine, tbl *catalog.Tab
 	}
 	h := NewHNSWIndex(0, metric)
 	if colIdx >= 0 && len(pks) > 0 {
-		dim := 0
+		bulkPKs := make([][]byte, 0, len(pks))
+		bulkVecs := make([][]float64, 0, len(pks))
 		for i := range pks {
 			if colIdx < len(vals[i]) && vals[i][colIdx] != nil {
 				if vec, ok := vals[i][colIdx].([]float64); ok && len(vec) > 0 {
-					dim = len(vec)
-					break
+					bulkPKs = append(bulkPKs, pks[i])
+					bulkVecs = append(bulkVecs, vec)
 				}
 			}
 		}
-		h.Reserve(len(pks), dim)
-		for i := range pks {
-			if colIdx < len(vals[i]) && vals[i][colIdx] != nil {
-				if vec, ok := vals[i][colIdx].([]float64); ok && len(vec) > 0 {
-					h.Upsert(pks[i], vec)
-				}
-			}
-		}
+		h.BuildBulk(bulkPKs, bulkVecs)
 	}
 	r.setIndex(engine, tbl.ID, idx.ID, colIdx, h, true)
 	return h

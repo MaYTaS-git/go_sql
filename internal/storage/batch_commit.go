@@ -70,8 +70,9 @@ func (e *Engine) CommitDirectBatch(tableID uint32, rows []BatchRow, checkAbsent 
 		}
 	}
 
+	guard := e.getPKGuard(tableID)
 	if checkAbsent {
-		if err := e.checkBatchAbsentLocked(tableID, rows, clock.Last()); err != nil {
+		if err := e.checkBatchAbsentLocked(tableID, rows, clock.Last(), guard); err != nil {
 			unlockAll()
 			return 0, 0, 0, err
 		}
@@ -114,18 +115,28 @@ func (e *Engine) CommitDirectBatch(tableID uint32, rows []BatchRow, checkAbsent 
 		}
 		e.rowCache.Put(tableID, r.PKBytes, commitTS, epoch, val, r.IsDelete, false)
 		e.recordCDC(tableID, r.PKBytes, val, r.IsDelete, commitTS)
+		if guard != nil {
+			guard.observeKey(r.PKBytes)
+		}
 	}
 	newSeq := e.noteTableWrite(tableID, commitTS)
 	unlockAll()
 	return newSeq - 1, newSeq, commitTS, nil
 }
 
-func (e *Engine) checkBatchAbsentLocked(tableID uint32, rows []BatchRow, readTS uint64) error {
+func (e *Engine) checkBatchAbsentLocked(tableID uint32, rows []BatchRow, readTS uint64, guard *pkTableGuard) error {
+	if guard != nil && guard.all8BatchStrictAscAbsent(rows) {
+		return nil
+	}
 	epoch := e.tableEpoch[tableID&4095].Load()
 	var missStack [64]int
 	missIdx := missStack[:0]
 	for i := range rows {
-		found, hit := e.rowCache.Contains(tableID, rows[i].PKBytes, readTS, epoch)
+		pk := rows[i].PKBytes
+		if guard != nil && guard.isGuaranteedAbsent(pk) {
+			continue
+		}
+		found, hit := e.rowCache.Contains(tableID, pk, readTS, epoch)
 		if hit {
 			if found {
 				return ErrDuplicateKey
@@ -135,6 +146,12 @@ func (e *Engine) checkBatchAbsentLocked(tableID uint32, rows []BatchRow, readTS 
 		missIdx = append(missIdx, i)
 	}
 	if len(missIdx) == 0 {
+		// Verify intra-batch uniqueness when all keys bypassed Pebble via guard.
+		if len(rows) > 1 && guard != nil && guard.tracked.Load() {
+			if err := checkBatchUniqueOnly(rows); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 	if len(missIdx) > 1 {

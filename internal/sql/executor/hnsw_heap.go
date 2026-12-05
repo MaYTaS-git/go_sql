@@ -7,7 +7,7 @@ import (
 
 type distNode struct {
 	id   int32
-	dist float64
+	dist float32
 }
 
 type hnswMinHeap []distNode
@@ -105,7 +105,7 @@ type hnswScratch struct {
 	visitGen uint32
 	candMin  hnswMinHeap
 	resMax   hnswMaxHeap
-	qBuf     []float64
+	qBuf     []float32
 	outBuf   []distNode
 }
 

@@ -3,13 +3,16 @@ package executor
 import (
 	"encoding/binary"
 	"math"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"gosql/internal/catalog"
 	"gosql/internal/storage"
 )
 
-const colPersistMagic = 0x47434F4C // "GCOL"
+const colPersistMagic = 0x47434F4C // legacy "GCOL"
 
 // PersistAsync schedules non-blocking background persistence of a table's cached columnar snapshot.
 func (c *ColumnCache) PersistAsync(engine *storage.Engine, tableID uint32, expectedSeq uint64) {
@@ -38,7 +41,7 @@ func (c *ColumnCache) persistTableIfMatch(engine *storage.Engine, tableID uint32
 		c.mu.Unlock()
 		return
 	}
-	hdr, rawChunks := encodeSnapshotBinary(snap)
+	hdr, rawChunks := encodeSnapshotBinaryV2(snap)
 	c.mu.Unlock()
 	engine.WriteColSnapshot(tableID, expectedSeq, hdr, rawChunks)
 }
@@ -72,7 +75,7 @@ func (c *ColumnCache) PersistEngineSnapshots(engine *storage.Engine) {
 		if seqNow != snap.commitSeq {
 			continue
 		}
-		hdr, rawChunks := encodeSnapshotBinary(snap)
+		hdr, rawChunks := encodeSnapshotBinaryV2(snap)
 		todo = append(todo, snapWork{tableID: snap.tableID, seq: snap.commitSeq, hdr: hdr, chunks: rawChunks})
 	}
 	c.mu.Unlock()
@@ -90,9 +93,11 @@ func (c *ColumnCache) tryLoadPersisted(engine *storage.Engine, tbl *catalog.Tabl
 	if !ok || len(hdr) < 32 {
 		return nil, false
 	}
-	if binary.BigEndian.Uint32(hdr[0:4]) != colPersistMagic {
+	magic := binary.BigEndian.Uint32(hdr[0:4])
+	if magic != colPersistMagic && magic != colPersistMagicV2 {
 		return nil, false
 	}
+	isV2 := magic == colPersistMagicV2
 	savedSeq := binary.BigEndian.Uint64(hdr[4:12])
 	savedMaxTS := binary.BigEndian.Uint64(hdr[12:20])
 	numCols := int(binary.BigEndian.Uint32(hdr[20:24]))
@@ -122,86 +127,66 @@ func (c *ColumnCache) tryLoadPersisted(engine *storage.Engine, tbl *catalog.Tabl
 		}
 	}
 
-	chunks := make([]cachedChunk, 0, len(rawChunks))
-	for _, buf := range rawChunks {
-		ch, decOK := decodeCachedChunkBinary(buf, tbl.Columns, colValid, needed)
-		if !decOK {
+	chunks := make([]cachedChunk, len(rawChunks))
+	if len(rawChunks) >= 4 {
+		workers := runtime.GOMAXPROCS(0)
+		if workers > 8 {
+			workers = 8
+		}
+		if workers > len(rawChunks) {
+			workers = len(rawChunks)
+		}
+		var failed atomic.Bool
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			lo := (w * len(rawChunks)) / workers
+			hi := ((w + 1) * len(rawChunks)) / workers
+			go func(sIdx, eIdx int) {
+				defer wg.Done()
+				for i := sIdx; i < eIdx; i++ {
+					var ch cachedChunk
+					var decOK bool
+					if isV2 {
+						ch, decOK = decodeCachedChunkV2(rawChunks[i], tbl.Columns, colValid, needed)
+					} else {
+						ch, decOK = decodeCachedChunkBinary(rawChunks[i], tbl.Columns, colValid, needed)
+						if decOK {
+							computeChunkZoneStats(&ch)
+						}
+					}
+					if !decOK {
+						failed.Store(true)
+						return
+					}
+					chunks[i] = ch
+				}
+			}(lo, hi)
+		}
+		wg.Wait()
+		if failed.Load() {
 			return nil, false
 		}
-		chunks = append(chunks, ch)
+	} else {
+		for i, buf := range rawChunks {
+			var ch cachedChunk
+			var decOK bool
+			if isV2 {
+				ch, decOK = decodeCachedChunkV2(buf, tbl.Columns, colValid, needed)
+			} else {
+				ch, decOK = decodeCachedChunkBinary(buf, tbl.Columns, colValid, needed)
+				if decOK {
+					computeChunkZoneStats(&ch)
+				}
+			}
+			if !decOK {
+				return nil, false
+			}
+			chunks[i] = ch
+		}
 	}
 	c.PutSnapshot(engine.ID(), tbl.ID, savedSeq, savedMaxTS, numCols, decodedValid, chunks, totalRows)
 	return chunks, len(chunks) > 0
-}
-
-func encodeSnapshotBinary(snap *cachedTableSnapshot) ([]byte, [][]byte) {
-	hdr := make([]byte, 32+snap.numCols)
-	binary.BigEndian.PutUint32(hdr[0:4], colPersistMagic)
-	binary.BigEndian.PutUint64(hdr[4:12], snap.commitSeq)
-	binary.BigEndian.PutUint64(hdr[12:20], snap.maxTS)
-	binary.BigEndian.PutUint32(hdr[20:24], uint32(snap.numCols))
-	binary.BigEndian.PutUint64(hdr[24:32], uint64(snap.totalRows))
-	for i, v := range snap.colValid {
-		if v {
-			hdr[32+i] = 1
-		}
-	}
-
-	outChunks := make([][]byte, len(snap.published))
-	for ci := range snap.published {
-		ch := &snap.published[ci]
-		var buf []byte
-		buf = binary.BigEndian.AppendUint16(buf, uint16(ch.Length))
-		dirPos := len(buf)
-		buf = append(buf, make([]byte, len(snap.colValid)*4)...)
-		nullBytes := (ch.Length + 7) / 8
-		for colIdx, valid := range snap.colValid {
-			if !valid {
-				continue
-			}
-			v := &ch.Cols[colIdx]
-			nb := make([]byte, nullBytes)
-			for r := 0; r < ch.Length; r++ {
-				if v.Nulls[r] {
-					nb[r>>3] |= 1 << (r & 7)
-				}
-			}
-			buf = append(buf, nb...)
-			switch {
-			case v.Bools != nil:
-				bb := make([]byte, nullBytes)
-				for r := 0; r < ch.Length; r++ {
-					if v.Bools[r] {
-						bb[r>>3] |= 1 << (r & 7)
-					}
-				}
-				buf = append(buf, bb...)
-			case v.Int64s != nil:
-				for r := 0; r < ch.Length; r++ {
-					buf = binary.BigEndian.AppendUint64(buf, uint64(v.Int64s[r]))
-				}
-			case v.Float64s != nil:
-				for r := 0; r < ch.Length; r++ {
-					buf = binary.BigEndian.AppendUint64(buf, math.Float64bits(v.Float64s[r]))
-				}
-			case v.Strings != nil:
-				totalStr := 0
-				for r := 0; r < ch.Length; r++ {
-					totalStr += len(v.Strings[r])
-				}
-				buf = binary.BigEndian.AppendUint32(buf, uint32(totalStr))
-				for r := 0; r < ch.Length; r++ {
-					buf = binary.BigEndian.AppendUint32(buf, uint32(len(v.Strings[r])))
-				}
-				for r := 0; r < ch.Length; r++ {
-					buf = append(buf, v.Strings[r]...)
-				}
-			}
-			binary.BigEndian.PutUint32(buf[dirPos+colIdx*4:dirPos+(colIdx+1)*4], uint32(len(buf)))
-		}
-		outChunks[ci] = buf
-	}
-	return hdr, outChunks
 }
 
 func decodeCachedChunkBinary(buf []byte, cols []catalog.Column, colValid, needed []bool) (cachedChunk, bool) {

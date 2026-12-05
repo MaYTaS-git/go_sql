@@ -97,6 +97,10 @@ func (tx *Txn) Commit() error {
 		tx.engine.lockStripe(s)
 		tx.engine.stripeSeq[s].Add(1)
 		tx.engine.markColSnapDirty(r.TableID)
+		var singleGuard *pkTableGuard
+		if !r.IsDelete {
+			singleGuard = tx.engine.getPKGuard(r.TableID)
+		}
 
 		commitTS := tx.clock.Now()
 		tx.CommitTS = commitTS
@@ -116,6 +120,9 @@ func (tx *Txn) Commit() error {
 		if err == nil {
 			epoch := tx.engine.tableEpoch[r.TableID&4095].Load()
 			tx.engine.rowCache.Put(r.TableID, r.PKBytes, commitTS, epoch, val, r.IsDelete, false)
+			if singleGuard != nil && !r.IsDelete {
+				singleGuard.observeKey(r.PKBytes)
+			}
 			tx.engine.noteTableWrite(r.TableID, commitTS)
 			tx.engine.recordCDC(r.TableID, r.PKBytes, val, r.IsDelete, commitTS)
 		}
@@ -154,6 +161,16 @@ func (tx *Txn) Commit() error {
 			}
 			if hasVer && latestTS > tx.ReadTS {
 				return ErrSerializationConflict
+			}
+		}
+	}
+
+	var guards [8]*pkTableGuard
+	for _, r := range tx.pendingRows {
+		if !r.IsDelete {
+			idx := int(r.TableID & 7)
+			if guards[idx] == nil || guards[idx].tableID != r.TableID {
+				guards[idx] = tx.engine.getPKGuard(r.TableID)
 			}
 		}
 	}
@@ -202,6 +219,13 @@ func (tx *Txn) Commit() error {
 	for _, r := range tx.pendingRows {
 		epoch := tx.engine.tableEpoch[r.TableID&4095].Load()
 		tx.engine.rowCache.Put(r.TableID, r.PKBytes, commitTS, epoch, r.Payload, r.IsDelete, false)
+		if !r.IsDelete {
+			if g := guards[r.TableID&7]; g != nil && g.tableID == r.TableID {
+				g.observeKey(r.PKBytes)
+			} else if g := tx.engine.getPKGuard(r.TableID); g != nil {
+				g.observeKey(r.PKBytes)
+			}
+		}
 		tx.engine.noteTableWrite(r.TableID, commitTS)
 		tx.engine.recordCDC(r.TableID, r.PKBytes, r.Payload, r.IsDelete, commitTS)
 	}

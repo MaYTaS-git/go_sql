@@ -106,6 +106,9 @@ func (p *Planner) buildSelectPlan(stmt *parser.SelectStmt, dbName string, txn *s
 				if vecExec, ok := p.tryBuildVectorIndexPlan(tbl, stmt, whereExpr, dbName, txn); ok {
 					return applyUnionIfAny(p, vecExec, stmt, dbName, txn)
 				}
+				if topExec, ok := tryBuildParallelTopKSort(tbl, stmt, whereExpr, txn, p.engine); ok {
+					return applyUnionIfAny(p, applyLimitOffset(topExec, stmt), stmt, dbName, txn)
+				}
 			}
 			if current == nil && hasAgg {
 				if aggExec, ok := tryBuildParallelScalarAgg(tbl, stmt, whereExpr, txn, p.engine); ok {

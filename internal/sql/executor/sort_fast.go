@@ -31,6 +31,9 @@ func (s *SortExecutor) initTypedOrTopK(schema []catalog.Column) (bool, error) {
 	cr, ok := s.orderBy[0].Expr.(*parser.ColumnRefExpr)
 	if !ok {
 		if s.topK > 0 {
+			if handled, err := s.initVectorTopK(schema); handled || err != nil {
+				return true, err
+			}
 			return true, s.initGenericTopK(schema)
 		}
 		return false, nil

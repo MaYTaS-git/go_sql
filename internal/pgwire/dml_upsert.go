@@ -58,6 +58,11 @@ func HandleDelete(w io.Writer, stmt *parser.DeleteStmt, formats []int16, sendDes
 			_ = WriteErrorResponse(w, "ERROR", mapStorageErrCode(err), err.Error())
 			return err
 		}
+		if hasHNSWIndex(tbl) {
+			for _, t := range targets {
+				executor.GlobalHNSW.DeletePK(session.Engine, tbl.ID, t.pkBytes)
+			}
+		}
 	}
 	if len(stmt.Returning) > 0 {
 		if err := emitReturningRows(w, tbl, returningRows, stmt.Returning, formats, sendDesc, &session.RowScratch); err != nil {
@@ -196,7 +201,19 @@ func applyUpsertUpdate(tbl *catalog.Table, pkBytes []byte, excluded []any, assig
 	if err := tx.PutRawRow(tbl.ID, pkBytes, encodeRowBySlots(tbl, newVals)); err != nil {
 		return nil, err
 	}
+	if hasHNSWIndex(tbl) {
+		executor.GlobalHNSW.UpsertRow(engine, tbl.ID, pkBytes, newVals)
+	}
 	return newVals, nil
+}
+
+func hasHNSWIndex(tbl *catalog.Table) bool {
+	for i := range tbl.Indexes {
+		if tbl.Indexes[i].Method == "hnsw" {
+			return true
+		}
+	}
+	return false
 }
 
 func collectMatchingRows(tbl *catalog.Table, where parser.Expression, slotToOut []int, tx *storage.Txn, engine *storage.Engine) ([]scannedRow, error) {

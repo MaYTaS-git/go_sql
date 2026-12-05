@@ -8,6 +8,7 @@ import (
 	"gosql/internal/catalog"
 	"gosql/internal/config"
 	"gosql/internal/pgwire"
+	"gosql/internal/sql/executor"
 	"gosql/internal/sql/parser"
 	"gosql/internal/sql/planner"
 	"gosql/internal/storage"
@@ -65,7 +66,7 @@ func Open(dataDir string, opts Options) (*DB, error) {
 	return &DB{
 		engine: eng,
 		cat:    cat,
-		clock:  storage.NewClock(),
+		clock:  storage.NewClockFromEngine(eng),
 	}, nil
 }
 
@@ -79,6 +80,7 @@ func OpenInMemory() (*DB, error) {
 // Close flushes and shuts down the embedded storage engine.
 func (db *DB) Close() error {
 	if db.engine != nil {
+		executor.GlobalColumnCache.PersistEngineSnapshots(db.engine)
 		return db.engine.Close()
 	}
 	return nil

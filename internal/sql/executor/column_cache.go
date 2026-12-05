@@ -1,10 +1,11 @@
 package executor
 
 import (
-	"strings"
 	"sync"
+	"unsafe"
 
 	"gosql/internal/catalog"
+	"gosql/internal/storage"
 )
 
 const maxCachedTableRowsTotal = 2500000
@@ -15,6 +16,7 @@ type cachedColVec struct {
 	Float64s []float64
 	Strings  []string
 	Bools    []bool
+	StrArena []byte
 }
 
 type cachedChunk struct {
@@ -34,7 +36,9 @@ type cachedTableSnapshot struct {
 	maxTS     uint64
 	numCols   int
 	colValid  []bool
-	chunks    []cachedChunk
+	sealed    []cachedChunk
+	tail      *cachedChunk
+	published []cachedChunk
 	totalRows int
 }
 
@@ -64,28 +68,64 @@ func (c *ColumnCache) GetChunks(engineID uint64, tableID uint32, commitSeq, maxT
 	key := colCacheKey{engineID: engineID, tableID: tableID}
 	c.mu.RLock()
 	snap, ok := c.tables[key]
-	if !ok || snap.commitSeq != commitSeq {
+	if !ok || snap.commitSeq != commitSeq || !colsCovered(snap.colValid, needed) {
 		c.mu.RUnlock()
 		return nil, false
 	}
+	chunks := snap.published
+	c.mu.RUnlock()
+	if chunks != nil {
+		return chunks, true
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	snap, ok = c.tables[key]
+	if !ok || snap.commitSeq != commitSeq || !colsCovered(snap.colValid, needed) {
+		return nil, false
+	}
+	if snap.published == nil {
+		snap.published = buildPublishedChunks(snap)
+	}
+	return snap.published, len(snap.published) > 0
+}
+
+// GetChunksOrLoad returns RAM-cached chunks or transparently restores persisted columnar blocks from disk.
+func (c *ColumnCache) GetChunksOrLoad(engine *storage.Engine, tbl *catalog.Table, commitSeq, maxTS, readTS uint64, needed []bool) ([]cachedChunk, bool) {
+	if chunks, ok := c.GetChunks(engine.ID(), tbl.ID, commitSeq, maxTS, readTS, needed); ok {
+		return chunks, true
+	}
+	if engine == nil || engine.IsInMemory() {
+		return nil, false
+	}
+	return c.tryLoadPersisted(engine, tbl, commitSeq, maxTS, readTS, needed)
+}
+
+func colsCovered(colValid, needed []bool) bool {
 	if needed == nil {
-		for _, v := range snap.colValid {
+		for _, v := range colValid {
 			if !v {
-				c.mu.RUnlock()
-				return nil, false
+				return false
 			}
 		}
-	} else {
-		for ci, need := range needed {
-			if need && (ci >= len(snap.colValid) || !snap.colValid[ci]) {
-				c.mu.RUnlock()
-				return nil, false
-			}
+		return true
+	}
+	for ci, need := range needed {
+		if need && (ci >= len(colValid) || !colValid[ci]) {
+			return false
 		}
 	}
-	chunks := snap.chunks
-	c.mu.RUnlock()
-	return chunks, true
+	return true
+}
+
+func buildPublishedChunks(snap *cachedTableSnapshot) []cachedChunk {
+	if snap.tail == nil || snap.tail.Length == 0 {
+		return snap.sealed
+	}
+	out := make([]cachedChunk, len(snap.sealed)+1)
+	copy(out, snap.sealed)
+	out[len(snap.sealed)] = freezeTailChunk(snap.tail)
+	return out
 }
 
 // PutSnapshot stores decoded table chunks when the table version stayed unchanged during scanning.
@@ -98,19 +138,24 @@ func (c *ColumnCache) PutSnapshot(engineID uint64, tableID uint32, commitSeq, ma
 	defer c.mu.Unlock()
 
 	if old, ok := c.tables[key]; ok {
-		if old.commitSeq == commitSeq {
-			if len(old.chunks) == len(chunks) {
-				for ci := 0; ci < numCols && ci < len(cachedCols); ci++ {
-					if cachedCols[ci] && !old.colValid[ci] {
-						for k := range old.chunks {
-							old.chunks[k].Cols[ci] = chunks[k].Cols[ci]
+		if old.commitSeq == commitSeq && old.tail == nil {
+			if len(old.sealed) == len(chunks) {
+				merged := false
+				for ci := 0; ci < numCols && (cachedCols == nil || ci < len(cachedCols)); ci++ {
+					want := cachedCols == nil || cachedCols[ci]
+					if want && !old.colValid[ci] {
+						for k := range old.sealed {
+							old.sealed[k].Cols[ci] = chunks[k].Cols[ci]
 						}
 						old.colValid[ci] = true
+						merged = true
 					}
+				}
+				if merged {
+					old.published = old.sealed
 				}
 				return
 			}
-			// Keep old if it already covers more valid columns than the partial scan.
 			oldCnt, newCnt := countTrue(old.colValid), countTrue(cachedCols)
 			if cachedCols == nil {
 				newCnt = numCols
@@ -123,14 +168,7 @@ func (c *ColumnCache) PutSnapshot(engineID uint64, tableID uint32, commitSeq, ma
 		delete(c.tables, key)
 	}
 
-	for c.totalRows+rows > maxCachedTableRowsTotal && len(c.order) > 0 {
-		evictKey := c.order[0]
-		c.order = c.order[1:]
-		if old, ok := c.tables[evictKey]; ok {
-			c.totalRows -= old.totalRows
-			delete(c.tables, evictKey)
-		}
-	}
+	c.evictUntilFitLocked(rows)
 
 	valid := make([]bool, numCols)
 	if cachedCols == nil {
@@ -148,11 +186,23 @@ func (c *ColumnCache) PutSnapshot(engineID uint64, tableID uint32, commitSeq, ma
 		maxTS:     maxTS,
 		numCols:   numCols,
 		colValid:  valid,
-		chunks:    chunks,
+		sealed:    chunks,
+		published: chunks,
 		totalRows: rows,
 	}
 	c.order = append(c.order, key)
 	c.totalRows += rows
+}
+
+func (c *ColumnCache) evictUntilFitLocked(incomingRows int) {
+	for c.totalRows+incomingRows > maxCachedTableRowsTotal && len(c.order) > 0 {
+		evictKey := c.order[0]
+		c.order = c.order[1:]
+		if old, ok := c.tables[evictKey]; ok {
+			c.totalRows -= old.totalRows
+			delete(c.tables, evictKey)
+		}
+	}
 }
 
 func cloneChunkForCache(chunk *BatchChunk, needed []bool) cachedChunk {
@@ -179,66 +229,26 @@ func cloneChunkForCache(chunk *BatchChunk, needed []bool) cachedChunk {
 			copy(dst.Float64s, src.Float64s[:n])
 		case catalog.TypeString, catalog.TypeJSON, catalog.TypeUUID, catalog.TypeNumeric:
 			dst.Strings = make([]string, n)
+			arenaBytes := 0
 			for r := 0; r < n; r++ {
 				if !src.Nulls[r] {
-					dst.Strings[r] = strings.Clone(src.Strings[r])
+					arenaBytes += len(src.Strings[r])
 				}
+			}
+			if arenaBytes > 0 {
+				arena := make([]byte, 0, arenaBytes)
+				for r := 0; r < n; r++ {
+					if !src.Nulls[r] && len(src.Strings[r]) > 0 {
+						s := src.Strings[r]
+						start := len(arena)
+						arena = append(arena, s...)
+						dst.Strings[r] = unsafe.String(&arena[start], len(s))
+					}
+				}
+				dst.StrArena = arena
 			}
 		}
 		cols[ci] = dst
 	}
 	return cachedChunk{Length: n, Cols: cols}
-}
-
-func borrowCachedChunkInto(src cachedChunk, needed []bool, dst *BatchChunk) {
-	n := src.Length
-	dst.Length = n
-	dst.RawLen = n
-	dst.HasSel = false
-	for ci := range dst.Columns {
-		dCol := &dst.Columns[ci]
-		if needed != nil && (ci >= len(needed) || !needed[ci]) {
-			dCol.clearBorrowed()
-			continue
-		}
-		sCol := src.Cols[ci]
-		if len(sCol.Nulls) < n {
-			dCol.clearBorrowed()
-			continue
-		}
-		dCol.Borrowed = true
-		dCol.Nulls = sCol.Nulls
-		switch dCol.Type {
-		case catalog.TypeBool:
-			dCol.Bools = sCol.Bools
-		case catalog.TypeInt16, catalog.TypeInt32, catalog.TypeInt64, catalog.TypeTimestamp:
-			dCol.Int64s = sCol.Int64s
-		case catalog.TypeFloat32, catalog.TypeFloat64:
-			dCol.Float64s = sCol.Float64s
-		case catalog.TypeString, catalog.TypeJSON, catalog.TypeUUID, catalog.TypeNumeric:
-			dCol.Strings = sCol.Strings
-		}
-	}
-}
-
-func countTrue(b []bool) int {
-	n := 0
-	for _, v := range b {
-		if v {
-			n++
-		}
-	}
-	return n
-}
-
-func tableColsCacheable(cols []catalog.Column, needed []bool) bool {
-	for i, c := range cols {
-		if needed != nil && (i >= len(needed) || !needed[i]) {
-			continue
-		}
-		if c.Type == catalog.TypeBytes || c.Type == catalog.TypeVector {
-			return false
-		}
-	}
-	return true
 }

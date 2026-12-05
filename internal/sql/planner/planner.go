@@ -102,6 +102,11 @@ func (p *Planner) buildSelectPlan(stmt *parser.SelectStmt, dbName string, txn *s
 					usedFastPointOrIndex = spec.FullyCovered
 				}
 			}
+			if current == nil && !hasAgg {
+				if vecExec, ok := p.tryBuildVectorIndexPlan(tbl, stmt, whereExpr, dbName, txn); ok {
+					return applyUnionIfAny(p, vecExec, stmt, dbName, txn)
+				}
+			}
 			if current == nil && hasAgg {
 				if aggExec, ok := tryBuildParallelScalarAgg(tbl, stmt, whereExpr, txn, p.engine); ok {
 					return applyUnionIfAny(p, applyLimitOffset(aggExec, stmt), stmt, dbName, txn)

@@ -44,7 +44,7 @@ func (e *Engine) TableVersion(tableID uint32) (commitSeq uint64, maxTS uint64) {
 	return e.tableCommitSeq[idx].Load(), e.tableMaxTS[idx].Load()
 }
 
-func (e *Engine) noteTableWrite(tableID uint32, commitTS uint64) {
+func (e *Engine) noteTableWrite(tableID uint32, commitTS uint64) uint64 {
 	idx := tableID & 4095
 	if commitTS > 0 {
 		for {
@@ -54,7 +54,7 @@ func (e *Engine) noteTableWrite(tableID uint32, commitTS uint64) {
 			}
 		}
 	}
-	e.tableCommitSeq[idx].Add(1)
+	return e.tableCommitSeq[idx].Add(1)
 }
 
 func (e *Engine) commitSingleKey(key, val []byte) error {

@@ -60,6 +60,10 @@ func tryFastBatchInsertParams(w io.Writer, stmt *parser.InsertStmt, tbl *catalog
 		}
 	}
 
+	if !session.InTxn && len(stmt.Values) > 1 {
+		return execDirectBatchInsert(w, stmt, tbl, posStack[:posLen], params, session)
+	}
+
 	txn, isImplicit := session.GetOrStartTxn(false)
 	rollbackIfImp := func() {
 		if isImplicit {

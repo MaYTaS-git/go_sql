@@ -15,6 +15,7 @@ import (
 	"gosql/internal/config"
 	"gosql/internal/console"
 	"gosql/internal/pgwire"
+	"gosql/internal/sql/executor"
 	"gosql/internal/storage"
 	"gosql/internal/supervisor"
 	"gosql/internal/telemetry"
@@ -130,7 +131,7 @@ func main() {
 	defer engine.Close()
 	engine.SetGroupCommitUs(cfg.WALGroupCommitUs)
 
-	clock := storage.NewClock()
+	clock := storage.NewClockFromEngine(engine)
 	var replSrv *cluster.ReplicationServer
 	if *replListen != "" {
 		replSrv = cluster.NewReplicationServer(*replListen, engine)
@@ -195,6 +196,7 @@ func main() {
 	if metricsServer != nil {
 		_ = metricsServer.Stop()
 	}
+	executor.GlobalColumnCache.PersistEngineSnapshots(engine)
 	_ = engine.Close()
 
 	logger.Info("GoSQL database engine stopped cleanly.")

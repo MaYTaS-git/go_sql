@@ -140,8 +140,13 @@ func (c *Catalog) CreateIndex(dbName, tableName, indexName string, colNames []st
 	return err
 }
 
-// CreateIndexReturning registers a secondary index and returns the new Index metadata.
+// CreateIndexReturning registers a secondary B-tree index and returns the new Index metadata.
 func (c *Catalog) CreateIndexReturning(dbName, tableName, indexName string, colNames []string, isUnique bool) (*Index, error) {
+	return c.CreateIndexTypedReturning(dbName, tableName, indexName, colNames, isUnique, "")
+}
+
+// CreateIndexTypedReturning registers a secondary index with an optional access method (e.g. "hnsw") and returns it.
+func (c *Catalog) CreateIndexTypedReturning(dbName, tableName, indexName string, colNames []string, isUnique bool, method string) (*Index, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -183,6 +188,7 @@ func (c *Catalog) CreateIndexReturning(dbName, tableName, indexName string, colN
 		ColumnIDs: colIDs,
 		Columns:   lowerCols,
 		IsUnique:  isUnique,
+		Method:    strings.ToLower(method),
 	}
 	tbl.Indexes = append(tbl.Indexes, newIdx)
 	c.epoch.Add(1)

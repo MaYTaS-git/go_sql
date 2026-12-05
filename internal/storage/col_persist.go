@@ -1,0 +1,207 @@
+package storage
+
+import (
+	"bytes"
+	"encoding/binary"
+	"time"
+
+	"github.com/cockroachdb/pebble"
+)
+
+func encodeColHeaderKey(dst []byte, tableID uint32) []byte {
+	dst = append(dst[:0], 'c')
+	dst = binary.BigEndian.AppendUint32(dst, tableID)
+	return append(dst, 0)
+}
+
+func encodeColChunkKey(dst []byte, tableID uint32, chunkIdx uint32) []byte {
+	dst = append(dst[:0], 'c')
+	dst = binary.BigEndian.AppendUint32(dst, tableID)
+	dst = append(dst, 1)
+	return binary.BigEndian.AppendUint32(dst, chunkIdx)
+}
+
+func encodeColChunkPrefix(dst []byte, tableID uint32) []byte {
+	dst = append(dst[:0], 'c')
+	dst = binary.BigEndian.AppendUint32(dst, tableID)
+	return append(dst, 1)
+}
+
+func (e *Engine) restoreColSnapsOnOpen() {
+	if e.isMem || e.db == nil {
+		return
+	}
+	iter, err := e.db.NewIter(&pebble.IterOptions{
+		LowerBound: []byte{'c'},
+		UpperBound: []byte{'d'},
+	})
+	if err != nil {
+		return
+	}
+	defer iter.Close()
+
+	for iter.First(); iter.Valid(); {
+		k := iter.Key()
+		if len(k) != 6 || k[0] != 'c' || k[5] != 0 {
+			// Skip chunks and dirty markers directly to next table header when possible.
+			iter.Next()
+			continue
+		}
+		tid := binary.BigEndian.Uint32(k[1:5])
+		val := iter.Value()
+		if len(val) >= 20 {
+			seq := binary.BigEndian.Uint64(val[4:12])
+			maxTS := binary.BigEndian.Uint64(val[12:20])
+			var dk [8]byte
+			if _, cl, derr := e.db.Get(encodeColDirtyKey(dk[:0], tid)); derr == pebble.ErrNotFound {
+				idx := tid & 4095
+				e.tableCommitSeq[idx].Store(seq)
+				e.tableMaxTS[idx].Store(maxTS)
+				e.colSavedBits[idx>>6].Or(uint64(1) << (idx & 63))
+			} else if derr == nil && cl != nil {
+				_ = cl.Close()
+			}
+		}
+		// Jump past all chunk/dirty keys of tid to the next tableID.
+		var nextHdr [6]byte
+		nextHdr[0] = 'c'
+		binary.BigEndian.PutUint32(nextHdr[1:5], tid+1)
+		nextHdr[5] = 0
+		iter.SeekGE(nextHdr[:])
+	}
+}
+
+// WriteColSnapshot persists pre-built columnar blocks to Pebble iff no table write raced with expectedSeq.
+func (e *Engine) WriteColSnapshot(tableID uint32, expectedSeq uint64, header []byte, chunks [][]byte) bool {
+	if e.isMem || e.db == nil || len(chunks) == 0 || len(header) < 20 {
+		return false
+	}
+	idx := tableID & 4095
+	e.colPersistMu.Lock()
+	defer e.colPersistMu.Unlock()
+
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed {
+		return false
+	}
+
+	intentStart := e.tableIntentSeq[idx].Load()
+	if e.tableCommitSeq[idx].Load() != expectedSeq {
+		return false
+	}
+	e.colSavedBits[idx>>6].Or(uint64(1) << (idx & 63))
+	if e.tableCommitSeq[idx].Load() != expectedSeq || e.tableIntentSeq[idx].Load() != intentStart {
+		e.colSavedBits[idx>>6].And(^(uint64(1) << (idx & 63)))
+		return false
+	}
+
+	b := e.db.NewBatch()
+	var hk [6]byte
+	var ckPrefix [6]byte
+	var ckUpper [6]byte
+	pref := encodeColChunkPrefix(ckPrefix[:0], tableID)
+	copy(ckUpper[:], pref)
+	ckUpper[5] = 2
+	_ = b.DeleteRange(pref, ckUpper[:6], nil)
+	_ = b.Set(encodeColHeaderKey(hk[:0], tableID), header, nil)
+
+	var ck [12]byte
+	for ci, data := range chunks {
+		_ = b.Set(encodeColChunkKey(ck[:0], tableID, uint32(ci)), data, nil)
+	}
+	err := b.Commit(pebble.NoSync)
+	_ = b.Close()
+	if err != nil {
+		e.colSavedBits[idx>>6].And(^(uint64(1) << (idx & 63)))
+		return false
+	}
+
+	var dk [8]byte
+	if e.tableCommitSeq[idx].Load() != expectedSeq || e.tableIntentSeq[idx].Load() != intentStart {
+		_ = e.db.Set(encodeColDirtyKey(dk[:0], tableID), []byte{1}, pebble.NoSync)
+		return false
+	}
+
+	_ = e.db.Delete(encodeColDirtyKey(dk[:0], tableID), pebble.NoSync)
+
+	// Linearizability guard: if any writer slipped in during Delete(dirty), re-mark dirty immediately.
+	if e.tableCommitSeq[idx].Load() != expectedSeq || e.tableIntentSeq[idx].Load() != intentStart {
+		_ = e.db.Set(encodeColDirtyKey(dk[:0], tableID), []byte{1}, pebble.NoSync)
+		return false
+	}
+	return true
+}
+
+// ReadColSnapshot reads persisted clean columnar blocks for tableID if present and not dirty.
+func (e *Engine) ReadColSnapshot(tableID uint32) ([]byte, [][]byte, bool) {
+	if e.isMem || e.db == nil {
+		return nil, nil, false
+	}
+	idx := tableID & 4095
+	if (e.colSavedBits[idx>>6].Load() & (uint64(1) << (idx & 63))) == 0 {
+		return nil, nil, false
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed {
+		return nil, nil, false
+	}
+
+	var dk [8]byte
+	if _, cl, err := e.db.Get(encodeColDirtyKey(dk[:0], tableID)); err != pebble.ErrNotFound {
+		if err == nil && cl != nil {
+			_ = cl.Close()
+		}
+		return nil, nil, false
+	}
+
+	var hk [6]byte
+	hdrRaw, hCl, err := e.db.Get(encodeColHeaderKey(hk[:0], tableID))
+	if err != nil {
+		return nil, nil, false
+	}
+	hdr := bytes.Clone(hdrRaw)
+	if hCl != nil {
+		_ = hCl.Close()
+	}
+	if len(hdr) < 20 {
+		return nil, nil, false
+	}
+
+	var prefBuf [6]byte
+	var upBuf [6]byte
+	pref := encodeColChunkPrefix(prefBuf[:0], tableID)
+	copy(upBuf[:], pref)
+	upBuf[5] = 2
+	iter, err := e.db.NewIter(&pebble.IterOptions{LowerBound: pref, UpperBound: upBuf[:6]})
+	if err != nil {
+		return nil, nil, false
+	}
+	defer iter.Close()
+
+	var chunks [][]byte
+	for iter.First(); iter.Valid(); iter.Next() {
+		chunks = append(chunks, bytes.Clone(iter.Value()))
+	}
+	if len(chunks) == 0 {
+		return nil, nil, false
+	}
+	return hdr, chunks, true
+}
+
+// NewClockAt creates a clock guaranteed to advance beyond persisted timestamps after restart.
+func NewClockFromEngine(eng *Engine) *Clock {
+	c := NewClock()
+	var maxSeen uint64
+	for i := range eng.tableMaxTS {
+		if v := eng.tableMaxTS[i].Load(); v > maxSeen {
+			maxSeen = v
+		}
+	}
+	now := uint64(time.Now().UnixNano())
+	if maxSeen >= now {
+		c.AdvanceTo(maxSeen)
+	}
+	return c
+}

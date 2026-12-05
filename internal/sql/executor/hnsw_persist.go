@@ -1,0 +1,127 @@
+package executor
+
+import (
+	"bytes"
+	"encoding/binary"
+	"math"
+)
+
+// MarshalBinary serializes the HNSW graph compactly for Pebble persistence.
+func (h *HNSWIndex) MarshalBinary() []byte {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	n := len(h.levels)
+	var b []byte
+	b = binary.BigEndian.AppendUint32(b, 0x484E5358) // "HNSX" (with m0Cap)
+	b = binary.BigEndian.AppendUint32(b, uint32(h.dim))
+	b = append(b, byte(h.metric), byte(h.m), byte(h.m0), byte(h.m0Cap), byte(h.maxLevel+1))
+	b = binary.BigEndian.AppendUint32(b, uint32(h.entryID))
+	b = binary.BigEndian.AppendUint32(b, uint32(n))
+	for _, f := range h.vecs {
+		b = binary.BigEndian.AppendUint64(b, math.Float64bits(f))
+	}
+	b = append(b, h.levels...)
+	b = append(b, h.l0Counts...)
+	for _, nb := range h.l0Neighbors {
+		b = binary.BigEndian.AppendUint32(b, uint32(nb))
+	}
+	for i := 0; i < n; i++ {
+		if h.deleted[i] {
+			b = append(b, 1)
+		} else {
+			b = append(b, 0)
+		}
+		pk := h.nodePKs[i]
+		b = binary.BigEndian.AppendUint16(b, uint16(len(pk)))
+		b = append(b, pk...)
+		for _, m := range h.upper[i] {
+			b = binary.BigEndian.AppendUint16(b, uint16(len(m)))
+			for nb := range m {
+				b = binary.BigEndian.AppendUint32(b, uint32(nb))
+			}
+		}
+	}
+	return b
+}
+
+func unmarshalHNSWBinary(b []byte) *HNSWIndex {
+	if len(b) < 21 || binary.BigEndian.Uint32(b[0:4]) != 0x484E5358 {
+		return nil
+	}
+	dim := int(binary.BigEndian.Uint32(b[4:8]))
+	metric := VectorMetric(b[8])
+	m := int(b[9])
+	m0 := int(b[10])
+	m0Cap := int(b[11])
+	maxLvl := int(b[12]) - 1
+	entryID := int32(binary.BigEndian.Uint32(b[13:17]))
+	n := int(binary.BigEndian.Uint32(b[17:21]))
+	pos := 21
+	if pos+n*dim*8+n*2+n*m0Cap*4 > len(b) {
+		return nil
+	}
+	vecs := make([]float64, n*dim)
+	for i := range vecs {
+		vecs[i] = math.Float64frombits(binary.BigEndian.Uint64(b[pos : pos+8]))
+		pos += 8
+	}
+	levels := bytes.Clone(b[pos : pos+n])
+	pos += n
+	l0Counts := bytes.Clone(b[pos : pos+n])
+	pos += n
+	l0Neighbors := make([]int32, n*m0Cap)
+	for i := range l0Neighbors {
+		l0Neighbors[i] = int32(binary.BigEndian.Uint32(b[pos : pos+4]))
+		pos += 4
+	}
+	deleted := make([]bool, n)
+	nodePKs := make([][]byte, n)
+	pkMap := make(map[string]int32, n)
+	upper := make([][]map[int]struct{}, n)
+	for i := 0; i < n; i++ {
+		if pos+3 > len(b) {
+			return nil
+		}
+		deleted[i] = b[pos] != 0
+		pos++
+		pkLen := int(binary.BigEndian.Uint16(b[pos : pos+2]))
+		pos += 2
+		if pos+pkLen > len(b) {
+			return nil
+		}
+		pk := bytes.Clone(b[pos : pos+pkLen])
+		pos += pkLen
+		nodePKs[i] = pk
+		if !deleted[i] {
+			pkMap[string(pk)] = int32(i)
+		}
+		lvl := int(levels[i])
+		if lvl > 0 {
+			upper[i] = make([]map[int]struct{}, lvl)
+			for l := 0; l < lvl; l++ {
+				if pos+2 > len(b) {
+					return nil
+				}
+				cnt := int(binary.BigEndian.Uint16(b[pos : pos+2]))
+				pos += 2
+				if pos+cnt*4 > len(b) {
+					return nil
+				}
+				mp := make(map[int]struct{}, cnt)
+				for j := 0; j < cnt; j++ {
+					nb := int(binary.BigEndian.Uint32(b[pos : pos+4]))
+					mp[nb] = struct{}{}
+					pos += 4
+				}
+				upper[i][l] = mp
+			}
+		}
+	}
+	return &HNSWIndex{
+		dim: dim, metric: metric, m: m, m0: m0, m0Cap: m0Cap, efConst: 40,
+		levelMult: 1.0 / math.Log(float64(m)), maxLevel: maxLvl, entryID: entryID,
+		vecs: vecs, levels: levels, l0Neighbors: l0Neighbors, l0Counts: l0Counts,
+		upper: upper, nodePKs: nodePKs, pkMap: pkMap, deleted: deleted, rng: 0x9e3779b97f4a7c15,
+	}
+}

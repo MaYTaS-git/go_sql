@@ -87,7 +87,7 @@ func (p *ParallelScanExecutor) Init() error {
 	}
 
 	seq, maxTS := p.engine.TableVersion(p.table.ID)
-	if chunks, ok := GlobalColumnCache.GetChunks(p.engine.ID(), p.table.ID, seq, maxTS, p.txn.ReadTS, p.neededCols); ok {
+	if chunks, ok := GlobalColumnCache.GetChunksOrLoad(p.engine, p.table, seq, maxTS, p.txn.ReadTS, p.neededCols); ok {
 		p.cached = chunks
 		p.useCache = true
 		return nil
@@ -121,11 +121,12 @@ func (p *ParallelScanExecutor) Init() error {
 	aborted := false
 	var abortMu sync.Mutex
 
+	skipTS := maxTS > 0 && p.txn.ReadTS >= maxTS
 	p.wg.Add(len(morsels))
 	for mi, mr := range morsels {
 		go func(id int, lo, hi []byte) {
 			defer p.wg.Done()
-			if err := p.runMorselWorker(id, lo, hi, cacheOK, &workerCaches[id], &workerRows[id]); err != nil {
+			if err := p.runMorselWorker(id, lo, hi, cacheOK, skipTS, &workerCaches[id], &workerRows[id]); err != nil {
 				abortMu.Lock()
 				aborted = true
 				abortMu.Unlock()
@@ -162,6 +163,7 @@ func (p *ParallelScanExecutor) Init() error {
 		}
 		if total > 0 {
 			GlobalColumnCache.PutSnapshot(p.engine.ID(), p.table.ID, seq, maxTS, len(p.table.Columns), p.neededCols, all, total)
+			GlobalColumnCache.PersistAsync(p.engine, p.table.ID, seq)
 		}
 	}()
 	return nil
@@ -231,6 +233,7 @@ func (p *ParallelScanExecutor) Next() (*BatchChunk, error) {
 				seqAfter, _ := p.engine.TableVersion(p.table.ID)
 				if seqAfter == p.cacheSeq {
 					GlobalColumnCache.PutSnapshot(p.engine.ID(), p.table.ID, p.cacheSeq, p.cacheMaxTS, len(p.table.Columns), p.neededCols, p.cacheRecord, p.cacheRows)
+					GlobalColumnCache.PersistAsync(p.engine, p.table.ID, p.cacheSeq)
 				}
 				p.cacheRecord = nil
 			}

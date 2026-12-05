@@ -44,6 +44,7 @@ func HandleTruncate(w io.Writer, stmt *parser.TruncateStmt, session *Session) er
 	}
 	_ = session.Engine.DeleteRange(storage.EncodeTablePrefix(tbl.ID), storage.EncodeTableUpperBound(tbl.ID))
 	_ = session.Engine.DeleteRange(storage.EncodeIndexTablePrefix(tbl.ID), storage.EncodeIndexTableUpperBound(tbl.ID))
+	executor.GlobalHNSW.DropTable(session.Engine, tbl.ID)
 	tbl.AutoIncr = 0
 	tbl.InitRuntime()
 	_ = session.Catalog.SaveToStorage(session.Engine)
@@ -135,6 +136,7 @@ func HandleDropTable(w io.Writer, stmt *parser.DropTableStmt, session *Session) 
 	}
 	_ = session.Engine.DeleteRange(storage.EncodeTablePrefix(tbl.ID), storage.EncodeTableUpperBound(tbl.ID))
 	_ = session.Engine.DeleteRange(storage.EncodeIndexTablePrefix(tbl.ID), storage.EncodeIndexTableUpperBound(tbl.ID))
+	executor.GlobalHNSW.DropTable(session.Engine, tbl.ID)
 	_ = session.Catalog.SaveToStorage(session.Engine)
 	return WriteCommandComplete(w, "DROP TABLE")
 }

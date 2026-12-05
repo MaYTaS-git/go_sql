@@ -48,6 +48,12 @@ func HandleInsert(w io.Writer, stmt *parser.InsertStmt, formats []int16, sendDes
 	seenBatchPK := make(map[string]struct{}, len(stmt.Values))
 	seenBatchUnique := make(map[string]struct{})
 	var returningRows [][]any
+	type hnswUp struct {
+		pk   []byte
+		vals []any
+	}
+	var hnswOps []hnswUp
+	trackHNSW := len(tbl.Indexes) > 0 && hasHNSWIndex(tbl)
 	affectedCount := 0
 
 	for _, valExprs := range stmt.Values {
@@ -163,6 +169,9 @@ func HandleInsert(w io.Writer, stmt *parser.InsertStmt, formats []int16, sendDes
 			}
 		}
 		affectedCount++
+		if trackHNSW {
+			hnswOps = append(hnswOps, hnswUp{pk: pkBytes, vals: rowVals})
+		}
 		if len(stmt.Returning) > 0 {
 			returningRows = append(returningRows, rowVals)
 		}
@@ -172,6 +181,9 @@ func HandleInsert(w io.Writer, stmt *parser.InsertStmt, formats []int16, sendDes
 		if err := txn.Commit(); err != nil {
 			_ = WriteErrorResponse(w, "ERROR", mapStorageErrCode(err), err.Error())
 			return err
+		}
+		for _, op := range hnswOps {
+			executor.GlobalHNSW.UpsertRow(session.Engine, tbl.ID, op.pk, op.vals)
 		}
 	}
 
@@ -209,6 +221,12 @@ func HandleUpdate(w io.Writer, stmt *parser.UpdateStmt, formats []int16, sendDes
 	}
 
 	var returningRows [][]any
+	type hnswUp struct {
+		pk   []byte
+		vals []any
+	}
+	var hnswOps []hnswUp
+	trackHNSW := len(tbl.Indexes) > 0 && hasHNSWIndex(tbl)
 	for _, t := range targets {
 		newVals := make([]any, len(t.vals))
 		copy(newVals, t.vals)
@@ -256,6 +274,9 @@ func HandleUpdate(w io.Writer, stmt *parser.UpdateStmt, formats []int16, sendDes
 			_ = WriteErrorResponse(w, "ERROR", "XX000", err.Error())
 			return err
 		}
+		if trackHNSW {
+			hnswOps = append(hnswOps, hnswUp{pk: t.pkBytes, vals: newVals})
+		}
 		if len(stmt.Returning) > 0 {
 			returningRows = append(returningRows, newVals)
 		}
@@ -265,6 +286,9 @@ func HandleUpdate(w io.Writer, stmt *parser.UpdateStmt, formats []int16, sendDes
 		if err := txn.Commit(); err != nil {
 			_ = WriteErrorResponse(w, "ERROR", mapStorageErrCode(err), err.Error())
 			return err
+		}
+		for _, op := range hnswOps {
+			executor.GlobalHNSW.UpsertRow(session.Engine, tbl.ID, op.pk, op.vals)
 		}
 	}
 	if len(stmt.Returning) > 0 {

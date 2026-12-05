@@ -3,12 +3,37 @@ package gosql
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"gosql/internal/catalog"
+	"gosql/internal/sql/executor"
 	"gosql/internal/sql/parser"
 	"gosql/internal/sql/planner"
 	"gosql/internal/storage"
 )
+
+type batchSpan struct {
+	pkOff, pkLen int
+	plOff, plLen int
+}
+
+type batchScratch struct {
+	pkSlab []byte
+	plSlab []byte
+	spans  []batchSpan
+	rows   []storage.BatchRow
+}
+
+var batchScratchPool = sync.Pool{
+	New: func() any {
+		return &batchScratch{
+			pkSlab: make([]byte, 0, 16384),
+			plSlab: make([]byte, 0, 65536),
+			spans:  make([]batchSpan, 0, 1024),
+			rows:   make([]storage.BatchRow, 0, 1024),
+		}
+	},
+}
 
 // ExecBatch executes a prepared INSERT statement across many parameter rows inside a single atomic transaction.
 func (s *Stmt) ExecBatch(ctx context.Context, batchArgs [][]any) (int64, error) {
@@ -35,22 +60,24 @@ func (s *Stmt) ExecBatch(ctx context.Context, batchArgs [][]any) (int64, error) 
 }
 
 func (s *Stmt) execFastInsertBatchLocked(tbl *catalog.Table, ins *parser.InsertStmt, batchArgs [][]any) (int64, error) {
-	txn := storage.NewTxn(s.db.engine, s.db.clock, false)
-	isIntPK := s.pkColType == catalog.TypeInt64 || s.pkColType == catalog.TypeInt32 || s.pkColType == catalog.TypeInt16
-	var seenInt map[int64]struct{}
-	var seenStr map[string]struct{}
-	if isIntPK {
-		seenInt = make(map[int64]struct{}, len(batchArgs))
-	} else {
-		seenStr = make(map[string]struct{}, len(batchArgs))
-	}
+	sc := batchScratchPool.Get().(*batchScratch)
+	sc.pkSlab = sc.pkSlab[:0]
+	sc.plSlab = sc.plSlab[:0]
+	sc.spans = sc.spans[:0]
+	sc.rows = sc.rows[:0]
+	defer func() {
+		clear(sc.rows)
+		batchScratchPool.Put(sc)
+	}()
 
 	var vals [32]any
 	var slotVals [32]any
-	var pkBuf [64]byte
-	var plBuf [256]byte
 	row := vals[:len(tbl.Columns)]
-	var affected int64
+	nCols := len(tbl.Columns)
+	var hnswRows [][]any
+	if s.hasHNSW {
+		hnswRows = make([][]any, 0, len(batchArgs))
+	}
 
 	for _, args := range batchArgs {
 		clear(row)
@@ -60,61 +87,27 @@ func (s *Stmt) execFastInsertBatchLocked(tbl *catalog.Table, ins *parser.InsertS
 				row[s.insPos[i]] = e.Value
 			case *parser.ParamExpr:
 				if e.Index < 1 || e.Index > len(args) {
-					_ = txn.Rollback()
 					return 0, fmt.Errorf("missing parameter $%d", e.Index)
 				}
 				row[s.insPos[i]] = args[e.Index-1]
 			default:
-				_ = txn.Rollback()
 				return 0, fmt.Errorf("unsupported expression in ExecBatch")
 			}
 		}
-		for i := range tbl.Columns {
+		for i := range nCols {
 			c := &tbl.Columns[i]
 			if !c.Nullable && row[i] == nil && !c.IsSerial {
-				_ = txn.Rollback()
 				return 0, fmt.Errorf("null value violates not-null constraint on %s", c.Name)
 			}
 			if c.IsSerial && row[i] == nil {
 				row[i] = tbl.NextAutoID()
 			}
 		}
-		pk := encodeKeyTypedInto(pkBuf[:0], s.pkColType, row[s.pkColIdx])
-		if pk == nil {
-			_ = txn.Rollback()
+		pkStart := len(sc.pkSlab)
+		sc.pkSlab = encodeKeyTypedInto(sc.pkSlab, s.pkColType, row[s.pkColIdx])
+		pkLen := len(sc.pkSlab) - pkStart
+		if pkLen == 0 {
 			return 0, fmt.Errorf("failed to encode primary key")
-		}
-		if isIntPK {
-			idVal, ok := asInt64Val(row[s.pkColIdx])
-			if !ok {
-				_ = txn.Rollback()
-				return 0, fmt.Errorf("invalid integer primary key in batch")
-			}
-			if _, dup := seenInt[idVal]; dup {
-				_ = txn.Rollback()
-				return 0, fmt.Errorf("%w: relation %q", storage.ErrDuplicateKey, tbl.Name)
-			}
-			if exists, err := s.db.engine.ExistsRow(tbl.ID, pk, txn.ReadTS); err != nil {
-				_ = txn.Rollback()
-				return 0, err
-			} else if exists {
-				_ = txn.Rollback()
-				return 0, fmt.Errorf("%w: relation %q", storage.ErrDuplicateKey, tbl.Name)
-			}
-			seenInt[idVal] = struct{}{}
-		} else {
-			if _, dup := seenStr[string(pk)]; dup {
-				_ = txn.Rollback()
-				return 0, fmt.Errorf("%w: relation %q", storage.ErrDuplicateKey, tbl.Name)
-			}
-			if exists, err := s.db.engine.ExistsRow(tbl.ID, pk, txn.ReadTS); err != nil {
-				_ = txn.Rollback()
-				return 0, err
-			} else if exists {
-				_ = txn.Rollback()
-				return 0, fmt.Errorf("%w: relation %q", storage.ErrDuplicateKey, tbl.Name)
-			}
-			seenStr[string(pk)] = struct{}{}
 		}
 		clear(slotVals[:s.slotCount])
 		for i, v := range row {
@@ -123,19 +116,51 @@ func (s *Stmt) execFastInsertBatchLocked(tbl *catalog.Table, ins *parser.InsertS
 				slotVals[sl] = v
 			}
 		}
-		payload := storage.EncodeRowPayloadInto(plBuf[:0], slotVals[:s.slotCount])
-		if err := txn.PutRawRow(tbl.ID, pk, payload); err != nil {
-			_ = txn.Rollback()
-			return 0, err
+		plStart := len(sc.plSlab)
+		sc.plSlab = storage.EncodeRowPayloadInto(sc.plSlab, slotVals[:s.slotCount])
+		plLen := len(sc.plSlab) - plStart
+		sc.spans = append(sc.spans, batchSpan{pkOff: pkStart, pkLen: pkLen, plOff: plStart, plLen: plLen})
+		if s.hasHNSW {
+			cp := make([]any, nCols)
+			copy(cp, row)
+			hnswRows = append(hnswRows, cp)
 		}
-		affected++
 	}
 
-	if err := txn.Commit(); err != nil {
+	for i := range sc.spans {
+		sp := sc.spans[i]
+		sc.rows = append(sc.rows, storage.BatchRow{
+			PKBytes: sc.pkSlab[sp.pkOff : sp.pkOff+sp.pkLen],
+			Payload: sc.plSlab[sp.plOff : sp.plOff+sp.plLen],
+		})
+	}
+
+	prevSeq, newSeq, commitTS, err := s.db.engine.CommitDirectBatch(tbl.ID, sc.rows, true, s.db.clock)
+	if err != nil {
 		return 0, err
 	}
+	executor.GlobalColumnCache.AppendRawBatch(s.db.engine.ID(), tbl, prevSeq, newSeq, commitTS, sc.rows)
+	if s.hasHNSW {
+		for i := range sc.rows {
+			executor.GlobalHNSW.UpsertRow(s.db.engine, tbl.ID, sc.rows[i].PKBytes, hnswRows[i])
+		}
+	}
+	affected := int64(len(sc.rows))
 	planner.GlobalStats.AdjustRowDelta(tbl.ID, affected)
 	return affected, nil
+}
+
+func hasNonHNSWIndexes(tbl *catalog.Table) bool {
+	for i := range tbl.Indexes {
+		if tbl.Indexes[i].Method != "hnsw" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasOnlyHNSWIndex(tbl *catalog.Table) bool {
+	return len(tbl.Indexes) > 0 && !hasNonHNSWIndexes(tbl)
 }
 
 func asInt64Val(v any) (int64, bool) {

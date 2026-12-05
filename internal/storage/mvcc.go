@@ -35,6 +35,16 @@ func (c *Clock) Last() uint64 {
 	return c.lastTS.Load()
 }
 
+// AdvanceTo advances the clock so future Now() calls exceed minTS cleanly.
+func (c *Clock) AdvanceTo(minTS uint64) {
+	for {
+		cur := c.lastTS.Load()
+		if cur >= minTS || c.lastTS.CompareAndSwap(cur, minTS) {
+			return
+		}
+	}
+}
+
 // IsVisible returns true if a record written at writeTS is visible to a reader at readTS.
 func IsVisible(writeTS, readTS uint64) bool {
 	return writeTS <= readTS

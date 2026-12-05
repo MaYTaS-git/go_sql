@@ -10,19 +10,8 @@ import (
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/bloom"
 	"github.com/cockroachdb/pebble/vfs"
-	"gosql/pkg/logger"
 	"gosql/pkg/util"
 )
-
-type pebbleLogger struct{}
-
-func (l *pebbleLogger) Infof(format string, args ...any) {
-	logger.Debug("Pebble: "+format, args...)
-}
-
-func (l *pebbleLogger) Fatalf(format string, args ...any) {
-	logger.Error("Pebble Fatal: "+format, args...)
-}
 
 var nextEngineID atomic.Uint64
 
@@ -31,6 +20,7 @@ type Engine struct {
 	id             uint64
 	db             *pebble.DB
 	cache          *pebble.Cache
+	isMem          bool
 	syncWAL        atomic.Bool
 	groupCommitUs  atomic.Int64
 	stripes        [1024]sync.Mutex
@@ -38,6 +28,9 @@ type Engine struct {
 	tableEpoch     [4096]atomic.Uint32
 	tableCommitSeq [4096]atomic.Uint64
 	tableMaxTS     [4096]atomic.Uint64
+	tableIntentSeq [4096]atomic.Uint64
+	colSavedBits   [64]atomic.Uint64
+	colPersistMu   sync.Mutex
 	rowCache       *shardedRowCache
 	cdc            *CDCLog
 	gcMu           sync.Mutex
@@ -69,7 +62,9 @@ func OpenEngine(dataDir string, cacheSizeMB int, maxOpenFiles int, syncWAL bool)
 		return nil, fmt.Errorf("failed to open pebble db at %s: %w", cleanDir, err)
 	}
 
-	return newEngineInstance(db, cache, cacheSizeMB, syncWAL), nil
+	eng := newEngineInstance(db, cache, cacheSizeMB, syncWAL)
+	eng.restoreColSnapsOnOpen()
+	return eng, nil
 }
 
 // OpenMemEngine initializes a 100% pure in-memory Pebble storage instance without disk dependency.
@@ -84,7 +79,9 @@ func OpenMemEngine(cacheSizeMB int) (*Engine, error) {
 		return nil, fmt.Errorf("failed to open in-memory pebble db: %w", err)
 	}
 
-	return newEngineInstance(db, cache, cacheSizeMB, false), nil
+	eng := newEngineInstance(db, cache, cacheSizeMB, false)
+	eng.isMem = true
+	return eng, nil
 }
 
 func buildPebbleOptions(cache *pebble.Cache, fs vfs.FS, maxOpenFiles int, disableWAL bool) *pebble.Options {
@@ -238,6 +235,7 @@ func (e *Engine) DeleteRange(start, end []byte) error {
 	if len(start) >= 5 && start[0] == 't' {
 		// Bump table epoch so point cache entries for truncated/dropped tables are instantly invalidated
 		tid := uint32(start[1])<<24 | uint32(start[2])<<16 | uint32(start[3])<<8 | uint32(start[4])
+		e.markColSnapDirty(tid)
 		e.tableEpoch[tid&4095].Add(1)
 		e.tableCommitSeq[tid&4095].Add(1)
 	}

@@ -26,12 +26,13 @@ func (p *ParallelScalarAggExecutor) aggParallelMorsels(meta *AggregateExecutor, 
 	slotToOut := p.table.GetSlotToOut()
 	slotNeeded, decodeNone := buildSlotMask(p.table, p.needed)
 
+	skipTS := maxTS > 0 && p.txn.ReadTS >= maxTS
 	var wg sync.WaitGroup
 	wg.Add(len(morsels))
 	for mi, mr := range morsels {
 		go func(id int, lo, hi []byte) {
 			defer wg.Done()
-			partials[id] = p.aggOneMorsel(meta, lo, hi, slotToOut, slotNeeded, decodeNone, cacheOK, &workerCaches[id], &workerRows[id])
+			partials[id] = p.aggOneMorsel(meta, lo, hi, slotToOut, slotNeeded, decodeNone, cacheOK, skipTS, &workerCaches[id], &workerRows[id])
 		}(mi, mr.lo, mr.hi)
 	}
 	wg.Wait()
@@ -46,6 +47,7 @@ func (p *ParallelScalarAggExecutor) aggParallelMorsels(meta *AggregateExecutor, 
 			}
 			if tot > 0 {
 				GlobalColumnCache.PutSnapshot(p.engine.ID(), p.table.ID, seq, maxTS, len(p.table.Columns), p.needed, all, tot)
+				GlobalColumnCache.PersistAsync(p.engine, p.table.ID, seq)
 			}
 		}
 	}
@@ -57,7 +59,7 @@ func (p *ParallelScalarAggExecutor) aggOneMorsel(
 	lo, hi []byte,
 	slotToOut []int,
 	slotNeeded []bool,
-	decodeNone, cacheOK bool,
+	decodeNone, cacheOK, skipTS bool,
 	capOut *[]cachedChunk,
 	capRows *int,
 ) []aggItemState {
@@ -82,9 +84,11 @@ func (p *ParallelScalarAggExecutor) aggOneMorsel(
 		if len(lastPK) > 0 && bytes.Equal(lastPK, pk) {
 			continue
 		}
-		ts, err := storage.ExtractTimestampFromKey(key)
-		if err != nil || !storage.IsVisible(ts, readTS) {
-			continue
+		if !skipTS {
+			ts, err := storage.ExtractTimestampFromKey(key)
+			if err != nil || !storage.IsVisible(ts, readTS) {
+				continue
+			}
 		}
 		lastPK = append(lastPK[:0], pk...)
 		val := iter.Value()

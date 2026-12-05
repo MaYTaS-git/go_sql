@@ -73,25 +73,34 @@ func (e *Engine) scanRowAndCache(tableID uint32, pkBytes []byte, readTS uint64, 
 func (e *Engine) PutCommittedRow(tableID uint32, pkBytes, payload []byte, clock *Clock) error {
 	s := StripeForKey(tableID, pkBytes)
 	e.lockStripe(s)
-	err := e.writeCommittedRowLocked(s, tableID, pkBytes, payload, false, clock)
+	_, _, err := e.writeCommittedRowLocked(s, tableID, pkBytes, payload, false, clock)
 	e.unlockStripe(s)
 	return err
 }
 
 // PutCommittedRowIfAbsent atomically checks primary key non-existence and commits a new row under the stripe lock.
 func (e *Engine) PutCommittedRowIfAbsent(tableID uint32, pkBytes, payload []byte, clock *Clock) error {
+	_, _, _, err := e.PutCommittedRowIfAbsentVer(tableID, pkBytes, payload, clock)
+	return err
+}
+
+// PutCommittedRowIfAbsentVer atomically checks PK non-existence, commits under stripe lock, and returns (prevSeq, newSeq, commitTS, err).
+func (e *Engine) PutCommittedRowIfAbsentVer(tableID uint32, pkBytes, payload []byte, clock *Clock) (uint64, uint64, uint64, error) {
 	s := StripeForKey(tableID, pkBytes)
 	e.lockStripe(s)
 	if found, err := e.ExistsRow(tableID, pkBytes, clock.Last()); err != nil {
 		e.unlockStripe(s)
-		return err
+		return 0, 0, 0, err
 	} else if found {
 		e.unlockStripe(s)
-		return ErrDuplicateKey
+		return 0, 0, 0, ErrDuplicateKey
 	}
-	err := e.writeCommittedRowLocked(s, tableID, pkBytes, payload, false, clock)
+	newSeq, ts, err := e.writeCommittedRowLocked(s, tableID, pkBytes, payload, false, clock)
 	e.unlockStripe(s)
-	return err
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	return newSeq - 1, newSeq, ts, nil
 }
 
 // DeleteCommittedRowIfExists atomically checks primary key existence and commits a tombstone under the stripe lock.
@@ -105,23 +114,25 @@ func (e *Engine) DeleteCommittedRowIfExists(tableID uint32, pkBytes []byte, cloc
 		e.unlockStripe(s)
 		return false, nil
 	}
-	err := e.writeCommittedRowLocked(s, tableID, pkBytes, TombstoneValue, true, clock)
+	_, _, err := e.writeCommittedRowLocked(s, tableID, pkBytes, TombstoneValue, true, clock)
 	e.unlockStripe(s)
 	return err == nil, err
 }
 
-func (e *Engine) writeCommittedRowLocked(s uint32, tableID uint32, pkBytes, val []byte, deleted bool, clock *Clock) error {
+func (e *Engine) writeCommittedRowLocked(s uint32, tableID uint32, pkBytes, val []byte, deleted bool, clock *Clock) (uint64, uint64, error) {
 	e.stripeSeq[s].Add(1)
+	e.markColSnapDirty(tableID)
 	commitTS := clock.Now()
 	var keyBuf [72]byte
 	k := EncodeTableRowKeyInto(keyBuf[:0], tableID, pkBytes, commitTS)
 	err := e.commitSingleKey(k, val)
+	var newSeq uint64
 	if err == nil {
 		epoch := e.tableEpoch[tableID&4095].Load()
 		e.rowCache.Put(tableID, pkBytes, commitTS, epoch, val, deleted, false)
-		e.noteTableWrite(tableID, commitTS)
+		newSeq = e.noteTableWrite(tableID, commitTS)
 		e.recordCDC(tableID, pkBytes, val, deleted, commitTS)
 	}
 	e.stripeSeq[s].Add(1)
-	return err
+	return newSeq, commitTS, err
 }

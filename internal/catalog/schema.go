@@ -29,6 +29,7 @@ type Index struct {
 	Columns   []string `json:"columns"`
 	IsUnique  bool     `json:"is_unique"`
 	IsPrimary bool     `json:"is_primary"`
+	Method    string   `json:"method,omitempty"`
 }
 
 // Table represents a database table schema.

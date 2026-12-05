@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"gosql/internal/catalog"
+	"gosql/internal/sql/executor"
 	"gosql/internal/sql/parser"
 	"gosql/internal/storage"
 )
@@ -26,7 +27,16 @@ func HandleCreateIndex(w io.Writer, stmt *parser.CreateIndexStmt, session *Sessi
 		}
 	}
 
-	idx, err := session.Catalog.CreateIndexReturning(session.Database, stmt.TableName, stmt.IndexName, stmt.Columns, stmt.IsUnique)
+	method := ""
+	if strings.EqualFold(stmt.Using, "hnsw") {
+		method = "hnsw"
+	} else if stmt.Using == "" && len(stmt.Columns) == 1 {
+		if c, _, ok := tbl.GetColumn(stmt.Columns[0]); ok && c.Type == catalog.TypeVector {
+			method = "hnsw"
+		}
+	}
+
+	idx, err := session.Catalog.CreateIndexTypedReturning(session.Database, stmt.TableName, stmt.IndexName, stmt.Columns, stmt.IsUnique, method)
 	if err != nil {
 		code := "42P07"
 		if strings.Contains(err.Error(), "column") {
@@ -43,6 +53,19 @@ func HandleCreateIndex(w io.Writer, stmt *parser.CreateIndexStmt, session *Sessi
 		removeIndexByID(tbl, idx.ID)
 		_ = WriteErrorResponse(w, "ERROR", "XX000", scanErr.Error())
 		return scanErr
+	}
+
+	if method == "hnsw" {
+		_ = tx.Rollback()
+		pks := make([][]byte, len(rows))
+		vals := make([][]any, len(rows))
+		for i := range rows {
+			pks[i] = rows[i].pkBytes
+			vals[i] = rows[i].vals
+		}
+		executor.GlobalHNSW.RegisterAndBuild(session.Engine, tbl, *idx, executor.MetricCosine, pks, vals)
+		_ = session.Catalog.SaveToStorage(session.Engine)
+		return WriteCommandComplete(w, "CREATE INDEX")
 	}
 
 	seen := make(map[string]struct{}, len(rows))
@@ -91,6 +114,9 @@ func HandleDropIndex(w io.Writer, stmt *parser.DropIndexStmt, session *Session) 
 				prefix := storage.EncodeIndexPrefix(tbl.ID, idx.ID, nil)
 				if upper := storage.PrefixUpperBound(prefix); upper != nil {
 					_ = session.Engine.DeleteRange(prefix, upper)
+				}
+				if idx.Method == "hnsw" {
+					executor.GlobalHNSW.DropIndex(session.Engine, tbl.ID, idx.ID)
 				}
 				tbl.Indexes = slices.Delete(tbl.Indexes, i, i+1)
 				session.Catalog.MarkChanged()

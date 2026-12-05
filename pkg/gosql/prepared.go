@@ -8,6 +8,7 @@ import (
 	"gosql/internal/catalog"
 	"gosql/internal/config"
 	"gosql/internal/pgwire"
+	"gosql/internal/sql/executor"
 	"gosql/internal/sql/parser"
 	"gosql/internal/sql/planner"
 	"gosql/internal/storage"
@@ -28,6 +29,7 @@ type Stmt struct {
 	insPos     [32]int
 	insPosLen  int
 	hasPKCol   bool
+	hasHNSW    bool
 	pkColIdx   int
 	pkColType  catalog.DataType
 	slotCount  int
@@ -83,7 +85,7 @@ func (s *Stmt) refreshMetadata() {
 			return
 		}
 		tbl, err := s.db.cat.GetTable("postgres", st.TableName)
-		if err != nil || len(tbl.Indexes) > 0 || len(tbl.Columns) > 32 || len(tbl.PrimaryKey) != 1 {
+		if err != nil || hasNonHNSWIndexes(tbl) || len(tbl.Columns) > 32 || len(tbl.PrimaryKey) != 1 {
 			return
 		}
 		pkIdx := tbl.PKColIndex()
@@ -115,6 +117,7 @@ func (s *Stmt) refreshMetadata() {
 		s.tbl = tbl
 		s.insPosLen = posLen
 		s.hasPKCol = true
+		s.hasHNSW = hasOnlyHNSWIndex(tbl)
 		s.pkColIdx = pkIdx
 		s.pkColType = tbl.Columns[pkIdx].Type
 		s.slotCount = tbl.SlotCount()
@@ -278,8 +281,13 @@ func (s *Stmt) execFastInsertLocked(tbl *catalog.Table, args []any) (int64, bool
 	}
 	var plBuf [256]byte
 	payload := storage.EncodeRowPayloadInto(plBuf[:0], slotVals[:s.slotCount])
-	if err := s.db.engine.PutCommittedRowIfAbsent(tbl.ID, pk, payload, s.db.clock); err != nil {
+	prevSeq, newSeq, commitTS, err := s.db.engine.PutCommittedRowIfAbsentVer(tbl.ID, pk, payload, s.db.clock)
+	if err != nil {
 		return 0, true, err
+	}
+	executor.GlobalColumnCache.AppendRawRow(s.db.engine.ID(), tbl, prevSeq, newSeq, commitTS, payload)
+	if s.hasHNSW {
+		executor.GlobalHNSW.UpsertRow(s.db.engine, tbl.ID, pk, row)
 	}
 	planner.GlobalStats.AdjustRowDelta(tbl.ID, 1)
 	return 1, true, nil

@@ -49,7 +49,7 @@ func (p *ParallelScalarAggExecutor) Init() error {
 	}
 
 	seq, maxTS := p.engine.TableVersion(p.table.ID)
-	if chunks, ok := GlobalColumnCache.GetChunks(p.engine.ID(), p.table.ID, seq, maxTS, p.txn.ReadTS, p.needed); ok && len(chunks) > 0 {
+	if chunks, ok := GlobalColumnCache.GetChunksOrLoad(p.engine, p.table, seq, maxTS, p.txn.ReadTS, p.needed); ok && len(chunks) > 0 {
 		p.outRow = p.aggFromCachedChunks(meta, chunks, workers)
 		return nil
 	}

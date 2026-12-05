@@ -9,6 +9,7 @@ import (
 
 	"github.com/cockroachdb/pebble"
 	"gosql/internal/catalog"
+	"gosql/internal/sql/executor"
 	"gosql/internal/storage"
 )
 
@@ -126,6 +127,9 @@ func encodePKForRowInto(dst []byte, tbl *catalog.Table, vals []any) []byte {
 }
 
 func encodeIndexBytes(tbl *catalog.Table, idx catalog.Index, vals []any) ([]byte, bool) {
+	if idx.Method == "hnsw" {
+		return nil, false
+	}
 	var buf []byte
 	for _, colID := range idx.ColumnIDs {
 		found := false
@@ -249,6 +253,10 @@ func coerceValueForColumn(val any, dt catalog.DataType) any {
 			return string(v)
 		default:
 			return fmt.Sprintf("%v", v)
+		}
+	case catalog.TypeVector:
+		if vec, err := executor.ToVector(val); err == nil {
+			return vec
 		}
 	}
 	return val

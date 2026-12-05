@@ -31,6 +31,9 @@ func ExtractBestIndexPlan(table *catalog.Table, where parser.Expression, hasLimi
 	bestScore := 1e9
 
 	for _, idx := range table.Indexes {
+		if idx.Method == "hnsw" {
+			continue
+		}
 		spec := matchIndexTerms(table, idx, terms)
 		if spec == nil {
 			continue

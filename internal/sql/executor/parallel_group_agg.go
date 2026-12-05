@@ -68,7 +68,7 @@ func (p *ParallelGroupAggExecutor) Init() error {
 	}
 
 	seq, maxTS := p.engine.TableVersion(p.table.ID)
-	if chunks, ok := GlobalColumnCache.GetChunks(p.engine.ID(), p.table.ID, seq, maxTS, p.txn.ReadTS, p.needed); ok && len(chunks) > 0 {
+	if chunks, ok := GlobalColumnCache.GetChunksOrLoad(p.engine, p.table, seq, maxTS, p.txn.ReadTS, p.needed); ok && len(chunks) > 0 {
 		p.rows = p.aggCachedGroups(chunks, workers)
 		return nil
 	}
@@ -171,16 +171,16 @@ func (p *ParallelGroupAggExecutor) aggMorselGroups(prefix, upper []byte, splits 
 	workerCaches := make([][]cachedChunk, len(morsels))
 	workerRows := make([]int, len(morsels))
 
+	skipTS := maxTS > 0 && p.txn.ReadTS >= maxTS
 	var wg sync.WaitGroup
 	wg.Add(len(morsels))
 	for mi, mr := range morsels {
 		go func(id int, lo, hi []byte) {
 			defer wg.Done()
-			partials[id] = p.aggOneGroupMorsel(lo, hi, slotToOut, slotNeeded, decodeNone, cacheOK, &workerCaches[id], &workerRows[id])
+			partials[id] = p.aggOneGroupMorsel(lo, hi, slotToOut, slotNeeded, decodeNone, cacheOK, skipTS, &workerCaches[id], &workerRows[id])
 		}(mi, mr.lo, mr.hi)
 	}
 	wg.Wait()
-
 	if cacheOK && !decodeNone {
 		if seqAfter, _ := p.engine.TableVersion(p.table.ID); seqAfter == seq {
 			var all []cachedChunk
@@ -191,22 +191,21 @@ func (p *ParallelGroupAggExecutor) aggMorselGroups(prefix, upper []byte, splits 
 			}
 			if tot > 0 {
 				GlobalColumnCache.PutSnapshot(p.engine.ID(), p.table.ID, seq, maxTS, len(p.table.Columns), p.needed, all, tot)
+				GlobalColumnCache.PersistAsync(p.engine, p.table.ID, seq)
 			}
 		}
 	}
-
 	merged := partials[0]
 	for i := 1; i < len(partials); i++ {
 		merged.mergeFrom(partials[i])
 	}
 	return merged.materialize(p.having)
 }
-
 func (p *ParallelGroupAggExecutor) aggOneGroupMorsel(
 	lo, hi []byte,
 	slotToOut []int,
 	slotNeeded []bool,
-	decodeNone, cacheOK bool,
+	decodeNone, cacheOK, skipTS bool,
 	capOut *[]cachedChunk,
 	capRows *int,
 ) *fastGroupTable {
@@ -231,9 +230,11 @@ func (p *ParallelGroupAggExecutor) aggOneGroupMorsel(
 		if len(lastPK) > 0 && bytes.Equal(lastPK, pk) {
 			continue
 		}
-		ts, err := storage.ExtractTimestampFromKey(key)
-		if err != nil || !storage.IsVisible(ts, readTS) {
-			continue
+		if !skipTS {
+			ts, err := storage.ExtractTimestampFromKey(key)
+			if err != nil || !storage.IsVisible(ts, readTS) {
+				continue
+			}
 		}
 		lastPK = append(lastPK[:0], pk...)
 		val := iter.Value()

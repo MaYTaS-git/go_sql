@@ -7,7 +7,7 @@ import (
 	"gosql/internal/storage"
 )
 
-func (p *ParallelScanExecutor) runMorselWorker(id int, lo, hi []byte, cacheOK bool, capOut *[]cachedChunk, capRows *int) error {
+func (p *ParallelScanExecutor) runMorselWorker(id int, lo, hi []byte, cacheOK, skipTS bool, capOut *[]cachedChunk, capRows *int) error {
 	_ = id
 	iter, err := p.engine.NewIter(&pebble.IterOptions{LowerBound: lo, UpperBound: hi})
 	if err != nil {
@@ -34,9 +34,11 @@ func (p *ParallelScanExecutor) runMorselWorker(id int, lo, hi []byte, cacheOK bo
 		if len(lastPK) > 0 && bytes.Equal(lastPK, pk) {
 			continue
 		}
-		ts, err := storage.ExtractTimestampFromKey(key)
-		if err != nil || !storage.IsVisible(ts, readTS) {
-			continue
+		if !skipTS {
+			ts, err := storage.ExtractTimestampFromKey(key)
+			if err != nil || !storage.IsVisible(ts, readTS) {
+				continue
+			}
 		}
 		lastPK = append(lastPK[:0], pk...)
 		val := iter.Value()

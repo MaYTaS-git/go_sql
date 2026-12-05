@@ -96,6 +96,7 @@ func (tx *Txn) Commit() error {
 		s := StripeForKey(r.TableID, r.PKBytes)
 		tx.engine.lockStripe(s)
 		tx.engine.stripeSeq[s].Add(1)
+		tx.engine.markColSnapDirty(r.TableID)
 
 		commitTS := tx.clock.Now()
 		tx.CommitTS = commitTS
@@ -168,6 +169,7 @@ func (tx *Txn) Commit() error {
 
 	var keyBuf [72]byte
 	for _, r := range tx.pendingRows {
+		tx.engine.markColSnapDirtyInBatch(r.TableID, batch)
 		k := EncodeTableRowKeyInto(keyBuf[:0], r.TableID, r.PKBytes, commitTS)
 		if r.IsDelete {
 			if err := batch.Set(k, TombstoneValue, nil); err != nil {

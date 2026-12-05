@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"gosql/internal/catalog"
+	"gosql/internal/sql/executor"
 	"gosql/internal/sql/parser"
 	"gosql/internal/sql/planner"
 	"gosql/internal/storage"
@@ -87,9 +88,11 @@ func (db *DB) tryFastExec(stmt parser.Statement, args []any) (int64, bool, error
 	var plStack [256]byte
 	payload := storage.EncodeRowPayloadInto(plStack[:0], slotVals[:slots])
 
-	if err := db.engine.PutCommittedRowIfAbsent(tbl.ID, pk, payload, db.clock); err != nil {
+	prevSeq, newSeq, commitTS, err := db.engine.PutCommittedRowIfAbsentVer(tbl.ID, pk, payload, db.clock)
+	if err != nil {
 		return 0, true, err
 	}
+	executor.GlobalColumnCache.AppendRawRow(db.engine.ID(), tbl, prevSeq, newSeq, commitTS, payload)
 	planner.GlobalStats.AdjustRowDelta(tbl.ID, 1)
 	return 1, true, nil
 }

@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"fmt"
 	"sort"
 
 	"gosql/internal/catalog"
@@ -151,6 +150,10 @@ func (s *SortExecutor) Init() error {
 	s.pos = 0
 	schema := s.child.Schema()
 
+	if handled, err := s.initTypedOrTopK(schema); handled || err != nil {
+		return err
+	}
+
 	type rowWithKeys struct {
 		row  []any
 		keys []any
@@ -228,60 +231,4 @@ func (s *SortExecutor) Close() error {
 		s.chunk = nil
 	}
 	return s.child.Close()
-}
-
-// DistinctExecutor deduplicates output rows while preserving order.
-type DistinctExecutor struct {
-	child    Executor
-	seen     map[string]struct{}
-	outChunk *BatchChunk
-	rowBuf   []any
-}
-
-// NewDistinctExecutor creates a DISTINCT filter operator.
-func NewDistinctExecutor(child Executor) *DistinctExecutor {
-	return &DistinctExecutor{
-		child:  child,
-		rowBuf: make([]any, len(child.Schema())),
-	}
-}
-
-func (d *DistinctExecutor) Init() error {
-	d.seen = make(map[string]struct{})
-	return d.child.Init()
-}
-
-func (d *DistinctExecutor) Schema() []catalog.Column { return d.child.Schema() }
-
-func (d *DistinctExecutor) Next() (*BatchChunk, error) {
-	if d.outChunk == nil {
-		d.outChunk = AllocChunk(d.child.Schema())
-	}
-	for {
-		chunk, err := d.child.Next()
-		if err != nil || chunk == nil {
-			return nil, err
-		}
-		d.outChunk.Reset()
-		for i := 0; i < chunk.Length; i++ {
-			chunk.GetRow(i, d.rowBuf)
-			key := fmt.Sprintf("%#v", d.rowBuf)
-			if _, ok := d.seen[key]; ok {
-				continue
-			}
-			d.seen[key] = struct{}{}
-			d.outChunk.AppendRow(d.rowBuf)
-		}
-		if d.outChunk.Length > 0 {
-			return d.outChunk, nil
-		}
-	}
-}
-
-func (d *DistinctExecutor) Close() error {
-	if d.outChunk != nil {
-		FreeChunk(d.outChunk)
-		d.outChunk = nil
-	}
-	return d.child.Close()
 }

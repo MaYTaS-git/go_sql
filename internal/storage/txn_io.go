@@ -31,7 +31,26 @@ func (tx *Txn) PutRow(tableID uint32, pkBytes []byte, values []any) error {
 		return nil
 	}
 
-	return tx.putRawLocked(tableID, pkBytes, EncodeRowPayload(values), false, true)
+	pl := tx.encodeValuesIntoSlab(values)
+	return tx.putRawLocked(tableID, pkBytes, pl, false, true)
+}
+
+func (tx *Txn) encodeValuesIntoSlab(values []any) []byte {
+	const pageCap = 65536
+	est := len(values)*12 + 4
+	if cap(tx.slabPage)-len(tx.slabPage) < est {
+		if est > 4096 {
+			return EncodeRowPayload(values)
+		}
+		tx.slabPage = make([]byte, 0, pageCap)
+	}
+	start := len(tx.slabPage)
+	grown := EncodeRowPayloadInto(tx.slabPage, values)
+	if cap(grown) == pageCap && cap(tx.slabPage) == pageCap {
+		tx.slabPage = grown
+		return tx.slabPage[start:]
+	}
+	return bytes.Clone(grown[start:])
 }
 
 // PutRawRow buffers a pre-encoded row payload inside the transaction.

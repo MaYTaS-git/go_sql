@@ -104,14 +104,12 @@ func (db *DB) Exec(ctx context.Context, query string, args ...any) (int64, error
 	}
 
 	sess := &pgwire.Session{
-		User:       "postgres",
-		Database:   "postgres",
-		Catalog:    db.cat,
-		Engine:     db.engine,
-		Clock:      db.clock,
-		Config:     config.DefaultConfig(),
-		Statements: make(map[string]*pgwire.PreparedStmt, 4),
-		Portals:    make(map[string]*pgwire.Portal, 2),
+		User:     "postgres",
+		Database: "postgres",
+		Catalog:  db.cat,
+		Engine:   db.engine,
+		Clock:    db.clock,
+		Config:   config.DefaultConfig(),
 	}
 	var discard discardWriter
 	if err := pgwire.ExecuteBoundStmt(&discard, stmt, sess); err != nil {

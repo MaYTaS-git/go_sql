@@ -40,30 +40,12 @@ func (a *AggregateExecutor) accumulateScalarChunk(chunk *BatchChunk, schema []ca
 			st.count += int64(n)
 			continue
 		}
-		if st.argCol >= 0 && !st.distinct && (st.fnName == "SUM" || st.fnName == "AVG" || st.fnName == "COUNT") {
+		if st.argCol >= 0 && !st.distinct && (st.fnName == "SUM" || st.fnName == "AVG" || st.fnName == "COUNT" || st.fnName == "MIN" || st.fnName == "MAX") {
 			cv := &chunk.Columns[st.argCol]
-			if !chunk.HasSel && (cv.Type == catalog.TypeFloat64 || cv.Type == catalog.TypeFloat32) {
-				vals, nulls := cv.Float64s, cv.Nulls
-				for i := range n {
-					if !nulls[i] {
-						st.sum += vals[i]
-						st.count++
-						st.hasSum = true
-					}
-				}
-				continue
-			}
-			if !chunk.HasSel && (cv.Type == catalog.TypeInt64 || cv.Type == catalog.TypeInt32 || cv.Type == catalog.TypeInt16) {
-				vals, nulls := cv.Int64s, cv.Nulls
-				var intSum int64
-				for i := range n {
-					if !nulls[i] {
-						intSum += vals[i]
-						st.count++
-						st.hasSum = true
-					}
-				}
-				st.sum += float64(intSum)
+			if cv.Type == catalog.TypeFloat64 || cv.Type == catalog.TypeFloat32 ||
+				cv.Type == catalog.TypeInt64 || cv.Type == catalog.TypeInt32 || cv.Type == catalog.TypeInt16 ||
+				cv.Type == catalog.TypeString || cv.Type == catalog.TypeJSON || cv.Type == catalog.TypeUUID {
+				accumulateTypedCol(st, cv.Type, cv.Nulls, cv.Int64s, cv.Float64s, cv.Strings, chunk.SelVector[:n], chunk.HasSel, n)
 				continue
 			}
 		}

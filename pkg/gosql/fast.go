@@ -1,6 +1,8 @@
 package gosql
 
 import (
+	"strings"
+
 	"gosql/internal/catalog"
 	"gosql/internal/sql/parser"
 	"gosql/internal/sql/planner"
@@ -93,35 +95,51 @@ func (db *DB) tryFastExec(stmt parser.Statement, args []any) (int64, bool, error
 }
 
 func (db *DB) tryPointQuery(sel *parser.SelectStmt, args []any) (*Rows, bool, error) {
-	if sel.From == "" || sel.FromSubquery != nil || len(sel.Joins) > 0 || len(sel.GroupBy) > 0 || sel.Where == nil {
+	if sel.From == "" || sel.FromSubquery != nil || len(sel.CTEs) > 0 || len(sel.Joins) > 0 ||
+		len(sel.GroupBy) > 0 || sel.Having != nil || len(sel.OrderBy) > 0 || sel.Union != nil ||
+		sHasSelectDisqualifiers(sel) || sel.Where == nil {
 		return nil, false, nil
 	}
 	tbl, err := db.cat.GetTable("postgres", sel.From)
 	if err != nil || len(tbl.Columns) > 32 {
 		return nil, false, nil
 	}
+	return db.execPointQueryTable(tbl, sel.Items, sel.Where, args)
+}
+
+func sHasSelectDisqualifiers(sel *parser.SelectStmt) bool {
+	return sel.Offset != nil || sel.Distinct || (sel.FromSchema != "" && !strings.EqualFold(sel.FromSchema, "public"))
+}
+
+func (db *DB) execPointQueryTable(tbl *catalog.Table, items []parser.SelectItem, where parser.Expression, args []any) (*Rows, bool, error) {
 	var pkStack [64]byte
-	pk := planner.ExtractSinglePKBytesParamsInto(pkStack[:0], tbl, sel.Where, args)
+	pk := planner.ExtractSinglePKBytesParamsInto(pkStack[:0], tbl, where, args)
 	if pk == nil {
 		return nil, false, nil
 	}
-	var rawBuf [256]byte
-	raw, found, err := db.engine.GetRawRowInto(tbl.ID, pk, db.clock.Last(), rawBuf[:0])
+	r := &Rows{rawTable: tbl, rawItems: items}
+	var idxDst []int
+	if len(items) <= len(r.colIdxBuf) {
+		idxDst = r.colIdxBuf[:0]
+	}
+	numCols, colIdx, fastCols, ok := resolveProjIdxInto(tbl, items, idxDst)
+	if !ok {
+		return nil, false, nil
+	}
+	raw, found, err := db.engine.GetRawRowInto(tbl.ID, pk, db.clock.Last(), r.rawBuf[:0])
 	if err != nil {
 		return nil, true, err
 	}
+	r.cols = fastCols
+	r.numCols = numCols
 	if !found {
-		return &Rows{cols: tbl.Columns, singleDone: true}, true, nil
+		r.singleDone = true
+		return r, true, nil
 	}
-	row := make([]any, len(tbl.Columns))
-	if err := storage.DecodeRowSlotsInto(raw, tbl.GetSlotToOut(), row); err != nil {
-		return nil, true, err
-	}
-	outCols, outVals := projectSimpleRow(tbl, sel.Items, row)
-	return &Rows{
-		cols:      outCols,
-		singleRow: outVals,
-	}, true, nil
+	r.rawPayload = raw
+	r.colIdx = colIdx
+	r.hasRaw = true
+	return r, true, nil
 }
 
 var _ = (*catalog.Table)(nil)

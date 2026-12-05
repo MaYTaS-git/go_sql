@@ -17,8 +17,13 @@ func tryFastInsert(w io.Writer, stmt *parser.InsertStmt, tbl *catalog.Table, ses
 }
 
 func tryFastInsertParams(w io.Writer, stmt *parser.InsertStmt, tbl *catalog.Table, params []any, formats []int16, sendDesc bool, session *Session) (bool, error) {
-	if stmt.OnConflict != nil || session.InTxn ||
-		len(stmt.Values) != 1 || len(tbl.Indexes) > 0 || len(tbl.Columns) > 32 {
+	if stmt.OnConflict != nil || len(tbl.Indexes) > 0 || len(tbl.Columns) > 32 {
+		return false, nil
+	}
+	if (session.InTxn || len(stmt.Values) > 1) && len(stmt.Returning) == 0 {
+		return tryFastBatchInsertParams(w, stmt, tbl, params, session)
+	}
+	if session.InTxn || len(stmt.Values) != 1 {
 		return false, nil
 	}
 
@@ -253,6 +258,15 @@ func evalFastParamExpr(expr parser.Expression, cols []catalog.Column, row []any,
 			return params[e.Index-1], true, nil
 		}
 		return nil, false, nil
+	case *parser.BinaryOpExpr:
+		if v, okArith, err := evalFastArithUpdate(expr, cols, row, params); okArith {
+			return v, true, err
+		}
+		if len(params) > 0 && exprHasParam(expr) {
+			return nil, false, nil
+		}
+		v, err := executor.EvalRow(expr, cols, row)
+		return v, true, err
 	default:
 		if len(params) > 0 && exprHasParam(expr) {
 			return nil, false, nil

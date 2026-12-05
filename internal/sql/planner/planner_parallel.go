@@ -98,6 +98,33 @@ func tryBuildParallelScalarAgg(tbl *catalog.Table, stmt *parser.SelectStmt, wher
 	return executor.NewParallelScalarAggExecutor(tbl, txn, engine, stmt.Items, vp, needed), true
 }
 
+func tryBuildParallelGroupAgg(tbl *catalog.Table, stmt *parser.SelectStmt, where parser.Expression, txn *storage.Txn, engine *storage.Engine) (executor.Executor, bool) {
+	if tbl == nil || engine == nil || txn == nil || txn.HasPendingWrites() {
+		return nil, false
+	}
+	if len(stmt.GroupBy) != 1 || len(stmt.Joins) > 0 || stmt.FromSubquery != nil || stmt.Distinct {
+		return nil, false
+	}
+	if stmt.FromSchema != "" && !strings.EqualFold(stmt.FromSchema, "public") {
+		return nil, false
+	}
+	var vp executor.VectorPredicate
+	if where != nil {
+		vp = executor.CompileVectorPredicate(where, tbl.Columns)
+		if vp == nil {
+			return nil, false
+		}
+	}
+	needed, allCols := computeNeededCols(tbl, stmt)
+	if !allCols && where != nil {
+		markExprCols(where, tbl, needed, &allCols)
+	}
+	if allCols {
+		needed = nil
+	}
+	return executor.NewParallelGroupAggExecutor(tbl, txn, engine, stmt.GroupBy, stmt.Items, stmt.Having, vp, needed)
+}
+
 func buildBaseScanOrParallel(tbl *catalog.Table, stmt *parser.SelectStmt, where parser.Expression, hasAgg bool, txn *storage.Txn, engine *storage.Engine) (executor.Executor, bool) {
 	if tbl == nil || engine == nil || txn == nil || len(stmt.Joins) > 0 || stmt.FromSubquery != nil || hasAgg || stmt.Distinct {
 		return nil, false

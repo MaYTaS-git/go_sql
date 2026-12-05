@@ -18,6 +18,7 @@ type ProjectionExecutor struct {
 	outRow       []any
 	passthrough  bool
 	simpleColMap []int // when every item is a direct column ref, maps outCol -> childCol
+	projKernels  []projKernel
 }
 
 // NewProjectionExecutor creates a new projection operator.
@@ -80,6 +81,10 @@ func NewProjectionExecutor(child Executor, items []parser.SelectItem) *Projectio
 	if !allSimple || len(colMap) != len(outSchema) {
 		colMap = nil
 	}
+	var kernels []projKernel
+	if !isPassThrough && colMap == nil {
+		kernels = compileProjKernels(items, childSchema, outSchema)
+	}
 
 	return &ProjectionExecutor{
 		child:        child,
@@ -89,11 +94,16 @@ func NewProjectionExecutor(child Executor, items []parser.SelectItem) *Projectio
 		outRow:       make([]any, len(outSchema)),
 		passthrough:  isPassThrough,
 		simpleColMap: colMap,
+		projKernels:  kernels,
 	}
 }
 
 func inferExprType(expr parser.Expression, schema []catalog.Column) catalog.DataType {
 	switch e := expr.(type) {
+	case *parser.ColumnRefExpr:
+		if ci := resolveColumnIndex(schema, e.Table, e.Name); ci >= 0 {
+			return schema[ci].Type
+		}
 	case *parser.LiteralExpr:
 		switch e.Value.(type) {
 		case int64, int:
@@ -104,6 +114,22 @@ func inferExprType(expr parser.Expression, schema []catalog.Column) catalog.Data
 			return catalog.TypeBool
 		case string:
 			return catalog.TypeString
+		}
+	case *parser.BinaryOpExpr:
+		switch e.Op {
+		case "<=>", "<->", "<#>", "/":
+			return catalog.TypeFloat64
+		case "||":
+			return catalog.TypeString
+		case "+", "-", "*":
+			lt := inferExprType(e.Left, schema)
+			rt := inferExprType(e.Right, schema)
+			if isFloatType(lt) || isFloatType(rt) {
+				return catalog.TypeFloat64
+			}
+			if isIntType(lt) && isIntType(rt) {
+				return catalog.TypeInt64
+			}
 		}
 	case *parser.FuncCallExpr:
 		switch strings.ToUpper(e.Name) {
@@ -153,6 +179,14 @@ func (p *ProjectionExecutor) Next() (*BatchChunk, error) {
 		copyProjectedColumns(inChunk, p.outChunk, p.simpleColMap)
 		return p.outChunk, nil
 	}
+	if p.projKernels != nil {
+		for outIdx, k := range p.projKernels {
+			k.evalProj(inChunk, &p.outChunk.Columns[outIdx])
+		}
+		p.outChunk.Length = inChunk.Length
+		p.outChunk.RawLen = inChunk.Length
+		return p.outChunk, nil
+	}
 
 	childSchema := p.child.Schema()
 	for i := 0; i < inChunk.Length; i++ {
@@ -166,38 +200,7 @@ func (p *ProjectionExecutor) Next() (*BatchChunk, error) {
 func copyProjectedColumns(in, out *BatchChunk, colMap []int) {
 	n := in.Length
 	for outIdx, inIdx := range colMap {
-		src := &in.Columns[inIdx]
-		dst := &out.Columns[outIdx]
-		for rowIdx := range n {
-			actual := rowIdx
-			if in.HasSel {
-				actual = int(in.SelVector[rowIdx])
-			}
-			dst.Nulls[rowIdx] = src.Nulls[actual]
-			if !src.Nulls[actual] {
-				switch dst.Type {
-				case catalog.TypeBool:
-					dst.Bools[rowIdx] = src.Bools[actual]
-				case catalog.TypeInt16, catalog.TypeInt32, catalog.TypeInt64, catalog.TypeTimestamp:
-					dst.Int64s[rowIdx] = src.Int64s[actual]
-				case catalog.TypeFloat32, catalog.TypeFloat64:
-					dst.Float64s[rowIdx] = src.Float64s[actual]
-				case catalog.TypeString, catalog.TypeJSON, catalog.TypeUUID, catalog.TypeNumeric:
-					dst.Strings[rowIdx] = src.Strings[actual]
-				case catalog.TypeBytes:
-					dst.Bytes[rowIdx] = src.Bytes[actual]
-				case catalog.TypeVector:
-					dst.Vectors[rowIdx] = src.Vectors[actual]
-				default:
-					dst.Int64s[rowIdx] = src.Int64s[actual]
-					dst.Float64s[rowIdx] = src.Float64s[actual]
-					dst.Strings[rowIdx] = src.Strings[actual]
-					dst.Bools[rowIdx] = src.Bools[actual]
-					dst.Bytes[rowIdx] = src.Bytes[actual]
-					dst.Vectors[rowIdx] = src.Vectors[actual]
-				}
-			}
-		}
+		copyColumnSlice(&in.Columns[inIdx], &out.Columns[outIdx], in)
 	}
 	out.Length = n
 	out.RawLen = n

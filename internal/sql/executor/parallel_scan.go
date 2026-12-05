@@ -3,6 +3,7 @@ package executor
 import (
 	"runtime"
 	"sync"
+	"sync/atomic"
 
 	"gosql/internal/catalog"
 	"gosql/internal/storage"
@@ -25,6 +26,7 @@ type ParallelScanExecutor struct {
 	cacheChunk  *BatchChunk
 	outCh       chan *BatchChunk
 	stopCh      chan struct{}
+	stopped     atomic.Bool
 	lastOut     *BatchChunk
 	wg          sync.WaitGroup
 	useChannel  bool
@@ -75,6 +77,7 @@ func (p *ParallelScanExecutor) PushFilter(pred VectorPredicate) {
 func (p *ParallelScanExecutor) Init() error {
 	p.cleanupState()
 	p.stopCh = make(chan struct{})
+	p.stopped.Store(false)
 	p.useChannel = false
 	p.useCache = false
 	p.cachedPos = 0
@@ -84,7 +87,7 @@ func (p *ParallelScanExecutor) Init() error {
 	}
 
 	seq, maxTS := p.engine.TableVersion(p.table.ID)
-	if chunks, ok := GlobalColumnCache.GetChunks(p.table.ID, seq, maxTS, p.txn.ReadTS, p.neededCols); ok {
+	if chunks, ok := GlobalColumnCache.GetChunks(p.engine.ID(), p.table.ID, seq, maxTS, p.txn.ReadTS, p.neededCols); ok {
 		p.cached = chunks
 		p.useCache = true
 		return nil
@@ -158,7 +161,7 @@ func (p *ParallelScanExecutor) Init() error {
 			total += workerRows[i]
 		}
 		if total > 0 {
-			GlobalColumnCache.PutSnapshot(p.table.ID, seq, maxTS, len(p.table.Columns), p.neededCols, all, total)
+			GlobalColumnCache.PutSnapshot(p.engine.ID(), p.table.ID, seq, maxTS, len(p.table.Columns), p.neededCols, all, total)
 		}
 	}()
 	return nil
@@ -187,10 +190,19 @@ func (p *ParallelScanExecutor) Next() (*BatchChunk, error) {
 	}
 	if p.useCache {
 		if p.cacheChunk == nil {
-			p.cacheChunk = AllocChunk(p.table.Columns)
+			cols := p.table.Columns
+			c := &BatchChunk{
+				Capacity:  DefaultBatchSize,
+				Columns:   make([]ColumnVector, len(cols)),
+				SelVector: make([]uint16, DefaultBatchSize),
+			}
+			for i, col := range cols {
+				c.Columns[i].Type = col.Type
+			}
+			p.cacheChunk = c
 		}
 		for p.cachedPos < len(p.cached) {
-			copyCachedChunkInto(p.cached[p.cachedPos], p.neededCols, p.cacheChunk)
+			borrowCachedChunkInto(p.cached[p.cachedPos], p.neededCols, p.cacheChunk)
 			p.cachedPos++
 			if p.filter != nil {
 				n := p.filter.EvalVector(p.cacheChunk, p.cacheChunk.SelVector[:])
@@ -218,7 +230,7 @@ func (p *ParallelScanExecutor) Next() (*BatchChunk, error) {
 			if err == nil && chunk == nil && len(p.cacheRecord) > 0 {
 				seqAfter, _ := p.engine.TableVersion(p.table.ID)
 				if seqAfter == p.cacheSeq {
-					GlobalColumnCache.PutSnapshot(p.table.ID, p.cacheSeq, p.cacheMaxTS, len(p.table.Columns), p.neededCols, p.cacheRecord, p.cacheRows)
+					GlobalColumnCache.PutSnapshot(p.engine.ID(), p.table.ID, p.cacheSeq, p.cacheMaxTS, len(p.table.Columns), p.neededCols, p.cacheRecord, p.cacheRows)
 				}
 				p.cacheRecord = nil
 			}
@@ -241,6 +253,7 @@ func (p *ParallelScanExecutor) Next() (*BatchChunk, error) {
 }
 
 func (p *ParallelScanExecutor) cleanupState() {
+	p.stopped.Store(true)
 	if p.stopCh != nil {
 		select {
 		case <-p.stopCh:
@@ -271,9 +284,6 @@ func (p *ParallelScanExecutor) Close() error {
 	}
 	p.closed = true
 	p.cleanupState()
-	if p.cacheChunk != nil {
-		FreeChunk(p.cacheChunk)
-		p.cacheChunk = nil
-	}
+	p.cacheChunk = nil
 	return nil
 }

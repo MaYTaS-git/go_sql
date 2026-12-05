@@ -24,8 +24,11 @@ func (l *pebbleLogger) Fatalf(format string, args ...any) {
 	logger.Error("Pebble Fatal: "+format, args...)
 }
 
+var nextEngineID atomic.Uint64
+
 // Engine wraps the Pebble LSM storage engine.
 type Engine struct {
+	id             uint64
 	db             *pebble.DB
 	cache          *pebble.Cache
 	syncWAL        atomic.Bool
@@ -41,6 +44,7 @@ type Engine struct {
 	gcActive       bool
 	gcLastBatch    int
 	gcPending      []*gcRequest
+	gcFlushBuf     []*gcRequest
 	mu             sync.RWMutex
 	closed         bool
 }
@@ -57,22 +61,7 @@ func OpenEngine(dataDir string, cacheSizeMB int, maxOpenFiles int, syncWAL bool)
 	}
 
 	cache := pebble.NewCache(int64(cacheSizeMB) * 1024 * 1024)
-	opts := &pebble.Options{
-		Cache:                       cache,
-		MaxOpenFiles:                maxOpenFiles,
-		MemTableSize:                64 << 20, // 64MB memtables for high write throughput
-		MemTableStopWritesThreshold: 8,
-		L0CompactionFileThreshold:   4,
-		L0StopWritesThreshold:       12,
-		Logger:                      &pebbleLogger{},
-	}
-	opts.EnsureDefaults()
-
-	// Apply 10-bit Bloom Filters across LSM levels to accelerate point reads
-	for i := range opts.Levels {
-		opts.Levels[i].FilterPolicy = bloom.FilterPolicy(10)
-		opts.Levels[i].BlockSize = 32 << 10 // 32 KB blocks
-	}
+	opts := buildPebbleOptions(cache, nil, maxOpenFiles, false)
 
 	db, err := pebble.Open(cleanDir, opts)
 	if err != nil {
@@ -80,38 +69,14 @@ func OpenEngine(dataDir string, cacheSizeMB int, maxOpenFiles int, syncWAL bool)
 		return nil, fmt.Errorf("failed to open pebble db at %s: %w", cleanDir, err)
 	}
 
-	rcSlots := 4096
-	if cacheSizeMB >= 256 {
-		rcSlots = 65536
-	}
-	eng := &Engine{
-		db:       db,
-		cache:    cache,
-		rowCache: newShardedRowCache(rcSlots, cacheSizeMB),
-	}
-	eng.syncWAL.Store(syncWAL)
-	return eng, nil
+	return newEngineInstance(db, cache, cacheSizeMB, syncWAL), nil
 }
 
 // OpenMemEngine initializes a 100% pure in-memory Pebble storage instance without disk dependency.
 func OpenMemEngine(cacheSizeMB int) (*Engine, error) {
 	memFS := vfs.NewMem()
 	cache := pebble.NewCache(int64(cacheSizeMB) * 1024 * 1024)
-	opts := &pebble.Options{
-		FS:                          memFS,
-		Cache:                       cache,
-		MemTableSize:                64 << 20,
-		MemTableStopWritesThreshold: 8,
-		L0CompactionFileThreshold:   4,
-		L0StopWritesThreshold:       12,
-		Logger:                      &pebbleLogger{},
-	}
-	opts.EnsureDefaults()
-
-	for i := range opts.Levels {
-		opts.Levels[i].FilterPolicy = bloom.FilterPolicy(10)
-		opts.Levels[i].BlockSize = 32 << 10
-	}
+	opts := buildPebbleOptions(cache, memFS, 500, true)
 
 	db, err := pebble.Open("", opts)
 	if err != nil {
@@ -119,17 +84,60 @@ func OpenMemEngine(cacheSizeMB int) (*Engine, error) {
 		return nil, fmt.Errorf("failed to open in-memory pebble db: %w", err)
 	}
 
-	rcSlots := 4096
-	if cacheSizeMB >= 256 {
+	return newEngineInstance(db, cache, cacheSizeMB, false), nil
+}
+
+func buildPebbleOptions(cache *pebble.Cache, fs vfs.FS, maxOpenFiles int, disableWAL bool) *pebble.Options {
+	opts := &pebble.Options{
+		FS:                          fs,
+		Cache:                       cache,
+		MaxOpenFiles:                maxOpenFiles,
+		MemTableSize:                64 << 20, // 64MB memtables for high write throughput
+		MemTableStopWritesThreshold: 8,
+		L0CompactionFileThreshold:   4,
+		L0StopWritesThreshold:       12,
+		DisableWAL:                  disableWAL,
+		MaxConcurrentCompactions:    func() int { return 4 },
+		Logger:                      &pebbleLogger{},
+	}
+	opts.EnsureDefaults()
+
+	// Apply 10-bit Bloom Filters across LSM levels and skip compression on hot L0/L1 levels.
+	for i := range opts.Levels {
+		opts.Levels[i].FilterPolicy = bloom.FilterPolicy(10)
+		opts.Levels[i].BlockSize = 32 << 10
+		if i <= 1 {
+			opts.Levels[i].Compression = pebble.NoCompression
+		}
+	}
+	return opts
+}
+
+func newEngineInstance(db *pebble.DB, cache *pebble.Cache, cacheSizeMB int, syncWAL bool) *Engine {
+	rcSlots := 16384
+	switch {
+	case cacheSizeMB >= 1024:
+		rcSlots = 1048576
+	case cacheSizeMB >= 512:
+		rcSlots = 524288
+	case cacheSizeMB >= 256:
+		rcSlots = 262144
+	case cacheSizeMB > 64:
 		rcSlots = 65536
 	}
 	eng := &Engine{
+		id:       nextEngineID.Add(1),
 		db:       db,
 		cache:    cache,
 		rowCache: newShardedRowCache(rcSlots, cacheSizeMB),
 	}
-	eng.syncWAL.Store(false)
-	return eng, nil
+	eng.syncWAL.Store(syncWAL)
+	return eng
+}
+
+// ID returns a process-unique monotonic identifier for this Engine instance.
+func (e *Engine) ID() uint64 {
+	return e.id
 }
 
 // SetSyncWAL updates synchronous WAL flushing mode at runtime.

@@ -13,19 +13,25 @@ const DefaultBatchSize = 1024
 
 // ColumnVector represents a contiguous column of typed data.
 type ColumnVector struct {
-	Type     catalog.DataType
-	Nulls    []bool
-	Int64s   []int64
-	Float64s []float64
-	Strings  []string
-	StrArena []byte
-	Bytes    [][]byte
-	Bools    []bool
-	Vectors  [][]float64
+	Type        catalog.DataType
+	Borrowed    bool
+	Nulls       []bool
+	Int64s      []int64
+	Float64s    []float64
+	Strings     []string
+	StrArena    []byte
+	Bytes       [][]byte
+	BytesArena  []byte
+	Bools       []bool
+	Vectors     [][]float64
+	VectorArena []float64
 }
 
 // EnsureCapacity allocates internal slices if needed.
 func (cv *ColumnVector) EnsureCapacity(cap int) {
+	if cv.Borrowed {
+		cv.clearBorrowed()
+	}
 	if len(cv.Nulls) < cap {
 		cv.Nulls = make([]bool, cap)
 		cv.Int64s = make([]int64, cap)
@@ -37,8 +43,17 @@ func (cv *ColumnVector) EnsureCapacity(cap int) {
 	}
 }
 
+func (cv *ColumnVector) clearBorrowed() {
+	cv.Borrowed, cv.Nulls, cv.Int64s, cv.Float64s = false, nil, nil, nil
+	cv.Strings, cv.Bools, cv.Bytes, cv.Vectors = nil, nil, nil, nil
+}
+
 // ResetN clears up to n rows in the column vector without touching unused tail slots.
 func (cv *ColumnVector) ResetN(n int) {
+	if cv.Borrowed {
+		cv.clearBorrowed()
+		return
+	}
 	if n <= 0 {
 		return
 	}
@@ -58,24 +73,37 @@ func (cv *ColumnVector) ResetN(n int) {
 		cv.StrArena = cv.StrArena[:0]
 	case catalog.TypeBytes:
 		clear(cv.Bytes[:n])
+		cv.BytesArena = cv.BytesArena[:0]
 	case catalog.TypeVector:
 		clear(cv.Vectors[:n])
+		cv.VectorArena = cv.VectorArena[:0]
 	default:
 		clear(cv.Int64s[:n])
 		clear(cv.Float64s[:n])
 		clear(cv.Strings[:n])
 		cv.StrArena = cv.StrArena[:0]
 		clear(cv.Bytes[:n])
+		cv.BytesArena = cv.BytesArena[:0]
 		clear(cv.Bools[:n])
 		clear(cv.Vectors[:n])
+		cv.VectorArena = cv.VectorArena[:0]
 	}
 }
 
-// CloneRowStrings replaces chunk-arena-backed strings in row with independent heap strings.
+// CloneRowStrings replaces chunk-arena-backed strings, bytes, and vectors in row with independent heap copies.
 func CloneRowStrings(row []any) {
 	for i, v := range row {
-		if s, ok := v.(string); ok {
-			row[i] = strings.Clone(s)
+		switch val := v.(type) {
+		case string:
+			row[i] = strings.Clone(val)
+		case []byte:
+			cp := make([]byte, len(val))
+			copy(cp, val)
+			row[i] = cp
+		case []float64:
+			cp := make([]float64, len(val))
+			copy(cp, val)
+			row[i] = cp
 		}
 	}
 }
@@ -259,9 +287,8 @@ func AllocChunk(cols []catalog.Column) *BatchChunk {
 
 // FreeChunk returns a BatchChunk to the memory pool.
 func FreeChunk(chunk *BatchChunk) {
-	if chunk == nil {
-		return
+	if chunk != nil {
+		chunk.Reset()
+		chunkPool.Put(chunk)
 	}
-	chunk.Reset()
-	chunkPool.Put(chunk)
 }

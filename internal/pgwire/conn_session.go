@@ -2,7 +2,9 @@ package pgwire
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"io"
 
 	"gosql/internal/catalog"
 	"gosql/internal/config"
@@ -71,6 +73,55 @@ type Session struct {
 	FlushFn          func() error
 	Ctx              context.Context
 	Cancel           context.CancelFunc
+	rowDescSlots     [4]rowDescEntry
+	rowDescNext      int
+}
+
+type rowDescEntry struct {
+	tableID uint32
+	epoch   uint64
+	frame   []byte
+}
+
+func allZeroFormats(formats []int16) bool {
+	for _, f := range formats {
+		if f != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// WritePointRowDesc writes a RowDescription frame using precompiled/session-cached bytes when text-formatted.
+func (s *Session) WritePointRowDesc(w io.Writer, tbl *catalog.Table, outCols []catalog.Column, colIdx []int, formats []int16, prep *PreparedStmt) error {
+	epoch := uint64(0)
+	if s.Catalog != nil {
+		epoch = s.Catalog.Epoch()
+	}
+	if allZeroFormats(formats) {
+		if prep != nil && len(prep.FastRowDesc) > 0 && prep.FastEpoch == epoch {
+			_, err := w.Write(prep.FastRowDesc)
+			return err
+		}
+		if tbl != nil && colIdx == nil && len(outCols) == len(tbl.Columns) {
+			for i := range s.rowDescSlots {
+				e := &s.rowDescSlots[i]
+				if e.tableID == tbl.ID && e.epoch == epoch && len(e.frame) > 0 {
+					_, err := w.Write(e.frame)
+					return err
+				}
+			}
+			var buf bytes.Buffer
+			if err := WriteRowDescriptionFormats(&buf, outCols, nil); err == nil {
+				frame := buf.Bytes()
+				s.rowDescSlots[s.rowDescNext&3] = rowDescEntry{tableID: tbl.ID, epoch: epoch, frame: frame}
+				s.rowDescNext++
+				_, err = w.Write(frame)
+				return err
+			}
+		}
+	}
+	return WriteRowDescriptionFormats(w, outCols, formats)
 }
 
 // GetOrStartTxn returns the active transaction or creates an implicit transaction.

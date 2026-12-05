@@ -71,6 +71,7 @@ func (p *Planner) buildSelectPlan(stmt *parser.SelectStmt, dbName string, txn *s
 	var baseTable *catalog.Table
 	var err error
 	usedFastPointOrIndex := false
+	aggHandled := false
 	whereExpr := p.decorrelateWhere(stmt.Where, dbName, txn)
 	hasLimit := stmt.Limit != nil || stmt.Offset != nil
 
@@ -104,6 +105,11 @@ func (p *Planner) buildSelectPlan(stmt *parser.SelectStmt, dbName string, txn *s
 			if current == nil && hasAgg {
 				if aggExec, ok := tryBuildParallelScalarAgg(tbl, stmt, whereExpr, txn, p.engine); ok {
 					return applyUnionIfAny(p, applyLimitOffset(aggExec, stmt), stmt, dbName, txn)
+				}
+				if grpExec, ok := tryBuildParallelGroupAgg(tbl, stmt, whereExpr, txn, p.engine); ok {
+					current = grpExec
+					usedFastPointOrIndex = true
+					aggHandled = true
 				}
 			}
 			if current == nil {
@@ -158,10 +164,12 @@ func (p *Planner) buildSelectPlan(stmt *parser.SelectStmt, dbName string, txn *s
 		current = executor.NewFilterExecutor(current, whereExpr)
 	}
 
-	if hasAgg {
-		current = executor.NewAggregateExecutorWithHaving(current, stmt.GroupBy, stmt.Items, stmt.Having)
-	} else {
-		current = executor.NewProjectionExecutor(current, stmt.Items)
+	if !aggHandled {
+		if hasAgg {
+			current = executor.NewAggregateExecutorWithHaving(current, stmt.GroupBy, stmt.Items, stmt.Having)
+		} else {
+			current = executor.NewProjectionExecutor(current, stmt.Items)
+		}
 	}
 
 	if stmt.Distinct {

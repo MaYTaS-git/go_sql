@@ -2,16 +2,27 @@ package storage
 
 import (
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/pebble"
 )
 
 type gcRequest struct {
-	key   []byte
-	val   []byte
-	batch *pebble.Batch
-	done  chan error
+	key    []byte
+	val    []byte
+	keyBuf [80]byte
+	valBuf [256]byte
+	batch  *pebble.Batch
+	done   chan error
+}
+
+var gcReqPool = sync.Pool{
+	New: func() any {
+		return &gcRequest{
+			done: make(chan error, 1),
+		}
+	},
 }
 
 // SetGroupCommitUs updates the WAL group commit coalescing window in microseconds.
@@ -50,13 +61,16 @@ func (e *Engine) commitSingleKey(key, val []byte) error {
 	if !e.syncWAL.Load() || e.groupCommitUs.Load() <= 0 {
 		return e.Set(key, val)
 	}
-	req := &gcRequest{
-		key:  append([]byte(nil), key...),
-		val:  append([]byte(nil), val...),
-		done: make(chan error, 1),
-	}
+	req := gcReqPool.Get().(*gcRequest)
+	req.batch = nil
+	req.key = append(req.keyBuf[:0], key...)
+	req.val = append(req.valBuf[:0], val...)
 	e.enqueueGroupCommit(req)
-	return <-req.done
+	err := <-req.done
+	req.key = nil
+	req.val = nil
+	gcReqPool.Put(req)
+	return err
 }
 
 // ApplyBatch commits a write batch to storage atomically, coalescing WAL syncs when enabled.
@@ -77,12 +91,15 @@ func (e *Engine) ApplyBatch(b *pebble.Batch) error {
 		}
 		return b.Commit(pebble.Sync)
 	}
-	req := &gcRequest{
-		batch: b,
-		done:  make(chan error, 1),
-	}
+	req := gcReqPool.Get().(*gcRequest)
+	req.batch = b
+	req.key = nil
+	req.val = nil
 	e.enqueueGroupCommit(req)
-	return <-req.done
+	err := <-req.done
+	req.batch = nil
+	gcReqPool.Put(req)
+	return err
 }
 
 func (e *Engine) enqueueGroupCommit(req *gcRequest) {
@@ -113,13 +130,13 @@ func (e *Engine) enqueueGroupCommit(req *gcRequest) {
 
 		e.gcMu.Lock()
 		reqs := e.gcPending
-		e.gcPending = nil
 		if len(reqs) == 0 {
 			e.gcLastBatch = 0
 			e.gcActive = false
 			e.gcMu.Unlock()
 			return
 		}
+		e.gcPending = e.gcFlushBuf[:0]
 		e.gcLastBatch = len(reqs)
 		e.gcMu.Unlock()
 
@@ -127,6 +144,10 @@ func (e *Engine) enqueueGroupCommit(req *gcRequest) {
 		for _, r := range reqs {
 			r.done <- err
 		}
+		clear(reqs)
+		e.gcMu.Lock()
+		e.gcFlushBuf = reqs
+		e.gcMu.Unlock()
 	}
 }
 

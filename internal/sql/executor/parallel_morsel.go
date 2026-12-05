@@ -19,12 +19,12 @@ func (p *ParallelScanExecutor) runMorselWorker(id int, lo, hi []byte, cacheOK bo
 	readTS := p.txn.ReadTS
 	chunk := AllocChunk(p.table.Columns)
 
+	rowOps := 0
 	for iter.First(); iter.Valid(); iter.Next() {
-		select {
-		case <-p.stopCh:
+		rowOps++
+		if rowOps&255 == 0 && p.stopped.Load() {
 			FreeChunk(chunk)
 			return nil
-		default:
 		}
 		key := iter.Key()
 		if len(key) < 14 {

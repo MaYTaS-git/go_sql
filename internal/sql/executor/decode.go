@@ -120,9 +120,16 @@ func decodePayloadMasked(data []byte, slotToOut []int, slotNeeded []bool, decode
 			if outIdx >= 0 {
 				cv := &chunk.Columns[outIdx]
 				cv.Nulls[rowIdx] = false
-				b := make([]byte, n)
-				copy(b, data[pos:pos+n])
-				cv.Bytes[rowIdx] = b
+				if n == 0 {
+					cv.Bytes[rowIdx] = nil
+				} else {
+					if cap(cv.BytesArena) == 0 {
+						cv.BytesArena = make([]byte, 0, DefaultBatchSize*24)
+					}
+					start := len(cv.BytesArena)
+					cv.BytesArena = append(cv.BytesArena, data[pos:pos+n]...)
+					cv.Bytes[rowIdx] = cv.BytesArena[start : start+n : start+n]
+				}
 			}
 			pos += n
 		case storage.TagVector:
@@ -135,13 +142,27 @@ func decodePayloadMasked(data []byte, slotToOut []int, slotNeeded []bool, decode
 				return
 			}
 			if outIdx >= 0 {
-				vec := make([]float64, dim)
-				for d := range dim {
-					vec[d] = math.Float64frombits(binary.BigEndian.Uint64(data[pos+d*8 : pos+d*8+8]))
-				}
 				cv := &chunk.Columns[outIdx]
 				cv.Nulls[rowIdx] = false
-				cv.Vectors[rowIdx] = vec
+				if dim == 0 {
+					cv.Vectors[rowIdx] = []float64{}
+				} else {
+					if cap(cv.VectorArena) == 0 {
+						cv.VectorArena = make([]float64, 0, DefaultBatchSize*dim)
+					}
+					start := len(cv.VectorArena)
+					if cap(cv.VectorArena)-start < dim {
+						grown := make([]float64, start, max(cap(cv.VectorArena)*2, start+dim))
+						copy(grown, cv.VectorArena)
+						cv.VectorArena = grown
+					}
+					cv.VectorArena = cv.VectorArena[:start+dim]
+					dstVec := cv.VectorArena[start : start+dim : start+dim]
+					for d := range dim {
+						dstVec[d] = math.Float64frombits(binary.BigEndian.Uint64(data[pos+d*8 : pos+d*8+8]))
+					}
+					cv.Vectors[rowIdx] = dstVec
+				}
 			}
 			pos += dim * 8
 		default:

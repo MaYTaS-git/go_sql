@@ -44,7 +44,7 @@ func (f *FilterExecutor) Next() (*BatchChunk, error) {
 			return nil, err
 		}
 
-		if f.predicate == nil {
+		if f.predicate == nil && f.vectorKernel == nil {
 			return chunk, nil
 		}
 

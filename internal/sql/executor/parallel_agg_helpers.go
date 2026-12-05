@@ -45,7 +45,7 @@ func (p *ParallelScalarAggExecutor) aggParallelMorsels(meta *AggregateExecutor, 
 				tot += workerRows[i]
 			}
 			if tot > 0 {
-				GlobalColumnCache.PutSnapshot(p.table.ID, seq, maxTS, len(p.table.Columns), p.needed, all, tot)
+				GlobalColumnCache.PutSnapshot(p.engine.ID(), p.table.ID, seq, maxTS, len(p.table.Columns), p.needed, all, tot)
 			}
 		}
 	}
@@ -146,7 +146,7 @@ func canFastDirectCachedAgg(states []aggItemState) bool {
 		if st.fnName == "" {
 			continue
 		}
-		if st.distinct || st.fnName == "MIN" || st.fnName == "MAX" || st.fnName == "ARRAY_AGG" {
+		if st.distinct || st.fnName == "ARRAY_AGG" {
 			return false
 		}
 		if st.fnName != "COUNT" && st.argCol < 0 {
@@ -156,8 +156,12 @@ func canFastDirectCachedAgg(states []aggItemState) bool {
 	return true
 }
 
-func accumulateDirectFromCache(c cachedChunk, schema []catalog.Column, states []aggItemState) {
-	n := c.Length
+func accumulateDirectFromCache(c cachedChunk, schema []catalog.Column, states []aggItemState, sel []uint16, selLen int) {
+	hasSel := sel != nil
+	n := selLen
+	if !hasSel {
+		n = c.Length
+	}
 	for si := range states {
 		st := &states[si]
 		if st.fnName == "" {
@@ -167,31 +171,12 @@ func accumulateDirectFromCache(c cachedChunk, schema []catalog.Column, states []
 			st.count += int64(n)
 			continue
 		}
-		if st.argCol >= 0 && st.argCol < len(c.Cols) {
-			col := c.Cols[st.argCol]
-			dt := schema[st.argCol].Type
-			if dt == catalog.TypeFloat64 || dt == catalog.TypeFloat32 {
-				vals, nulls := col.Float64s, col.Nulls
-				for i := 0; i < n; i++ {
-					if !nulls[i] {
-						st.sum += vals[i]
-						st.count++
-						st.hasSum = true
-					}
-				}
-			} else if dt == catalog.TypeInt64 || dt == catalog.TypeInt32 || dt == catalog.TypeInt16 {
-				vals, nulls := col.Int64s, col.Nulls
-				var s int64
-				for i := 0; i < n; i++ {
-					if !nulls[i] {
-						s += vals[i]
-						st.count++
-						st.hasSum = true
-					}
-				}
-				st.sum += float64(s)
-			}
+		if st.argCol < 0 || st.argCol >= len(c.Cols) {
+			continue
 		}
+		col := c.Cols[st.argCol]
+		dt := schema[st.argCol].Type
+		accumulateTypedCol(st, dt, col.Nulls, col.Int64s, col.Float64s, col.Strings, sel, hasSel, n)
 	}
 }
 

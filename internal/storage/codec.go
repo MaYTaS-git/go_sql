@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -73,6 +74,10 @@ func DecodeFloat64(b []byte) (float64, []byte, error) {
 // EncodeString encodes bytes/strings with escaping for null bytes.
 // Escaping: 0x00 -> 0x00 0xFF; End marker: 0x00 0x00.
 func EncodeString(buf []byte, s string) []byte {
+	if strings.IndexByte(s, 0) < 0 {
+		buf = append(buf, s...)
+		return append(buf, 0x00, 0x00)
+	}
 	for i := 0; i < len(s); i++ {
 		if s[i] == 0x00 {
 			buf = append(buf, 0x00, 0xFF)
@@ -85,8 +90,20 @@ func EncodeString(buf []byte, s string) []byte {
 
 // DecodeString decodes an escaped string.
 func DecodeString(b []byte) (string, []byte, error) {
+	firstZero := bytes.IndexByte(b, 0x00)
+	if firstZero < 0 {
+		return "", nil, fmt.Errorf("unterminated encoded string")
+	}
+	if firstZero+1 >= len(b) {
+		return "", nil, fmt.Errorf("malformed encoded string: dangling 0x00")
+	}
+	if b[firstZero+1] == 0x00 {
+		return string(b[:firstZero]), b[firstZero+2:], nil
+	}
 	var sb strings.Builder
-	for i := 0; i < len(b); i++ {
+	sb.Grow(firstZero + 16)
+	sb.Write(b[:firstZero])
+	for i := firstZero; i < len(b); i++ {
 		if b[i] == 0x00 {
 			if i+1 >= len(b) {
 				return "", nil, fmt.Errorf("malformed encoded string: dangling 0x00")

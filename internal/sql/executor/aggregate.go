@@ -143,6 +143,25 @@ func (a *AggregateExecutor) Init() error {
 		return nil
 	}
 
+	if a.having != nil {
+		a.having = rewriteHavingExpr(a.having, a.items, a.schema)
+	}
+	if spec, ok := compileFastGroupSpec(a.groupBy, a.items, childSchema, a.schema); ok {
+		tbl := newFastGroupTable(spec)
+		for {
+			chunk, err := a.child.Next()
+			if err != nil {
+				return err
+			}
+			if chunk == nil {
+				break
+			}
+			tbl.accumulateChunk(chunk)
+		}
+		a.rows = tbl.materialize(a.having)
+		return nil
+	}
+
 	groups := make(map[string]*aggGroup)
 	groupOrder := make([]string, 0, 64)
 	rowBuf := make([]any, len(childSchema))
@@ -209,6 +228,45 @@ func (a *AggregateExecutor) Init() error {
 		a.rows = append(a.rows, outRow)
 	}
 	return nil
+}
+
+func rewriteHavingExpr(expr parser.Expression, items []parser.SelectItem, outSchema []catalog.Column) parser.Expression {
+	if expr == nil {
+		return nil
+	}
+	switch e := expr.(type) {
+	case *parser.FuncCallExpr:
+		for i, it := range items {
+			if fn, ok := it.Expr.(*parser.FuncCallExpr); ok && i < len(outSchema) && sameFuncCall(fn, e) {
+				return &parser.ColumnRefExpr{Name: outSchema[i].Name}
+			}
+		}
+		return expr
+	case *parser.BinaryOpExpr:
+		return &parser.BinaryOpExpr{
+			Left:  rewriteHavingExpr(e.Left, items, outSchema),
+			Op:    e.Op,
+			Right: rewriteHavingExpr(e.Right, items, outSchema),
+		}
+	case *parser.UnaryOpExpr:
+		return &parser.UnaryOpExpr{Op: e.Op, Expr: rewriteHavingExpr(e.Expr, items, outSchema)}
+	default:
+		return expr
+	}
+}
+
+func sameFuncCall(a, b *parser.FuncCallExpr) bool {
+	if !strings.EqualFold(a.Name, b.Name) || a.IsStar != b.IsStar || len(a.Args) != len(b.Args) {
+		return false
+	}
+	for i := range a.Args {
+		ca, okA := a.Args[i].(*parser.ColumnRefExpr)
+		cb, okB := b.Args[i].(*parser.ColumnRefExpr)
+		if !okA || !okB || !strings.EqualFold(ca.Name, cb.Name) {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *AggregateExecutor) Schema() []catalog.Column { return a.schema }

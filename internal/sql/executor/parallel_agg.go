@@ -49,7 +49,7 @@ func (p *ParallelScalarAggExecutor) Init() error {
 	}
 
 	seq, maxTS := p.engine.TableVersion(p.table.ID)
-	if chunks, ok := GlobalColumnCache.GetChunks(p.table.ID, seq, maxTS, p.txn.ReadTS, p.needed); ok && len(chunks) > 0 {
+	if chunks, ok := GlobalColumnCache.GetChunks(p.engine.ID(), p.table.ID, seq, maxTS, p.txn.ReadTS, p.needed); ok && len(chunks) > 0 {
 		p.outRow = p.aggFromCachedChunks(meta, chunks, workers)
 		return nil
 	}
@@ -102,18 +102,35 @@ func (p *ParallelScalarAggExecutor) aggFromCachedChunks(meta *AggregateExecutor,
 		go func(wid, sIdx, eIdx int) {
 			defer wg.Done()
 			st := meta.initGroupStates(p.table.Columns)
-			chunk := AllocChunk(p.table.Columns)
-			defer FreeChunk(chunk)
-			rowBuf := make([]any, len(p.table.Columns))
+			directOK := canFastDirectCachedAgg(st)
+			var chunk *BatchChunk
+			var rowBuf []any
+			if p.filter != nil || !directOK {
+				chunk = &BatchChunk{
+					Capacity:  DefaultBatchSize,
+					Columns:   make([]ColumnVector, len(p.table.Columns)),
+					SelVector: make([]uint16, DefaultBatchSize),
+				}
+				for i, col := range p.table.Columns {
+					chunk.Columns[i].Type = col.Type
+				}
+				if !directOK {
+					rowBuf = make([]any, len(p.table.Columns))
+				}
+			}
 			for idx := sIdx; idx < eIdx; idx++ {
-				if p.filter == nil && canFastDirectCachedAgg(st) {
-					accumulateDirectFromCache(chunks[idx], p.table.Columns, st)
+				if p.filter == nil && directOK {
+					accumulateDirectFromCache(chunks[idx], p.table.Columns, st, nil, chunks[idx].Length)
 					continue
 				}
-				copyCachedChunkInto(chunks[idx], p.needed, chunk)
+				borrowCachedChunkInto(chunks[idx], p.needed, chunk)
 				if p.filter != nil {
 					n := p.filter.EvalVector(chunk, chunk.SelVector[:])
 					if n == 0 {
+						continue
+					}
+					if directOK {
+						accumulateDirectFromCache(chunks[idx], p.table.Columns, st, chunk.SelVector[:n], n)
 						continue
 					}
 					chunk.Length = n

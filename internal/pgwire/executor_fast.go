@@ -85,7 +85,7 @@ func tryExecutePointSelectPrepared(w io.Writer, s *parser.SelectStmt, params []a
 	}
 
 	if sendDesc {
-		if err := WriteRowDescriptionFormats(w, outCols, formats); err != nil {
+		if err := session.WritePointRowDesc(w, tbl, outCols, colIdx, formats, prep); err != nil {
 			return true, err
 		}
 	}

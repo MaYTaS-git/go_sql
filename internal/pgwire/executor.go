@@ -163,15 +163,13 @@ func handleSelectStmt(w io.Writer, stmt *parser.SelectStmt, resultFormats []int1
 		if chunk == nil {
 			break
 		}
-		for i := 0; i < chunk.Length; i++ {
-			if err := WriteDataRowFromChunk(w, chunk, i, schema, resultFormats, &session.RowScratch); err != nil {
-				if isImplicit {
-					_ = txn.Rollback()
-				}
-				return err
+		if err := WriteDataChunk(w, chunk, schema, resultFormats, &session.RowScratch); err != nil {
+			if isImplicit {
+				_ = txn.Rollback()
 			}
-			rowCount++
+			return err
 		}
+		rowCount += chunk.Length
 	}
 
 	if isImplicit {

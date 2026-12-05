@@ -22,7 +22,13 @@ type cachedChunk struct {
 	Cols   []cachedColVec
 }
 
+type colCacheKey struct {
+	engineID uint64
+	tableID  uint32
+}
+
 type cachedTableSnapshot struct {
+	engineID  uint64
 	tableID   uint32
 	commitSeq uint64
 	maxTS     uint64
@@ -35,8 +41,8 @@ type cachedTableSnapshot struct {
 // ColumnCache maintains MVCC-validated columnar snapshots of committed tables for zero-decode analytics.
 type ColumnCache struct {
 	mu        sync.RWMutex
-	tables    map[uint32]*cachedTableSnapshot
-	order     []uint32
+	tables    map[colCacheKey]*cachedTableSnapshot
+	order     []colCacheKey
 	totalRows int
 }
 
@@ -46,17 +52,18 @@ var GlobalColumnCache = NewColumnCache()
 // NewColumnCache initializes an empty bounded snapshot column cache.
 func NewColumnCache() *ColumnCache {
 	return &ColumnCache{
-		tables: make(map[uint32]*cachedTableSnapshot),
+		tables: make(map[colCacheKey]*cachedTableSnapshot),
 	}
 }
 
 // GetChunks returns immutable columnar chunks if all requested columns are cached at commitSeq & readTS >= maxTS.
-func (c *ColumnCache) GetChunks(tableID uint32, commitSeq, maxTS, readTS uint64, needed []bool) ([]cachedChunk, bool) {
+func (c *ColumnCache) GetChunks(engineID uint64, tableID uint32, commitSeq, maxTS, readTS uint64, needed []bool) ([]cachedChunk, bool) {
 	if c == nil || readTS < maxTS {
 		return nil, false
 	}
+	key := colCacheKey{engineID: engineID, tableID: tableID}
 	c.mu.RLock()
-	snap, ok := c.tables[tableID]
+	snap, ok := c.tables[key]
 	if !ok || snap.commitSeq != commitSeq {
 		c.mu.RUnlock()
 		return nil, false
@@ -82,14 +89,15 @@ func (c *ColumnCache) GetChunks(tableID uint32, commitSeq, maxTS, readTS uint64,
 }
 
 // PutSnapshot stores decoded table chunks when the table version stayed unchanged during scanning.
-func (c *ColumnCache) PutSnapshot(tableID uint32, commitSeq, maxTS uint64, numCols int, cachedCols []bool, chunks []cachedChunk, rows int) {
+func (c *ColumnCache) PutSnapshot(engineID uint64, tableID uint32, commitSeq, maxTS uint64, numCols int, cachedCols []bool, chunks []cachedChunk, rows int) {
 	if c == nil || rows <= 0 || rows > maxCachedTableRowsTotal || len(chunks) == 0 {
 		return
 	}
+	key := colCacheKey{engineID: engineID, tableID: tableID}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if old, ok := c.tables[tableID]; ok {
+	if old, ok := c.tables[key]; ok {
 		if old.commitSeq == commitSeq {
 			if len(old.chunks) == len(chunks) {
 				for ci := 0; ci < numCols && ci < len(cachedCols); ci++ {
@@ -112,15 +120,15 @@ func (c *ColumnCache) PutSnapshot(tableID uint32, commitSeq, maxTS uint64, numCo
 			}
 		}
 		c.totalRows -= old.totalRows
-		delete(c.tables, tableID)
+		delete(c.tables, key)
 	}
 
 	for c.totalRows+rows > maxCachedTableRowsTotal && len(c.order) > 0 {
-		evictID := c.order[0]
+		evictKey := c.order[0]
 		c.order = c.order[1:]
-		if old, ok := c.tables[evictID]; ok {
+		if old, ok := c.tables[evictKey]; ok {
 			c.totalRows -= old.totalRows
-			delete(c.tables, evictID)
+			delete(c.tables, evictKey)
 		}
 	}
 
@@ -133,7 +141,8 @@ func (c *ColumnCache) PutSnapshot(tableID uint32, commitSeq, maxTS uint64, numCo
 		copy(valid, cachedCols)
 	}
 
-	c.tables[tableID] = &cachedTableSnapshot{
+	c.tables[key] = &cachedTableSnapshot{
+		engineID:  engineID,
 		tableID:   tableID,
 		commitSeq: commitSeq,
 		maxTS:     maxTS,
@@ -142,7 +151,7 @@ func (c *ColumnCache) PutSnapshot(tableID uint32, commitSeq, maxTS uint64, numCo
 		chunks:    chunks,
 		totalRows: rows,
 	}
-	c.order = append(c.order, tableID)
+	c.order = append(c.order, key)
 	c.totalRows += rows
 }
 
@@ -181,32 +190,35 @@ func cloneChunkForCache(chunk *BatchChunk, needed []bool) cachedChunk {
 	return cachedChunk{Length: n, Cols: cols}
 }
 
-func copyCachedChunkInto(src cachedChunk, needed []bool, dst *BatchChunk) {
-	dst.Reset()
+func borrowCachedChunkInto(src cachedChunk, needed []bool, dst *BatchChunk) {
 	n := src.Length
+	dst.Length = n
+	dst.RawLen = n
+	dst.HasSel = false
 	for ci := range dst.Columns {
+		dCol := &dst.Columns[ci]
 		if needed != nil && (ci >= len(needed) || !needed[ci]) {
+			dCol.clearBorrowed()
 			continue
 		}
 		sCol := src.Cols[ci]
 		if len(sCol.Nulls) < n {
+			dCol.clearBorrowed()
 			continue
 		}
-		dCol := &dst.Columns[ci]
-		copy(dCol.Nulls[:n], sCol.Nulls[:n])
+		dCol.Borrowed = true
+		dCol.Nulls = sCol.Nulls
 		switch dCol.Type {
 		case catalog.TypeBool:
-			copy(dCol.Bools[:n], sCol.Bools[:n])
+			dCol.Bools = sCol.Bools
 		case catalog.TypeInt16, catalog.TypeInt32, catalog.TypeInt64, catalog.TypeTimestamp:
-			copy(dCol.Int64s[:n], sCol.Int64s[:n])
+			dCol.Int64s = sCol.Int64s
 		case catalog.TypeFloat32, catalog.TypeFloat64:
-			copy(dCol.Float64s[:n], sCol.Float64s[:n])
+			dCol.Float64s = sCol.Float64s
 		case catalog.TypeString, catalog.TypeJSON, catalog.TypeUUID, catalog.TypeNumeric:
-			copy(dCol.Strings[:n], sCol.Strings[:n])
+			dCol.Strings = sCol.Strings
 		}
 	}
-	dst.Length = n
-	dst.RawLen = n
 }
 
 func countTrue(b []bool) int {

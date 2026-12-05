@@ -22,6 +22,7 @@ type HashJoinExecutor struct {
 	outRows      [][]any
 	pos          int
 	outChunk     *BatchChunk
+	fast         *fastJoinState
 }
 
 // NewHashJoinExecutor creates a vectorized Hash Join operator.
@@ -69,8 +70,13 @@ func (h *HashJoinExecutor) Init() error {
 
 	h.outRows = nil
 	h.pos = 0
+	h.fast = nil
 	leftSchema := h.left.Schema()
 	rightSchema := h.right.Schema()
+
+	if handled, err := h.tryInitFastJoin(leftSchema, rightSchema); handled || err != nil {
+		return err
+	}
 
 	leftRows := collectAllRows(h.left, len(leftSchema))
 	rightRows := collectAllRows(h.right, len(rightSchema))
@@ -240,6 +246,9 @@ func collectAllRows(exec Executor, width int) [][]any {
 func (h *HashJoinExecutor) Schema() []catalog.Column { return h.schema }
 
 func (h *HashJoinExecutor) Next() (*BatchChunk, error) {
+	if h.fast != nil {
+		return h.nextFastJoin()
+	}
 	if h.pos >= len(h.outRows) {
 		return nil, nil
 	}
@@ -256,6 +265,11 @@ func (h *HashJoinExecutor) Next() (*BatchChunk, error) {
 }
 
 func (h *HashJoinExecutor) Close() error {
+	if h.fast != nil {
+		freeOwnedChunks(h.fast.buildChunks)
+		freeOwnedChunks(h.fast.probeChunks)
+		h.fast = nil
+	}
 	if h.outChunk != nil {
 		FreeChunk(h.outChunk)
 		h.outChunk = nil

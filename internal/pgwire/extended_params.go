@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 
 	"gosql/internal/catalog"
 	"gosql/internal/sql/parser"
@@ -72,14 +73,18 @@ func decodeBindParam(raw []byte, fmtCode int16, oid catalog.OID) any {
 		if len(raw) == 1 {
 			return raw[0] == 't' || raw[0] == 'T' || raw[0] == '1'
 		}
-		return strings.EqualFold(string(raw), "true")
+		return strings.EqualFold(unsafe.String(unsafe.SliceData(raw), len(raw)), "true")
 	case catalog.OIDInt2, catalog.OIDInt4, catalog.OIDInt8:
-		if n, err := strconv.ParseInt(string(raw), 10, 64); err == nil {
-			return n
+		if len(raw) > 0 {
+			if n, err := strconv.ParseInt(unsafe.String(unsafe.SliceData(raw), len(raw)), 10, 64); err == nil {
+				return n
+			}
 		}
 	case catalog.OIDFloat4, catalog.OIDFloat8:
-		if f, err := strconv.ParseFloat(string(raw), 64); err == nil {
-			return f
+		if len(raw) > 0 {
+			if f, err := strconv.ParseFloat(unsafe.String(unsafe.SliceData(raw), len(raw)), 64); err == nil {
+				return f
+			}
 		}
 	}
 	return string(raw)

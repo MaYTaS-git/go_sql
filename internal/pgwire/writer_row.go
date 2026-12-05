@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"gosql/internal/catalog"
-	"gosql/internal/sql/executor"
 )
 
 // WriteDataRow writes a single DataRow ('D') frame in text format.
@@ -52,114 +51,6 @@ func WriteDataRowFormats(w io.Writer, vals []any, cols []catalog.Column, formats
 	if scratch != nil {
 		*scratch = buf
 	}
-	_, err := w.Write(buf)
-	return err
-}
-
-// WriteDataRowFromChunk serializes a BatchChunk row directly from typed ColumnVectors without boxing into []any.
-func WriteDataRowFromChunk(w io.Writer, chunk *executor.BatchChunk, rowIdx int, cols []catalog.Column, formats []int16, scratch *[]byte) error {
-	actual := rowIdx
-	if chunk.HasSel {
-		actual = int(chunk.SelVector[rowIdx])
-	}
-	numCols := len(chunk.Columns)
-	buf := (*scratch)[:0]
-	buf = append(buf, TypeDataRow, 0, 0, 0, 0)
-	buf = binary.BigEndian.AppendUint16(buf, uint16(numCols))
-	var tmp [64]byte
-
-	for i := range numCols {
-		cv := &chunk.Columns[i]
-		if cv.Nulls[actual] {
-			buf = binary.BigEndian.AppendUint32(buf, 0xFFFFFFFF)
-			continue
-		}
-		fmtCode := pickColFormat(formats, i)
-		var oid catalog.OID
-		if i < len(cols) {
-			oid = cols[i].Type.OID()
-		}
-
-		switch cv.Type {
-		case catalog.TypeBool:
-			if fmtCode == 1 {
-				var b byte
-				if cv.Bools[actual] {
-					b = 1
-				}
-				buf = binary.BigEndian.AppendUint32(buf, 1)
-				buf = append(buf, b)
-			} else {
-				ch := byte('f')
-				if cv.Bools[actual] {
-					ch = 't'
-				}
-				buf = binary.BigEndian.AppendUint32(buf, 1)
-				buf = append(buf, ch)
-			}
-		case catalog.TypeInt16, catalog.TypeInt32, catalog.TypeInt64:
-			val := cv.Int64s[actual]
-			if fmtCode == 1 {
-				buf = appendBinaryInt(buf, val, oid)
-			} else {
-				b := strconv.AppendInt(tmp[:0], val, 10)
-				buf = binary.BigEndian.AppendUint32(buf, uint32(len(b)))
-				buf = append(buf, b...)
-			}
-		case catalog.TypeTimestamp:
-			if cv.Strings[actual] != "" {
-				s := cv.Strings[actual]
-				buf = binary.BigEndian.AppendUint32(buf, uint32(len(s)))
-				buf = append(buf, s...)
-			} else {
-				val := cv.Int64s[actual]
-				if fmtCode == 1 {
-					buf = appendBinaryInt(buf, val, oid)
-				} else {
-					b := strconv.AppendInt(tmp[:0], val, 10)
-					buf = binary.BigEndian.AppendUint32(buf, uint32(len(b)))
-					buf = append(buf, b...)
-				}
-			}
-		case catalog.TypeFloat32, catalog.TypeFloat64:
-			val := cv.Float64s[actual]
-			if fmtCode == 1 {
-				if oid == catalog.OIDFloat4 {
-					buf = binary.BigEndian.AppendUint32(buf, 4)
-					buf = binary.BigEndian.AppendUint32(buf, math.Float32bits(float32(val)))
-				} else {
-					buf = binary.BigEndian.AppendUint32(buf, 8)
-					buf = binary.BigEndian.AppendUint64(buf, math.Float64bits(val))
-				}
-			} else {
-				b := strconv.AppendFloat(tmp[:0], val, 'f', -1, 64)
-				buf = binary.BigEndian.AppendUint32(buf, uint32(len(b)))
-				buf = append(buf, b...)
-			}
-		case catalog.TypeString, catalog.TypeJSON, catalog.TypeUUID, catalog.TypeNumeric:
-			s := cv.Strings[actual]
-			buf = binary.BigEndian.AppendUint32(buf, uint32(len(s)))
-			buf = append(buf, s...)
-		case catalog.TypeBytes:
-			raw := cv.Bytes[actual]
-			buf = binary.BigEndian.AppendUint32(buf, uint32(len(raw)))
-			buf = append(buf, raw...)
-		case catalog.TypeVector:
-			vecStr := formatVectorText(cv.Vectors[actual])
-			buf = binary.BigEndian.AppendUint32(buf, uint32(len(vecStr)))
-			buf = append(buf, vecStr...)
-		default:
-			v := chunk.GetValue(i, rowIdx)
-			if fmtCode == 1 {
-				buf = appendBinaryValue(buf, v, oid)
-			} else {
-				buf = appendTextValue(buf, v, tmp[:0])
-			}
-		}
-	}
-
-	binary.BigEndian.PutUint32(buf[1:5], uint32(len(buf)-1))
-	*scratch = buf
 	_, err := w.Write(buf)
 	return err
 }

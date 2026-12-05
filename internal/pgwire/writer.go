@@ -148,8 +148,50 @@ func WriteRowDescriptionFormats(w io.Writer, cols []catalog.Column, formats []in
 	return err
 }
 
+// Pre-baked CommandComplete frames for hot-path zero-alloc writes.
+var (
+	frameCmdSelect0 = buildCmdCompleteFrame("SELECT 0")
+	frameCmdSelect1 = buildCmdCompleteFrame("SELECT 1")
+	frameCmdInsert1 = buildCmdCompleteFrame("INSERT 0 1")
+	frameCmdUpdate1 = buildCmdCompleteFrame("UPDATE 1")
+	frameCmdDelete1 = buildCmdCompleteFrame("DELETE 1")
+	frameCmdBegin   = buildCmdCompleteFrame("BEGIN")
+	frameCmdCommit  = buildCmdCompleteFrame("COMMIT")
+)
+
+func buildCmdCompleteFrame(tag string) []byte {
+	buf := make([]byte, 5+len(tag)+1)
+	buf[0] = TypeCommandComplete
+	binary.BigEndian.PutUint32(buf[1:5], uint32(4+len(tag)+1))
+	copy(buf[5:], tag)
+	return buf
+}
+
 // WriteCommandComplete writes CommandComplete ('C', tag\0).
 func WriteCommandComplete(w io.Writer, tag string) error {
+	switch tag {
+	case "SELECT 1":
+		_, err := w.Write(frameCmdSelect1)
+		return err
+	case "SELECT 0":
+		_, err := w.Write(frameCmdSelect0)
+		return err
+	case "INSERT 0 1":
+		_, err := w.Write(frameCmdInsert1)
+		return err
+	case "UPDATE 1":
+		_, err := w.Write(frameCmdUpdate1)
+		return err
+	case "DELETE 1":
+		_, err := w.Write(frameCmdDelete1)
+		return err
+	case "BEGIN":
+		_, err := w.Write(frameCmdBegin)
+		return err
+	case "COMMIT":
+		_, err := w.Write(frameCmdCommit)
+		return err
+	}
 	payloadLen := 4 + len(tag) + 1
 	var stack [64]byte
 	buf := stack[:0]

@@ -115,42 +115,6 @@ func (k *inStringVectorKernel) EvalVector(chunk *BatchChunk, outSel []uint16) in
 	return count
 }
 
-type stringLikeVectorKernel struct {
-	colIdx int
-	mode   int // 0=prefix, 1=suffix, 2=contains
-	pat    string
-	icase  bool
-}
-
-func (k *stringLikeVectorKernel) EvalVector(chunk *BatchChunk, outSel []uint16) int {
-	col := &chunk.Columns[k.colIdx]
-	slice, nulls := col.Strings, col.Nulls
-	count := 0
-	for i := range chunk.Length {
-		if nulls[i] {
-			continue
-		}
-		s := slice[i]
-		if k.icase {
-			s = strings.ToLower(s)
-		}
-		matched := false
-		switch k.mode {
-		case 0:
-			matched = strings.HasPrefix(s, k.pat)
-		case 1:
-			matched = strings.HasSuffix(s, k.pat)
-		case 2:
-			matched = strings.Contains(s, k.pat)
-		}
-		if matched {
-			outSel[count] = uint16(i)
-			count++
-		}
-	}
-	return count
-}
-
 func compileExtraVectorPredicate(expr parser.Expression, schema []catalog.Column) VectorPredicate {
 	switch e := expr.(type) {
 	case *parser.IsNullExpr:
@@ -171,8 +135,22 @@ func compileExtraVectorPredicate(expr parser.Expression, schema []catalog.Column
 				if l1, ok1 := e.Low.(*parser.LiteralExpr); ok1 {
 					if l2, ok2 := e.High.(*parser.LiteralExpr); ok2 {
 						if ci := findColIndex(schema, cr.Name); ci >= 0 {
-							k1 := makeComparisonKernel(ci, ">=", l1, schema[ci].Type)
-							k2 := makeComparisonKernel(ci, "<=", l2, schema[ci].Type)
+							dt := schema[ci].Type
+							if isIntType(dt) {
+								if lo, okLo := toInt64Lit(l1.Value); okLo {
+									if hi, okHi := toInt64Lit(l2.Value); okHi {
+										return &betweenKernel[int64]{colIdx: ci, lo: lo, hi: hi, isInt: true}
+									}
+								}
+							} else if isFloatType(dt) {
+								if lo, okLo := toFloat64(l1.Value); okLo {
+									if hi, okHi := toFloat64(l2.Value); okHi {
+										return &betweenKernel[float64]{colIdx: ci, lo: lo, hi: hi}
+									}
+								}
+							}
+							k1 := makeComparisonKernel(ci, ">=", l1, dt)
+							k2 := makeComparisonKernel(ci, "<=", l2, dt)
 							if k1 != nil && k2 != nil {
 								return &andVectorKernel{left: k1, right: k2}
 							}
@@ -182,7 +160,7 @@ func compileExtraVectorPredicate(expr parser.Expression, schema []catalog.Column
 			}
 		}
 	case *parser.InExpr:
-		if !e.Not && e.Subquery == nil && len(e.Values) > 0 && len(e.Values) <= 64 {
+		if !e.Not && e.Subquery == nil && len(e.Values) > 0 && len(e.Values) <= 256 {
 			if cr, ok := e.Expr.(*parser.ColumnRefExpr); ok {
 				if ci := findColIndex(schema, cr.Name); ci >= 0 {
 					return compileInKernel(ci, schema[ci].Type, e.Values)
@@ -203,21 +181,30 @@ func compileInKernel(colIdx int, dt catalog.DataType, values []parser.Expression
 			if !ok {
 				return nil
 			}
-			var iv int64
-			switch v := lit.Value.(type) {
-			case int64:
-				iv = v
-			case int:
-				iv = int64(v)
-			case float64:
-				iv = int64(v)
-			default:
+			iv, ok := toInt64Lit(lit.Value)
+			if !ok {
 				return nil
 			}
 			vals = append(vals, iv)
 			set[iv] = struct{}{}
 		}
 		return &inInt64VectorKernel{colIdx: colIdx, vals: vals, set: set}
+	case catalog.TypeFloat32, catalog.TypeFloat64:
+		vals := make([]float64, 0, len(values))
+		set := make(map[float64]struct{}, len(values))
+		for _, ve := range values {
+			lit, ok := ve.(*parser.LiteralExpr)
+			if !ok {
+				return nil
+			}
+			fv, ok := toFloat64(lit.Value)
+			if !ok {
+				return nil
+			}
+			vals = append(vals, fv)
+			set[fv] = struct{}{}
+		}
+		return &inFloat64VectorKernel{colIdx: colIdx, vals: vals, set: set}
 	case catalog.TypeString, catalog.TypeJSON, catalog.TypeUUID:
 		set := make(map[string]struct{}, len(values))
 		for _, ve := range values {
@@ -244,15 +231,16 @@ func compileLikeKernel(colIdx int, op, pat string) VectorPredicate {
 	if icase {
 		pat = strings.ToLower(pat)
 	}
+	ascii := isASCII(pat)
 	if strings.Count(pat, "%") == 1 {
 		if strings.HasSuffix(pat, "%") {
-			return &stringLikeVectorKernel{colIdx: colIdx, mode: 0, pat: pat[:len(pat)-1], icase: icase}
+			return &stringLikeVectorKernel{colIdx: colIdx, mode: 0, pat: pat[:len(pat)-1], icase: icase, ascii: ascii}
 		}
 		if strings.HasPrefix(pat, "%") {
-			return &stringLikeVectorKernel{colIdx: colIdx, mode: 1, pat: pat[1:], icase: icase}
+			return &stringLikeVectorKernel{colIdx: colIdx, mode: 1, pat: pat[1:], icase: icase, ascii: ascii}
 		}
 	} else if strings.Count(pat, "%") == 2 && strings.HasPrefix(pat, "%") && strings.HasSuffix(pat, "%") {
-		return &stringLikeVectorKernel{colIdx: colIdx, mode: 2, pat: pat[1 : len(pat)-1], icase: icase}
+		return &stringLikeVectorKernel{colIdx: colIdx, mode: 2, pat: pat[1 : len(pat)-1], icase: icase, ascii: ascii}
 	}
 	return nil
 }

@@ -12,6 +12,11 @@ type VectorPredicate interface {
 	EvalVector(chunk *BatchChunk, outSel []uint16) int
 }
 
+// VectorSubsetPredicate evaluates a predicate only over pre-selected row indices in inSel[:n].
+type VectorSubsetPredicate interface {
+	EvalSubset(chunk *BatchChunk, inSel []uint16, n int, outSel []uint16) int
+}
+
 // CompileVectorPredicate attempts to compile a parser expression into a zero-allocation vector kernel.
 func CompileVectorPredicate(expr parser.Expression, schema []catalog.Column) VectorPredicate {
 	switch e := expr.(type) {
@@ -20,6 +25,13 @@ func CompileVectorPredicate(expr parser.Expression, schema []catalog.Column) Vec
 			if lit, ok := e.Right.(*parser.LiteralExpr); ok {
 				if colIdx := findColIndex(schema, colRef.Name); colIdx >= 0 {
 					return makeComparisonKernel(colIdx, e.Op, lit, schema[colIdx].Type)
+				}
+			}
+			if colRef2, ok := e.Right.(*parser.ColumnRefExpr); ok {
+				if c1 := findColIndex(schema, colRef.Name); c1 >= 0 {
+					if c2 := findColIndex(schema, colRef2.Name); c2 >= 0 {
+						return makeColColComparisonKernel(c1, c2, e.Op, schema[c1].Type, schema[c2].Type)
+					}
 				}
 			}
 		}
@@ -86,6 +98,11 @@ func (k *andVectorKernel) EvalVector(chunk *BatchChunk, outSel []uint16) int {
 	count1 := k.left.EvalVector(chunk, leftSel[:])
 	if count1 == 0 {
 		return 0
+	}
+	if count1 <= 256 {
+		if sub, ok := k.right.(VectorSubsetPredicate); ok {
+			return sub.EvalSubset(chunk, leftSel[:], count1, outSel)
+		}
 	}
 	var rightSel [DefaultBatchSize]uint16
 	count2 := k.right.EvalVector(chunk, rightSel[:])
@@ -171,7 +188,8 @@ func makeComparisonKernel(colIdx int, op string, lit *parser.LiteralExpr, dt cat
 		}
 	case catalog.TypeString, catalog.TypeJSON, catalog.TypeUUID:
 		if s, ok := lit.Value.(string); ok {
-			if op == "=" || op == "==" || op == "!=" || op == "<>" {
+			if op == "=" || op == "==" || op == "!=" || op == "<>" ||
+				op == "<" || op == "<=" || op == ">" || op == ">=" {
 				return &stringCompareKernel{colIdx: colIdx, op: op, target: s}
 			}
 			if strings.EqualFold(op, "LIKE") || strings.EqualFold(op, "ILIKE") {
@@ -180,4 +198,28 @@ func makeComparisonKernel(colIdx int, op string, lit *parser.LiteralExpr, dt cat
 		}
 	}
 	return nil
+}
+
+func makeColColComparisonKernel(c1, c2 int, op string, dt1, dt2 catalog.DataType) VectorPredicate {
+	if isIntType(dt1) && isIntType(dt2) {
+		switch op {
+		case "=", "==", "!=", "<>", "<", "<=", ">", ">=":
+			return &int64ColCompareKernel{c1: c1, c2: c2, op: op}
+		}
+	}
+	if isFloatType(dt1) && isFloatType(dt2) {
+		switch op {
+		case "=", "==", "!=", "<>", "<", "<=", ">", ">=":
+			return &float64ColCompareKernel{c1: c1, c2: c2, op: op}
+		}
+	}
+	return nil
+}
+
+func isIntType(dt catalog.DataType) bool {
+	return dt == catalog.TypeInt16 || dt == catalog.TypeInt32 || dt == catalog.TypeInt64 || dt == catalog.TypeTimestamp
+}
+
+func isFloatType(dt catalog.DataType) bool {
+	return dt == catalog.TypeFloat32 || dt == catalog.TypeFloat64
 }

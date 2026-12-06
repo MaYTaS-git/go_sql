@@ -17,9 +17,16 @@ type StorageKV interface {
 
 // Serialize serializes the catalog databases and tables to JSON.
 func (c *Catalog) Serialize() ([]byte, error) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
+	for _, db := range c.Databases {
+		for _, tbl := range db.Tables {
+			if cur := tbl.autoSeq.Load(); cur > tbl.AutoIncr {
+				tbl.AutoIncr = cur
+			}
+		}
+	}
 	return json.Marshal(c)
 }
 

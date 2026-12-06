@@ -152,6 +152,7 @@ func main() {
 	if err := cat.LoadFromStorage(engine); err != nil {
 		logger.Warn("Failed to restore catalog metadata: %v", err)
 	} else {
+		pgwire.SyncCatalogSequences(cat, engine)
 		tables, _ := cat.ListTables("postgres")
 		if len(tables) > 0 {
 			logger.Info("Restored %d tables from storage: %v", len(tables), tables)
@@ -196,7 +197,9 @@ func main() {
 	if metricsServer != nil {
 		_ = metricsServer.Stop()
 	}
+	_ = cat.SaveToStorage(engine)
 	executor.GlobalColumnCache.PersistEngineSnapshots(engine)
+	executor.GlobalHNSW.PersistEngineIndexes(engine)
 	_ = engine.Close()
 
 	logger.Info("GoSQL database engine stopped cleanly.")

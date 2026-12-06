@@ -9,7 +9,7 @@ import (
 )
 
 type projKernel interface {
-	evalProj(in *BatchChunk, out *ColumnVector)
+	evalProj(in *BatchChunk, out *ColumnVector) error
 }
 
 func compileProjKernels(items []parser.SelectItem, inSchema, outSchema []catalog.Column) []projKernel {
@@ -169,8 +169,9 @@ func compileArithProj(e *parser.BinaryOpExpr, inSchema []catalog.Column, outType
 
 type projColPass struct{ inCol int }
 
-func (k *projColPass) evalProj(in *BatchChunk, out *ColumnVector) {
+func (k *projColPass) evalProj(in *BatchChunk, out *ColumnVector) error {
 	copyColumnSlice(&in.Columns[k.inCol], out, in)
+	return nil
 }
 
 type projLitKernel struct {
@@ -178,13 +179,13 @@ type projLitKernel struct {
 	outType catalog.DataType
 }
 
-func (k *projLitKernel) evalProj(in *BatchChunk, out *ColumnVector) {
+func (k *projLitKernel) evalProj(in *BatchChunk, out *ColumnVector) error {
 	n := in.Length
 	if k.val == nil {
 		for i := range n {
 			out.Nulls[i] = true
 		}
-		return
+		return nil
 	}
 	clear(out.Nulls[:n])
 	switch k.outType {
@@ -209,6 +210,7 @@ func (k *projLitKernel) evalProj(in *BatchChunk, out *ColumnVector) {
 			out.Strings[i] = s
 		}
 	}
+	return nil
 }
 
 type projStrCaseKernel struct {
@@ -216,7 +218,7 @@ type projStrCaseKernel struct {
 	upper bool
 }
 
-func (k *projStrCaseKernel) evalProj(in *BatchChunk, out *ColumnVector) {
+func (k *projStrCaseKernel) evalProj(in *BatchChunk, out *ColumnVector) error {
 	src := &in.Columns[k.inCol]
 	n := in.Length
 	for i := range n {
@@ -235,6 +237,7 @@ func (k *projStrCaseKernel) evalProj(in *BatchChunk, out *ColumnVector) {
 			out.Strings[i] = strings.ToLower(src.Strings[actual])
 		}
 	}
+	return nil
 }
 
 type projVecDistKernel struct {
@@ -244,7 +247,7 @@ type projVecDistKernel struct {
 	sqrtNormB float64
 }
 
-func (k *projVecDistKernel) evalProj(in *BatchChunk, out *ColumnVector) {
+func (k *projVecDistKernel) evalProj(in *BatchChunk, out *ColumnVector) error {
 	src := &in.Columns[k.inCol]
 	n := in.Length
 	for i := range n {
@@ -269,4 +272,5 @@ func (k *projVecDistKernel) evalProj(in *BatchChunk, out *ColumnVector) {
 			out.Float64s[i] = InnerProduct(vec, k.qVec)
 		}
 	}
+	return nil
 }

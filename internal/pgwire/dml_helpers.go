@@ -262,6 +262,23 @@ func coerceValueForColumn(val any, dt catalog.DataType) any {
 	return val
 }
 
+func resolveInsertColVal(tbl *catalog.Table, col *catalog.Column, specified bool, val any) any {
+	if (!specified || val == nil) && col.IsSerial {
+		if val == nil {
+			val = tbl.NextAutoID()
+		}
+	} else if !specified && col.DefaultValue != nil {
+		val = resolveDefaultRuntime(col.DefaultValue)
+	}
+	coerced := coerceValueForColumn(val, col.Type)
+	if col.IsSerial && specified && val != nil {
+		if iv, ok := coerced.(int64); ok {
+			tbl.EnsureAutoIDAtLeast(iv)
+		}
+	}
+	return coerced
+}
+
 func resolveDefaultRuntime(def any) any {
 	if s, ok := def.(string); ok && s == "__FUNC_NOW__" {
 		return time.Now().UTC().Format(time.RFC3339Nano)

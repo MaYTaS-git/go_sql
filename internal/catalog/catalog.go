@@ -213,6 +213,17 @@ func (c *Catalog) DropTable(dbName, tableName string) error {
 	return nil
 }
 
+// ListDatabases returns all registered database names.
+func (c *Catalog) ListDatabases() []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	names := make([]string, 0, len(c.Databases))
+	for name := range c.Databases {
+		names = append(names, name)
+	}
+	return names
+}
+
 // ListTables returns all table names in a database.
 func (c *Catalog) ListTables(dbName string) ([]string, error) {
 	c.mu.RLock()

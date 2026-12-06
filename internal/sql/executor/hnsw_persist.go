@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"math"
 	"sync"
+
+	"gosql/internal/storage"
 )
 
 // MarshalBinary serializes the HNSW graph compactly for Pebble persistence.
@@ -140,5 +142,64 @@ func unmarshalHNSWBinary(b []byte) *HNSWIndex {
 		levelMult: 1.0 / math.Log(float64(m)), maxLevel: maxLvl, entryID: entryID,
 		vecs: vecs, levels: levels, l0Neighbors: l0Neighbors, l0Counts: l0Counts,
 		upper: upper, nodePKs: nodePKs, pkMap: pkMap, deleted: deleted, nodeMu: make([]sync.Mutex, n), rng: 0x9e3779b97f4a7c15,
+	}
+}
+
+func encodeHNSWStorageKey(tableID, indexID uint32, metric VectorMetric) []byte {
+	k := make([]byte, 0, 10)
+	k = append(k, 'h')
+	k = binary.BigEndian.AppendUint32(k, tableID)
+	k = binary.BigEndian.AppendUint32(k, indexID)
+	if metric != MetricCosine {
+		k = append(k, byte(metric))
+	}
+	return k
+}
+
+func encodeHNSWTableRange(tableID uint32) (start, end []byte) {
+	start = make([]byte, 0, 5)
+	start = append(start, 'h')
+	start = binary.BigEndian.AppendUint32(start, tableID)
+	end = make([]byte, 0, 5)
+	end = append(end, 'h')
+	end = binary.BigEndian.AppendUint32(end, tableID+1)
+	return start, end
+}
+
+func invalidatePersistedHNSW(engine *storage.Engine, tableID uint32, entry hnswTblEntry) {
+	if engine.IsInMemory() || entry.dirty == nil {
+		return
+	}
+	if !entry.dirty.Load() && entry.dirty.CompareAndSwap(false, true) {
+		_ = engine.Delete(encodeHNSWStorageKey(tableID, entry.idxID, entry.metric))
+	}
+}
+
+// PersistEngineIndexes flushes any mutated in-memory HNSW indexes to Pebble during graceful shutdown.
+func (r *HNSWRegistry) PersistEngineIndexes(engine *storage.Engine) {
+	if r == nil || engine == nil || engine.IsInMemory() {
+		return
+	}
+	engID := engine.ID()
+	r.mu.RLock()
+	type item struct {
+		tblID uint32
+		entry hnswTblEntry
+	}
+	var todo []item
+	for tk, list := range r.byTable {
+		if tk.engineID != engID {
+			continue
+		}
+		for _, entry := range list {
+			if entry.dirty != nil && entry.dirty.Load() {
+				todo = append(todo, item{tblID: tk.tableID, entry: entry})
+			}
+		}
+	}
+	r.mu.RUnlock()
+	for _, it := range todo {
+		_ = engine.Set(encodeHNSWStorageKey(it.tblID, it.entry.idxID, it.entry.metric), it.entry.index.MarshalBinary())
+		it.entry.dirty.Store(false)
 	}
 }

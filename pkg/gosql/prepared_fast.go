@@ -86,8 +86,12 @@ func (s *Stmt) execFastInsertLocked(tbl *catalog.Table, args []any) (int64, bool
 		if !c.Nullable && row[i] == nil && !c.IsSerial {
 			return 0, false, nil
 		}
-		if c.IsSerial && row[i] == nil {
-			row[i] = tbl.NextAutoID()
+		if c.IsSerial {
+			if row[i] == nil {
+				row[i] = tbl.NextAutoID()
+			} else if iv, ok := asInt64Val(row[i]); ok {
+				tbl.EnsureAutoIDAtLeast(iv)
+			}
 		}
 	}
 	var pkBuf [64]byte
@@ -121,6 +125,11 @@ func (s *Stmt) execFastCompiledSingleLocked(tbl *catalog.Table, args []any) (int
 	switch s.slotMode[s.pkSlot] {
 	case 1:
 		pkVal = s.slotLit[s.pkSlot]
+		if s.slotSerial[s.pkSlot] {
+			if iv, ok := asInt64Val(pkVal); ok {
+				tbl.EnsureAutoIDAtLeast(iv)
+			}
+		}
 	case 2:
 		p := s.slotParam[s.pkSlot]
 		if p >= len(args) {
@@ -129,6 +138,10 @@ func (s *Stmt) execFastCompiledSingleLocked(tbl *catalog.Table, args []any) (int
 		pkVal = args[p]
 		if pkVal == nil && s.slotSerial[s.pkSlot] {
 			pkVal = tbl.NextAutoID()
+		} else if s.slotSerial[s.pkSlot] {
+			if iv, ok := asInt64Val(pkVal); ok {
+				tbl.EnsureAutoIDAtLeast(iv)
+			}
 		}
 	case 3:
 		pkVal = tbl.NextAutoID()

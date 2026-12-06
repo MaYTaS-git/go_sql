@@ -83,8 +83,8 @@ func (v *VectorIndexScanExecutor) Init() error {
 		return v.initFallback()
 	}
 
-	searchK := need
-	ef := max(64, need*4)
+	searchK := min(h.Len(), need+8)
+	ef := max(64, searchK*4)
 	if v.where != nil {
 		searchK = min(h.Len(), max(need*8, 128))
 		ef = max(ef, searchK*2)
@@ -140,8 +140,8 @@ func (v *VectorIndexScanExecutor) Init() error {
 		}
 	}
 
-	// If selective WHERE prevented HNSW candidates from filling need (while table has more rows), fallback safely.
-	if v.where != nil && len(matched) < need && len(hits) < h.Len() {
+	// If deleted/invisible/filtered candidates left fewer rows than requested while live rows remain, fallback safely.
+	if len(matched) < need && len(hits) < h.Len() {
 		return v.initFallback()
 	}
 

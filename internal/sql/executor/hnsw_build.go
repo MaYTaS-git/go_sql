@@ -152,6 +152,55 @@ func (h *HNSWIndex) BuildBulk(pks [][]byte, rawVecs [][]float64) {
 		}()
 	}
 	wg.Wait()
+	h.repairOrphansLocked()
+}
+
+// repairOrphansLocked ensures early outliers/low-indegree nodes link bidirectionally with their true neighbors in the completed graph.
+func (h *HNSWIndex) repairOrphansLocked() {
+	n := len(h.levels)
+	if n <= 1 || h.entryID < 0 {
+		return
+	}
+	inDeg := make([]int32, n)
+	for u := 0; u < n; u++ {
+		base := u * h.m0Cap
+		cnt := int(h.l0Counts[u])
+		for i := 0; i < cnt; i++ {
+			if nb := h.l0Neighbors[base+i]; nb >= 0 && int(nb) < n {
+				inDeg[nb]++
+			}
+		}
+	}
+	sc := hnswScratchPool.Get().(*hnswScratch)
+	sc.ensureNodes(n)
+	defer hnswScratchPool.Put(sc)
+
+	for id := 0; id < n; id++ {
+		if int32(id) == h.entryID || inDeg[id] > 3 || h.deleted[id] {
+			continue
+		}
+		q := h.vecs[id*h.dim : (id+1)*h.dim]
+		curr := h.entryID
+		currDist := h.distPrepared32(q, curr)
+		for lc := h.maxLevel; lc >= 1; lc-- {
+			curr, currDist = h.greedyStepLocked(q, curr, currDist, lc)
+		}
+		cands := h.searchLayerLocked(q, curr, h.efConst, 0, sc)
+		added := 0
+		for _, cand := range cands {
+			nb := cand.id
+			if nb < 0 || nb == int32(id) {
+				continue
+			}
+			h.addEdgeLocked(int32(id), nb, 0)
+			h.addEdgeLocked(nb, int32(id), 0)
+			inDeg[id]++
+			added++
+			if added >= 4 {
+				break
+			}
+		}
+	}
 }
 
 func (h *HNSWIndex) insertPreallocNode(id int32, entryMu *sync.Mutex, sc *hnswScratch) {

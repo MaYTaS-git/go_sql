@@ -95,14 +95,7 @@ func tryFastInsertParams(w io.Writer, stmt *parser.InsertStmt, tbl *catalog.Tabl
 
 	for i := range tbl.Columns {
 		c := &tbl.Columns[i]
-		if (!specStack[i] || rowVals[i] == nil) && c.IsSerial {
-			if rowVals[i] == nil {
-				rowVals[i] = tbl.NextAutoID()
-			}
-		} else if !specStack[i] && c.DefaultValue != nil {
-			rowVals[i] = resolveDefaultRuntime(c.DefaultValue)
-		}
-		rowVals[i] = coerceValueForColumn(rowVals[i], c.Type)
+		rowVals[i] = resolveInsertColVal(tbl, c, specStack[i], rowVals[i])
 		if !c.Nullable && rowVals[i] == nil {
 			err := fmt.Errorf("null value in column %q of relation %q violates not-null constraint", c.Name, tbl.Name)
 			_ = WriteErrorResponse(w, "ERROR", "23502", err.Error())

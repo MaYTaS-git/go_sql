@@ -210,3 +210,33 @@ func checkBatchUniqueOnly(rows []BatchRow) error {
 	}
 	return nil
 }
+
+// MaxTableInt64PK seeks the highest persisted 8-byte integer PK for tableID, if any.
+func (e *Engine) MaxTableInt64PK(tableID uint32) (int64, bool) {
+	if e == nil {
+		return 0, false
+	}
+	prefix := EncodeTablePrefix(tableID)
+	upper := EncodeTableUpperBound(tableID)
+	iter, err := e.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: upper})
+	if err != nil {
+		return 0, false
+	}
+	defer iter.Close()
+	if !iter.Last() {
+		return 0, false
+	}
+	key := iter.Key()
+	if len(key) < 14 {
+		return 0, false
+	}
+	pk := key[6 : len(key)-8]
+	if len(pk) != 8 {
+		return 0, false
+	}
+	v, _, err := DecodeInt64(pk)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}

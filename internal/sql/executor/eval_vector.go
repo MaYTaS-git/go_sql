@@ -23,13 +23,13 @@ func CompileVectorPredicate(expr parser.Expression, schema []catalog.Column) Vec
 	case *parser.BinaryOpExpr:
 		if colRef, ok := e.Left.(*parser.ColumnRefExpr); ok {
 			if lit, ok := e.Right.(*parser.LiteralExpr); ok {
-				if colIdx := findColIndex(schema, colRef.Name); colIdx >= 0 {
+				if colIdx := resolveColumnIndex(schema, colRef.Table, colRef.Name); colIdx >= 0 {
 					return makeComparisonKernel(colIdx, e.Op, lit, schema[colIdx].Type)
 				}
 			}
 			if colRef2, ok := e.Right.(*parser.ColumnRefExpr); ok {
-				if c1 := findColIndex(schema, colRef.Name); c1 >= 0 {
-					if c2 := findColIndex(schema, colRef2.Name); c2 >= 0 {
+				if c1 := resolveColumnIndex(schema, colRef.Table, colRef.Name); c1 >= 0 {
+					if c2 := resolveColumnIndex(schema, colRef2.Table, colRef2.Name); c2 >= 0 {
 						return makeColColComparisonKernel(c1, c2, e.Op, schema[c1].Type, schema[c2].Type)
 					}
 				}
@@ -37,7 +37,7 @@ func CompileVectorPredicate(expr parser.Expression, schema []catalog.Column) Vec
 		}
 		if colRef, ok := e.Right.(*parser.ColumnRefExpr); ok {
 			if lit, ok := e.Left.(*parser.LiteralExpr); ok {
-				if colIdx := findColIndex(schema, colRef.Name); colIdx >= 0 {
+				if colIdx := resolveColumnIndex(schema, colRef.Table, colRef.Name); colIdx >= 0 {
 					return makeComparisonKernel(colIdx, flipOp(e.Op), lit, schema[colIdx].Type)
 				}
 			}
@@ -78,14 +78,9 @@ func flipOp(op string) string {
 	}
 }
 
+// findColIndex retained for backwards compatibility; use resolveColumnIndex for qualified lookups.
 func findColIndex(schema []catalog.Column, name string) int {
-	lowered := strings.ToLower(name)
-	for i, c := range schema {
-		if strings.ToLower(c.Name) == lowered {
-			return i
-		}
-	}
-	return -1
+	return resolveColumnIndex(schema, "", name)
 }
 
 type andVectorKernel struct {

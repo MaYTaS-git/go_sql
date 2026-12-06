@@ -62,6 +62,7 @@ func Open(dataDir string, opts Options) (*DB, error) {
 	cat := catalog.NewCatalog()
 	if !opts.InMemory && dataDir != ":memory:" && dataDir != "" {
 		_ = cat.LoadFromStorage(eng)
+		pgwire.SyncCatalogSequences(cat, eng)
 	}
 	return &DB{
 		engine: eng,
@@ -77,11 +78,17 @@ func OpenInMemory() (*DB, error) {
 	return Open(":memory:", opts)
 }
 
-// Close flushes and shuts down the embedded storage engine.
+// Close flushes and shuts down the embedded storage engine idempotently.
 func (db *DB) Close() error {
 	if db.engine != nil {
-		executor.GlobalColumnCache.PersistEngineSnapshots(db.engine)
-		return db.engine.Close()
+		eng := db.engine
+		db.engine = nil
+		if !eng.IsInMemory() {
+			_ = db.cat.SaveToStorage(eng)
+		}
+		executor.GlobalColumnCache.PersistEngineSnapshots(eng)
+		executor.GlobalHNSW.PersistEngineIndexes(eng)
+		return eng.Close()
 	}
 	return nil
 }
@@ -92,6 +99,9 @@ func (db *DB) Exec(ctx context.Context, query string, args ...any) (int64, error
 	stmt, err := db.parseCached(query)
 	if err != nil {
 		return 0, err
+	}
+	if ts, isTxn := stmt.(*parser.TxnStmt); isTxn {
+		return 0, fmt.Errorf("explicit transaction statement %q requires DB.Begin()", strings.ToUpper(ts.Action))
 	}
 	if len(args) > 0 {
 		if affected, ok, err := db.tryFastExec(stmt, args); ok {

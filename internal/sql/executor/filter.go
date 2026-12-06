@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"fmt"
+
 	"gosql/internal/catalog"
 	"gosql/internal/sql/parser"
 )
@@ -30,6 +32,11 @@ func NewFilterExecutor(child Executor, predicate parser.Expression) *FilterExecu
 }
 
 func (f *FilterExecutor) Init() error {
+	if f.predicate != nil {
+		if m := findMissingColInExpr(f.predicate, f.child.Schema()); m != "" {
+			return fmt.Errorf("column %q does not exist", m)
+		}
+	}
 	return f.child.Init()
 }
 

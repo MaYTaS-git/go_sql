@@ -10,14 +10,15 @@ import (
 
 // AggregateExecutor performs streaming grouped or scalar aggregations without buffering input rows.
 type AggregateExecutor struct {
-	child   Executor
-	groupBy []parser.Expression
-	items   []parser.SelectItem
-	having  parser.Expression
-	schema  []catalog.Column
-	rows    [][]any
-	pos     int
-	chunk   *BatchChunk
+	child    Executor
+	groupBy  []parser.Expression
+	items    []parser.SelectItem
+	having   parser.Expression
+	schema   []catalog.Column
+	compound *compoundAggPlan
+	rows     [][]any
+	pos      int
+	chunk    *BatchChunk
 }
 
 // NewAggregateExecutor creates a streaming aggregate execution operator.
@@ -61,8 +62,11 @@ func NewAggregateExecutorWithHaving(child Executor, groupBy []parser.Expression,
 			if ci := resolveColumnIndex(childSchema, cr.Table, cr.Name); ci >= 0 {
 				colType = childSchema[ci].Type
 			}
-		} else if name == "" {
-			name = fmt.Sprintf("col_%d", i+1)
+		} else {
+			colType = inferExprType(item.Expr, childSchema)
+			if name == "" {
+				name = fmt.Sprintf("col_%d", i+1)
+			}
 		}
 
 		outSchema = append(outSchema, catalog.Column{
@@ -73,11 +77,12 @@ func NewAggregateExecutorWithHaving(child Executor, groupBy []parser.Expression,
 	}
 
 	return &AggregateExecutor{
-		child:   child,
-		groupBy: groupBy,
-		items:   items,
-		having:  having,
-		schema:  outSchema,
+		child:    child,
+		groupBy:  groupBy,
+		items:    items,
+		having:   having,
+		schema:   outSchema,
+		compound: buildCompoundAggPlan(items, having, outSchema, childSchema),
 	}
 }
 
@@ -91,28 +96,22 @@ func isAggregateFunc(name string) bool {
 }
 
 func (a *AggregateExecutor) initGroupStates(childSchema []catalog.Column) []aggItemState {
-	states := make([]aggItemState, len(a.items))
+	extra := 0
+	if a.compound != nil {
+		extra = len(a.compound.extraExprs)
+	}
+	states := make([]aggItemState, len(a.items)+extra)
 	for i, item := range a.items {
 		fn, ok := item.Expr.(*parser.FuncCallExpr)
 		if !ok || !isAggregateFunc(fn.Name) {
 			continue
 		}
-		st := aggItemState{
-			fnName:   strings.ToUpper(fn.Name),
-			isStar:   fn.IsStar,
-			distinct: fn.Distinct,
-			argCol:   -1,
+		states[i] = initSingleAggState(fn, childSchema)
+	}
+	if a.compound != nil {
+		for j, fn := range a.compound.extraExprs {
+			states[len(a.items)+j] = initSingleAggState(fn, childSchema)
 		}
-		if len(fn.Args) > 0 {
-			st.argExpr = fn.Args[0]
-			if cr, ok := fn.Args[0].(*parser.ColumnRefExpr); ok {
-				st.argCol = resolveColumnIndex(childSchema, cr.Table, cr.Name)
-			}
-		}
-		if st.distinct {
-			st.seen = make(map[string]struct{})
-		}
-		states[i] = st
 	}
 	return states
 }
@@ -138,7 +137,7 @@ func (a *AggregateExecutor) Init() error {
 			}
 			a.accumulateScalarChunk(chunk, childSchema, states, rowBuf)
 		}
-		outRow := finalizeGroup(a.items, childSchema, nil, states)
+		outRow := finalizeGroupCompound(a.items, a.compound, childSchema, nil, states)
 		a.rows = [][]any{outRow}
 		return nil
 	}
@@ -146,20 +145,22 @@ func (a *AggregateExecutor) Init() error {
 	if a.having != nil {
 		a.having = rewriteHavingExpr(a.having, a.items, a.schema)
 	}
-	if spec, ok := compileFastGroupSpec(a.groupBy, a.items, childSchema, a.schema); ok {
-		tbl := newFastGroupTable(spec)
-		for {
-			chunk, err := a.child.Next()
-			if err != nil {
-				return err
+	if a.compound == nil && !exprHasAggCall(a.having) {
+		if spec, ok := compileFastGroupSpec(a.groupBy, a.items, childSchema, a.schema); ok {
+			tbl := newFastGroupTable(spec)
+			for {
+				chunk, err := a.child.Next()
+				if err != nil {
+					return err
+				}
+				if chunk == nil {
+					break
+				}
+				tbl.accumulateChunk(chunk)
 			}
-			if chunk == nil {
-				break
-			}
-			tbl.accumulateChunk(chunk)
+			a.rows = tbl.materialize(a.having)
+			return nil
 		}
-		a.rows = tbl.materialize(a.having)
-		return nil
 	}
 
 	groups := make(map[string]*aggGroup)
@@ -214,9 +215,13 @@ func (a *AggregateExecutor) Init() error {
 
 	for _, key := range groupOrder {
 		grp := groups[key]
-		outRow := finalizeGroup(a.items, childSchema, grp.firstRow, grp.states)
+		outRow, evalSchema, evalRow := finalizeGroupCompoundRow(a.items, a.compound, childSchema, grp.firstRow, grp.states)
 		if a.having != nil {
-			res, err := EvalRow(a.having, a.schema, outRow)
+			hExpr, hSchema, hRow := a.having, a.schema, outRow
+			if a.compound != nil && a.compound.evalHaving != nil {
+				hExpr, hSchema, hRow = a.compound.evalHaving, evalSchema, evalRow
+			}
+			res, err := EvalRow(hExpr, hSchema, hRow)
 			if err != nil {
 				continue
 			}
@@ -228,45 +233,6 @@ func (a *AggregateExecutor) Init() error {
 		a.rows = append(a.rows, outRow)
 	}
 	return nil
-}
-
-func rewriteHavingExpr(expr parser.Expression, items []parser.SelectItem, outSchema []catalog.Column) parser.Expression {
-	if expr == nil {
-		return nil
-	}
-	switch e := expr.(type) {
-	case *parser.FuncCallExpr:
-		for i, it := range items {
-			if fn, ok := it.Expr.(*parser.FuncCallExpr); ok && i < len(outSchema) && sameFuncCall(fn, e) {
-				return &parser.ColumnRefExpr{Name: outSchema[i].Name}
-			}
-		}
-		return expr
-	case *parser.BinaryOpExpr:
-		return &parser.BinaryOpExpr{
-			Left:  rewriteHavingExpr(e.Left, items, outSchema),
-			Op:    e.Op,
-			Right: rewriteHavingExpr(e.Right, items, outSchema),
-		}
-	case *parser.UnaryOpExpr:
-		return &parser.UnaryOpExpr{Op: e.Op, Expr: rewriteHavingExpr(e.Expr, items, outSchema)}
-	default:
-		return expr
-	}
-}
-
-func sameFuncCall(a, b *parser.FuncCallExpr) bool {
-	if !strings.EqualFold(a.Name, b.Name) || a.IsStar != b.IsStar || len(a.Args) != len(b.Args) {
-		return false
-	}
-	for i := range a.Args {
-		ca, okA := a.Args[i].(*parser.ColumnRefExpr)
-		cb, okB := b.Args[i].(*parser.ColumnRefExpr)
-		if !okA || !okB || !strings.EqualFold(ca.Name, cb.Name) {
-			return false
-		}
-	}
-	return true
 }
 
 func (a *AggregateExecutor) Schema() []catalog.Column { return a.schema }

@@ -29,6 +29,7 @@ type Rows struct {
 	rawPayload []byte
 	numCols    int
 	closed     bool
+	err        error
 }
 
 // Columns returns the output column metadata for the query result.
@@ -60,7 +61,11 @@ func (r *Rows) Next() bool {
 	r.rowIdx++
 	for r.chunk == nil || r.rowIdx >= r.chunk.Length {
 		ch, err := r.plan.Next()
-		if err != nil || ch == nil {
+		if err != nil {
+			r.err = err
+			return false
+		}
+		if ch == nil {
 			return false
 		}
 		r.chunk = ch
@@ -68,6 +73,9 @@ func (r *Rows) Next() bool {
 	}
 	return true
 }
+
+// Err returns the execution error, if any, encountered during Next iteration.
+func (r *Rows) Err() error { return r.err }
 
 // Scan copies the current row column values into dest pointers.
 func (r *Rows) Scan(dest ...any) error {
@@ -102,6 +110,9 @@ func (r *Rows) Close() error {
 	if r.txn != nil {
 		_ = r.txn.Rollback()
 		r.txn = nil
+	}
+	if err == nil {
+		err = r.err
 	}
 	return err
 }

@@ -32,7 +32,7 @@ func HandleDelete(w io.Writer, stmt *parser.DeleteStmt, formats []int16, sendDes
 	targets, err := collectMatchingRows(tbl, stmt.Where, slotToOut, txn, session.Engine)
 	if err != nil {
 		rollbackIfImp()
-		_ = WriteErrorResponse(w, "ERROR", "XX000", err.Error())
+		_ = WriteErrorResponse(w, "ERROR", mapRuntimeErrCode(err), err.Error())
 		return err
 	}
 

@@ -99,8 +99,12 @@ func (s *Stmt) execFastInsertBatchLocked(tbl *catalog.Table, ins *parser.InsertS
 			if !c.Nullable && row[i] == nil && !c.IsSerial {
 				return 0, fmt.Errorf("null value violates not-null constraint on %s", c.Name)
 			}
-			if c.IsSerial && row[i] == nil {
-				row[i] = tbl.NextAutoID()
+			if c.IsSerial {
+				if row[i] == nil {
+					row[i] = tbl.NextAutoID()
+				} else if iv, ok := asInt64Val(row[i]); ok {
+					tbl.EnsureAutoIDAtLeast(iv)
+				}
 			}
 		}
 		pkStart := len(sc.pkSlab)

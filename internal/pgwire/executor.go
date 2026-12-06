@@ -127,7 +127,7 @@ func handleSelectStmt(w io.Writer, stmt *parser.SelectStmt, resultFormats []int1
 		if isImplicit {
 			_ = txn.Rollback()
 		}
-		_ = WriteErrorResponse(w, "ERROR", "42000", err.Error())
+		_ = WriteErrorResponse(w, "ERROR", mapPlanErrCode(err), err.Error())
 		return err
 	}
 	defer plan.Close()
@@ -136,7 +136,11 @@ func handleSelectStmt(w io.Writer, stmt *parser.SelectStmt, resultFormats []int1
 		if isImplicit {
 			_ = txn.Rollback()
 		}
-		_ = WriteErrorResponse(w, "ERROR", "XX000", err.Error())
+		code := mapPlanErrCode(err)
+		if code == "42000" {
+			code = "XX000"
+		}
+		_ = WriteErrorResponse(w, "ERROR", code, err.Error())
 		return err
 	}
 

@@ -2,7 +2,6 @@ package executor
 
 import (
 	"fmt"
-	"math"
 	"strings"
 
 	"gosql/internal/catalog"
@@ -102,46 +101,40 @@ func accumulateValue(st *aggItemState, v any) {
 }
 
 func finalizeGroup(items []parser.SelectItem, childSchema []catalog.Column, firstRow []any, states []aggItemState) []any {
+	return finalizeGroupCompound(items, nil, childSchema, firstRow, states)
+}
+
+func finalizeGroupCompound(items []parser.SelectItem, comp *compoundAggPlan, childSchema []catalog.Column, firstRow []any, states []aggItemState) []any {
+	out, _, _ := finalizeGroupCompoundRow(items, comp, childSchema, firstRow, states)
+	return out
+}
+
+func finalizeGroupCompoundRow(items []parser.SelectItem, comp *compoundAggPlan, childSchema []catalog.Column, firstRow []any, states []aggItemState) ([]any, []catalog.Column, []any) {
+	evalItems := items
+	evalSchema := childSchema
+	evalRow := firstRow
+	if comp != nil && len(comp.extraCols) > 0 {
+		evalItems = comp.evalItems
+		evalSchema = make([]catalog.Column, 0, len(childSchema)+len(comp.extraCols))
+		evalSchema = append(evalSchema, childSchema...)
+		evalSchema = append(evalSchema, comp.extraCols...)
+		evalRow = make([]any, len(childSchema)+len(comp.extraCols))
+		copy(evalRow, firstRow)
+		for j := range comp.extraCols {
+			evalRow[len(childSchema)+j] = evalAggStateValue(&states[len(items)+j])
+		}
+	}
+
 	out := make([]any, len(items))
-	for i, item := range items {
+	for i, item := range evalItems {
 		st := &states[i]
 		if st.fnName == "" {
-			if firstRow != nil {
-				out[i], _ = EvalRow(item.Expr, childSchema, firstRow)
+			if evalRow != nil || comp != nil {
+				out[i], _ = EvalRow(item.Expr, evalSchema, evalRow)
 			}
 			continue
 		}
-		switch st.fnName {
-		case "COUNT":
-			out[i] = st.count
-		case "SUM":
-			if !st.hasSum {
-				out[i] = nil
-			} else if !math.IsNaN(st.sum) {
-				out[i] = st.sum
-			}
-		case "AVG":
-			if st.count == 0 {
-				out[i] = nil
-			} else {
-				out[i] = st.sum / float64(st.count)
-			}
-		case "MIN":
-			out[i] = st.minVal
-		case "MAX":
-			out[i] = st.maxVal
-		case "ARRAY_AGG":
-			var sb strings.Builder
-			sb.WriteByte('{')
-			for ai, av := range st.arrVals {
-				if ai > 0 {
-					sb.WriteByte(',')
-				}
-				sb.WriteString(fmt.Sprintf("%v", av))
-			}
-			sb.WriteByte('}')
-			out[i] = sb.String()
-		}
+		out[i] = evalAggStateValue(st)
 	}
-	return out
+	return out, evalSchema, evalRow
 }

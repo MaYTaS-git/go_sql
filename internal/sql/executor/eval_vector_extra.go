@@ -119,7 +119,7 @@ func compileExtraVectorPredicate(expr parser.Expression, schema []catalog.Column
 	switch e := expr.(type) {
 	case *parser.IsNullExpr:
 		if cr, ok := e.Expr.(*parser.ColumnRefExpr); ok {
-			if ci := findColIndex(schema, cr.Name); ci >= 0 {
+			if ci := resolveColumnIndex(schema, cr.Table, cr.Name); ci >= 0 {
 				return &isNullVectorKernel{colIdx: ci, not: e.Not}
 			}
 		}
@@ -134,7 +134,7 @@ func compileExtraVectorPredicate(expr parser.Expression, schema []catalog.Column
 			if cr, ok := e.Expr.(*parser.ColumnRefExpr); ok {
 				if l1, ok1 := e.Low.(*parser.LiteralExpr); ok1 {
 					if l2, ok2 := e.High.(*parser.LiteralExpr); ok2 {
-						if ci := findColIndex(schema, cr.Name); ci >= 0 {
+						if ci := resolveColumnIndex(schema, cr.Table, cr.Name); ci >= 0 {
 							dt := schema[ci].Type
 							if isIntType(dt) {
 								if lo, okLo := toInt64Lit(l1.Value); okLo {
@@ -162,7 +162,7 @@ func compileExtraVectorPredicate(expr parser.Expression, schema []catalog.Column
 	case *parser.InExpr:
 		if !e.Not && e.Subquery == nil && len(e.Values) > 0 && len(e.Values) <= 256 {
 			if cr, ok := e.Expr.(*parser.ColumnRefExpr); ok {
-				if ci := findColIndex(schema, cr.Name); ci >= 0 {
+				if ci := resolveColumnIndex(schema, cr.Table, cr.Name); ci >= 0 {
 					return compileInKernel(ci, schema[ci].Type, e.Values)
 				}
 			}

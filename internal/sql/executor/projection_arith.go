@@ -1,6 +1,12 @@
 package executor
 
-import "gosql/internal/catalog"
+import (
+	"errors"
+
+	"gosql/internal/catalog"
+)
+
+var errDivZero = errors.New("division by zero")
 
 func copyColumnSlice(src, dst *ColumnVector, in *BatchChunk) {
 	n := in.Length
@@ -65,7 +71,7 @@ type projIntColLit struct {
 	lit   int64
 }
 
-func (k *projIntColLit) evalProj(in *BatchChunk, out *ColumnVector) {
+func (k *projIntColLit) evalProj(in *BatchChunk, out *ColumnVector) error {
 	src := &in.Columns[k.inCol]
 	n := in.Length
 	for i := range n {
@@ -88,6 +94,7 @@ func (k *projIntColLit) evalProj(in *BatchChunk, out *ColumnVector) {
 			out.Int64s[i] = v * k.lit
 		}
 	}
+	return nil
 }
 
 type projIntLitCol struct {
@@ -96,7 +103,7 @@ type projIntLitCol struct {
 	lit   int64
 }
 
-func (k *projIntLitCol) evalProj(in *BatchChunk, out *ColumnVector) {
+func (k *projIntLitCol) evalProj(in *BatchChunk, out *ColumnVector) error {
 	src := &in.Columns[k.inCol]
 	n := in.Length
 	for i := range n {
@@ -119,6 +126,7 @@ func (k *projIntLitCol) evalProj(in *BatchChunk, out *ColumnVector) {
 			out.Int64s[i] = k.lit * v
 		}
 	}
+	return nil
 }
 
 type projIntColCol struct {
@@ -126,7 +134,7 @@ type projIntColCol struct {
 	op     string
 }
 
-func (k *projIntColCol) evalProj(in *BatchChunk, out *ColumnVector) {
+func (k *projIntColCol) evalProj(in *BatchChunk, out *ColumnVector) error {
 	s1, s2 := &in.Columns[k.c1], &in.Columns[k.c2]
 	n := in.Length
 	for i := range n {
@@ -149,6 +157,7 @@ func (k *projIntColCol) evalProj(in *BatchChunk, out *ColumnVector) {
 			out.Int64s[i] = a * b
 		}
 	}
+	return nil
 }
 
 type projFloatColLit struct {
@@ -158,7 +167,7 @@ type projFloatColLit struct {
 	lit     float64
 }
 
-func (k *projFloatColLit) evalProj(in *BatchChunk, out *ColumnVector) {
+func (k *projFloatColLit) evalProj(in *BatchChunk, out *ColumnVector) error {
 	src := &in.Columns[k.inCol]
 	n := in.Length
 	for i := range n {
@@ -177,8 +186,7 @@ func (k *projFloatColLit) evalProj(in *BatchChunk, out *ColumnVector) {
 			v = src.Float64s[actual]
 		}
 		if k.op == "/" && k.lit == 0 {
-			out.Nulls[i] = true
-			continue
+			return errDivZero
 		}
 		out.Nulls[i] = false
 		switch k.op {
@@ -192,6 +200,7 @@ func (k *projFloatColLit) evalProj(in *BatchChunk, out *ColumnVector) {
 			out.Float64s[i] = v / k.lit
 		}
 	}
+	return nil
 }
 
 type projFloatLitCol struct {
@@ -201,7 +210,7 @@ type projFloatLitCol struct {
 	lit     float64
 }
 
-func (k *projFloatLitCol) evalProj(in *BatchChunk, out *ColumnVector) {
+func (k *projFloatLitCol) evalProj(in *BatchChunk, out *ColumnVector) error {
 	src := &in.Columns[k.inCol]
 	n := in.Length
 	for i := range n {
@@ -220,8 +229,7 @@ func (k *projFloatLitCol) evalProj(in *BatchChunk, out *ColumnVector) {
 			v = src.Float64s[actual]
 		}
 		if k.op == "/" && v == 0 {
-			out.Nulls[i] = true
-			continue
+			return errDivZero
 		}
 		out.Nulls[i] = false
 		switch k.op {
@@ -235,6 +243,7 @@ func (k *projFloatLitCol) evalProj(in *BatchChunk, out *ColumnVector) {
 			out.Float64s[i] = k.lit / v
 		}
 	}
+	return nil
 }
 
 type projFloatColCol struct {
@@ -243,7 +252,7 @@ type projFloatColCol struct {
 	op         string
 }
 
-func (k *projFloatColCol) evalProj(in *BatchChunk, out *ColumnVector) {
+func (k *projFloatColCol) evalProj(in *BatchChunk, out *ColumnVector) error {
 	s1, s2 := &in.Columns[k.c1], &in.Columns[k.c2]
 	n := in.Length
 	for i := range n {
@@ -267,8 +276,7 @@ func (k *projFloatColCol) evalProj(in *BatchChunk, out *ColumnVector) {
 			b = s2.Float64s[actual]
 		}
 		if k.op == "/" && b == 0 {
-			out.Nulls[i] = true
-			continue
+			return errDivZero
 		}
 		out.Nulls[i] = false
 		switch k.op {
@@ -282,4 +290,5 @@ func (k *projFloatColCol) evalProj(in *BatchChunk, out *ColumnVector) {
 			out.Float64s[i] = a / b
 		}
 	}
+	return nil
 }

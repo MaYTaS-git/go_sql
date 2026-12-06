@@ -53,6 +53,9 @@ func ExtractVectorOrderExpr(expr parser.Expression) (col *parser.ColumnRefExpr, 
 }
 
 func evalConstVec(expr parser.Expression) ([]float64, bool) {
+	if vl, ok := expr.(*parser.VectorLiteralExpr); ok && len(vl.Values) > 0 {
+		return vl.Values, true
+	}
 	lit, ok := expr.(*parser.LiteralExpr)
 	if !ok {
 		return nil, false

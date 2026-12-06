@@ -78,15 +78,9 @@ func HandleInsert(w io.Writer, stmt *parser.InsertStmt, formats []int16, sendDes
 			specified[pos] = true
 		}
 
-		for i, c := range tbl.Columns {
-			if (!specified[i] || rowVals[i] == nil) && c.IsSerial {
-				if rowVals[i] == nil {
-					rowVals[i] = tbl.NextAutoID()
-				}
-			} else if !specified[i] && c.DefaultValue != nil {
-				rowVals[i] = resolveDefaultRuntime(c.DefaultValue)
-			}
-			rowVals[i] = coerceValueForColumn(rowVals[i], c.Type)
+		for i := range tbl.Columns {
+			c := &tbl.Columns[i]
+			rowVals[i] = resolveInsertColVal(tbl, c, specified[i], rowVals[i])
 			if !c.Nullable && rowVals[i] == nil {
 				rollbackIfImp()
 				err := fmt.Errorf("null value in column %q of relation %q violates not-null constraint", c.Name, tbl.Name)
@@ -216,7 +210,7 @@ func HandleUpdate(w io.Writer, stmt *parser.UpdateStmt, formats []int16, sendDes
 	targets, err := collectMatchingRows(tbl, stmt.Where, slotToOut, txn, session.Engine)
 	if err != nil {
 		rollbackIfImp()
-		_ = WriteErrorResponse(w, "ERROR", "XX000", err.Error())
+		_ = WriteErrorResponse(w, "ERROR", mapRuntimeErrCode(err), err.Error())
 		return err
 	}
 

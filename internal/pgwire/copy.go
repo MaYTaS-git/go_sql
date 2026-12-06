@@ -114,15 +114,9 @@ func handleCopyStmt(w io.Writer, stmt *parser.CopyStmt, session *Session) error 
 			}
 			spec[pos] = true
 		}
-		for i, c := range tbl.Columns {
-			if (!spec[i] || rowVals[i] == nil) && c.IsSerial {
-				if rowVals[i] == nil {
-					rowVals[i] = tbl.NextAutoID()
-				}
-			} else if !spec[i] && c.DefaultValue != nil {
-				rowVals[i] = resolveDefaultRuntime(c.DefaultValue)
-			}
-			rowVals[i] = coerceValueForColumn(rowVals[i], c.Type)
+		for i := range tbl.Columns {
+			c := &tbl.Columns[i]
+			rowVals[i] = resolveInsertColVal(tbl, c, spec[i], rowVals[i])
 			if !c.Nullable && rowVals[i] == nil {
 				return fmt.Errorf("null value in column %q violates not-null constraint", c.Name)
 			}

@@ -168,6 +168,17 @@ func (h *HNSWIndex) Search(query []float64, k, ef int) []VectorHit {
 	}
 	q := sc.qBuf
 
+	if len(h.levels) <= 256 {
+		sc.outBuf = sc.outBuf[:0]
+		for id := range h.levels {
+			if !h.deleted[id] {
+				sc.outBuf = append(sc.outBuf, distNode{id: int32(id), dist: h.distPrepared32(q, int32(id))})
+			}
+		}
+		sortDistNodesAsc(sc.outBuf)
+		return h.collectHits(sc.outBuf, k)
+	}
+
 	curr := h.entryID
 	currDist := h.distPrepared32(q, curr)
 	for lc := h.maxLevel; lc >= 1; lc-- {
@@ -177,7 +188,10 @@ func (h *HNSWIndex) Search(query []float64, k, ef int) []VectorHit {
 		ef += min(delGap, k*2)
 	}
 	cands := h.searchLayerLocked(q, curr, ef, 0, sc)
+	return h.collectHits(cands, k)
+}
 
+func (h *HNSWIndex) collectHits(cands []distNode, k int) []VectorHit {
 	hits := make([]VectorHit, 0, min(k, len(cands)))
 	for i := range cands {
 		id := cands[i].id

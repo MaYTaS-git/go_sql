@@ -138,9 +138,20 @@ func (t *Table) PKColIndex() int {
 
 // NextAutoID atomically increments and returns the next SERIAL sequence value.
 func (t *Table) NextAutoID() int64 {
-	v := t.autoSeq.Add(1)
-	t.AutoIncr = v
-	return v
+	return t.autoSeq.Add(1)
+}
+
+// EnsureAutoIDAtLeast advances the atomic sequence counter to at least v.
+func (t *Table) EnsureAutoIDAtLeast(v int64) {
+	for {
+		cur := t.autoSeq.Load()
+		if cur >= v {
+			return
+		}
+		if t.autoSeq.CompareAndSwap(cur, v) {
+			return
+		}
+	}
 }
 
 // AddColumn adds a new column to the table schema without disturbing existing column slots.

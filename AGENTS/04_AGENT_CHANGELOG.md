@@ -266,3 +266,32 @@
     - 100K Top-10 Sort: GoSQL **`500.1M rows/s` (`200 µs` Mem)** / **`285.1M` (`351 µs` Disk)** vs DuckDB (`8.14 ms` / `6.74 ms`), SQLite C (`20.0 ms`); 1M Top-10 Sort Warm **`4.98B rows/s` (`201 µs`)** vs DuckDB (`2.84–3.21 ms`).
     - 1M Filter+Agg (`balance > 5M AND active = 1`): GoSQL **`610.6M rows/s` (`1.638 ms`)** vs DuckDB (`462.8M` Mem / `540.6M` Disk); 1M single-filter fused branchless **`5.62B rows/s` (`178 µs`)**; 100K `INNER JOIN` **`4.91M rows/s` (`20 ms` Mem)** vs DuckDB (`45.3–54.4 ms`), SQLite C (`66–67 ms`).
     - HNSW 10K 128D Vector Search: **`165 ms`** Mem / **`197 ms`** Disk build, **`11.06 µs/query`** (**`90,416 QPS`** Mem) / **`19.96 µs/query`** (**`50,100 QPS`** Disk).
+
+
+---
+
+### Live Server End-to-End Verification & Bug Fixes
+- **SQL & Wire Protocol Fixes:**
+  - `internal/sql/executor/aggregate_compound.go`, `aggregate.go`, `aggregate_helpers.go`: Added `buildCompoundAggPlan` / `finalizeGroupCompound` so expressions wrapping aggregate calls (e.g. `CASE WHEN SUM(x) = 30 ...`) compute aggregate sub-expressions cleanly before outer expression evaluation.
+  - `internal/sql/executor/projection.go`: Added `CaseExpr` type inference (`inferExprType`) and upfront missing-column error reporting (`missingCol` in `ProjectionExecutor.Init`) instead of returning `nil`.
+  - `internal/pgwire/dml_raw.go`, `executor.go`, `extended_helpers.go`: Added `mapPlanErrCode` to map missing relation/column errors from planner/`plan.Init()` to PostgreSQL SQLSTATE `42P01`/`42703` instead of generic `42000`.
+  - `internal/sql/executor/eval_vector.go`, `eval_vector_extra.go`: Replaced table-unaware `findColIndex(schema, cr.Name)` calls with `resolveColumnIndex(schema, cr.Table, cr.Name)` so comma implicit joins and qualified predicates (`a.cid = b.id`) resolve duplicate column names (`id`) accurately.
+  - `internal/sql/executor/sort_vector.go`: Added `*parser.VectorLiteralExpr` support in `evalConstVec` so `ORDER BY vec <=> '[...]' LIMIT K` works with inline vector literals on both exact scan and HNSW index paths.
+- **Verification:**
+  - `ALL_FILES_LE_300_OK`, `go vet ./...`, `go test -count=1 ./...` (including [live_regressions_test.go](file:///C:/Users/rohit/Desktop/satyam/projects/go_sql/pkg/gosql/live_regressions_test.go)), rebuilt `gosql.exe`, and executed the full 15-section live PGWire + HTTP telemetry E2E test suite (`ALL LIVE SERVER TESTS PASSED CLEANLY!`).
+
+
+---
+
+### Durability, Error Propagation & Multi-Phase Restart / Crash-Recovery Confidence Pass
+- **Catalog `SERIAL` & Graceful/Crash Recovery (`internal/catalog/`, `internal/storage/`, `internal/pgwire/`, `cmd/gosql/`, `pkg/gosql/`):**
+  - `catalog/schema.go`, `catalog.go`, `persistence.go`, `storage/pk_guard.go`, `pgwire/dml_helpers.go`, `dml.go`, `dml_fast.go`, `dml_raw.go`, `dml_batch.go`, `dml_batch_direct.go`, `copy.go`, `pkg/gosql/db.go`, `fast.go`, `batch.go`, `prepared_fast.go`, `batch_cols.go`, `cmd/gosql/main.go`: Eliminated `NextAutoID()` race, synced `AutoIncr` under catalog lock & saved catalog on clean shutdown, added startup sequence recovery via `MaxTableInt64PK` (`SyncCatalogSequences`), and advanced `EnsureAutoIDAtLeast` on explicit `SERIAL` inserts across all wire and embedded insert paths.
+- **HNSW Cache Consistency & Graph Completeness (`internal/sql/executor/`):**
+  - `hnsw_persist.go`, `hnsw_registry.go`, `hnsw_build.go`, `hnsw_search.go`, `vector_scan.go`: Keyed in-memory/on-disk HNSW caches by metric, invalidated stale persisted HNSW blobs on live DML mutations (including unloaded post-restart tables via `'h'+tableID` range tombstones), flushed mutated HNSW graphs cleanly on shutdown via `PersistEngineIndexes`, added `repairOrphansLocked()` + exact small-table fallback (`<= 256` vectors), and widened candidate search/exact fallback when HNSW hits skip deleted/filtered rows.
+- **Runtime Error Propagation, Transactions & `HAVING` Aggregates (`internal/sql/executor/`, `internal/pgwire/`, `pkg/gosql/`):**
+  - `executor/eval_missing.go`, `filter.go`, `projection.go`, `projection_kernels.go`, `projection_arith.go`, `pgwire/dml.go`, `dml_upsert.go`: Validated column references upfront even on 0-row tables, propagated row and vectorized `evalProj` errors (including division by zero) instead of coercing to `NULL`, and mapped runtime column errors to SQLSTATE `42703`.
+  - `executor/aggregate_compound.go`, `aggregate.go`, `aggregate_helpers.go`, `parallel_group_agg.go`: Supported unselected/compound aggregates in `HAVING` and gated `fastGroup` / `ParallelGroupAggExecutor` cleanly when extra aggregates are present.
+  - `pkg/gosql/rows.go`, `db.go`, `tx.go`: Exposed `Rows.Err()` and returned execution errors cleanly on `Close()`; rejected stateless `db.Exec("BEGIN")` and added explicit ACID `DB.Begin()` (`*Tx`) support.
+- **Verification (`Go 1.27.3`, `CGO_ENABLED=0`, `windows/amd64`):**
+  - Added differential oracle, error-propagation, `SERIAL` persistence, multi-metric HNSW, and outlier crash-rebuild regression tests ([confidence_diff_test.go](file:///C:/Users/rohit/Desktop/satyam/projects/go_sql/pkg/gosql/confidence_diff_test.go), [confidence_hnsw_conc_test.go](file:///C:/Users/rohit/Desktop/satyam/projects/go_sql/pkg/gosql/confidence_hnsw_conc_test.go)).
+  - Verified `ALL_FILES_LE_300_OK`, `go vet ./...`, `go test -count=1 ./...` across all 10 tested Go packages, rebuilt `gosql.exe`, and passed all 3 live server lifecycle phases (full E2E + graceful `quit` restart + `Stop-Process`/kill crash recovery).

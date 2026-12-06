@@ -41,6 +41,10 @@ func NewParallelGroupAggExecutor(
 ) (*ParallelGroupAggExecutor, bool) {
 	dummyBase := &ScanExecutor{table: table, schema: table.Columns}
 	meta := NewAggregateExecutorWithHaving(dummyBase, groupBy, items, having)
+	rwHaving := rewriteHavingExpr(having, items, meta.Schema())
+	if having != nil && exprHasAggCall(rwHaving) {
+		return nil, false
+	}
 	spec, ok := compileFastGroupSpec(groupBy, items, table.Columns, meta.Schema())
 	if !ok {
 		return nil, false
@@ -51,7 +55,7 @@ func NewParallelGroupAggExecutor(
 		engine:  engine,
 		groupBy: groupBy,
 		items:   items,
-		having:  rewriteHavingExpr(having, items, meta.Schema()),
+		having:  rwHaving,
 		filter:  filter,
 		needed:  needed,
 		schema:  meta.Schema(),
@@ -220,6 +224,20 @@ func (p *ParallelGroupAggExecutor) aggOneGroupMorsel(
 	defer FreeChunk(chunk)
 	var lastPK []byte
 	readTS := p.txn.ReadTS
+	flushChunk := func() {
+		if cacheOK && !decodeNone {
+			*capOut = append(*capOut, cloneChunkForCache(chunk, p.needed))
+			*capRows += chunk.Length
+		}
+		if p.filter != nil {
+			chunk.Length = p.filter.EvalVector(chunk, chunk.SelVector[:])
+			chunk.HasSel = true
+		}
+		if chunk.Length > 0 {
+			tbl.accumulateChunk(chunk)
+		}
+		chunk.Reset()
+	}
 
 	for iter.First(); iter.Valid(); iter.Next() {
 		key := iter.Key()
@@ -243,32 +261,11 @@ func (p *ParallelGroupAggExecutor) aggOneGroupMorsel(
 		}
 		decodePayloadMasked(val, slotToOut, slotNeeded, decodeNone, chunk)
 		if chunk.Length == chunk.Capacity {
-			if cacheOK && !decodeNone {
-				*capOut = append(*capOut, cloneChunkForCache(chunk, p.needed))
-				*capRows += chunk.Length
-			}
-			if p.filter != nil {
-				chunk.Length = p.filter.EvalVector(chunk, chunk.SelVector[:])
-				chunk.HasSel = true
-			}
-			if chunk.Length > 0 {
-				tbl.accumulateChunk(chunk)
-			}
-			chunk.Reset()
+			flushChunk()
 		}
 	}
 	if chunk.Length > 0 {
-		if cacheOK && !decodeNone {
-			*capOut = append(*capOut, cloneChunkForCache(chunk, p.needed))
-			*capRows += chunk.Length
-		}
-		if p.filter != nil {
-			chunk.Length = p.filter.EvalVector(chunk, chunk.SelVector[:])
-			chunk.HasSel = true
-		}
-		if chunk.Length > 0 {
-			tbl.accumulateChunk(chunk)
-		}
+		flushChunk()
 	}
 	return tbl
 }

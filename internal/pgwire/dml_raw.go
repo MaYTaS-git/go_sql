@@ -3,6 +3,7 @@ package pgwire
 import (
 	"fmt"
 	"io"
+	"strings"
 
 	"gosql/internal/catalog"
 	"gosql/internal/sql/executor"
@@ -76,14 +77,7 @@ func handleRawInsert(w io.Writer, stmt *parser.InsertStmt, tbl *catalog.Table, s
 		}
 		for i := range tbl.Columns {
 			c := &tbl.Columns[i]
-			if (!spec[i] || rowVals[i] == nil) && c.IsSerial {
-				if rowVals[i] == nil {
-					rowVals[i] = tbl.NextAutoID()
-				}
-			} else if !spec[i] && c.DefaultValue != nil {
-				rowVals[i] = resolveDefaultRuntime(c.DefaultValue)
-			}
-			rowVals[i] = coerceValueForColumn(rowVals[i], c.Type)
+			rowVals[i] = resolveInsertColVal(tbl, c, spec[i], rowVals[i])
 			if !c.Nullable && rowVals[i] == nil {
 				err := fmt.Errorf("null value in column %q of relation %q violates not-null constraint", c.Name, tbl.Name)
 				_ = WriteErrorResponse(w, "ERROR", "23502", err.Error())
@@ -152,4 +146,58 @@ func exprHasParam(expr parser.Expression) bool {
 		}
 	}
 	return false
+}
+
+func mapPlanErrCode(err error) string {
+	if err == nil {
+		return "42000"
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "column ") && (strings.Contains(msg, "does not exist") || strings.Contains(msg, "not found")) {
+		return "42703"
+	}
+	if strings.Contains(msg, "does not exist") {
+		return "42P01"
+	}
+	return "42000"
+}
+
+func mapRuntimeErrCode(err error) string {
+	code := mapPlanErrCode(err)
+	if code == "42000" {
+		return "XX000"
+	}
+	return code
+}
+
+// SyncCatalogSequences advances each table's serial/auto-ID counter past the highest persisted integer PK.
+func SyncCatalogSequences(cat *catalog.Catalog, engine *storage.Engine) {
+	if cat == nil || engine == nil {
+		return
+	}
+	dbs := cat.ListDatabases()
+	for _, dbName := range dbs {
+		tblNames, err := cat.ListTables(dbName)
+		if err != nil {
+			continue
+		}
+		for _, tn := range tblNames {
+			tbl, err := cat.GetTable(dbName, tn)
+			if err != nil {
+				continue
+			}
+			needsSync := len(tbl.PrimaryKey) == 0
+			if !needsSync && len(tbl.PrimaryKey) == 1 {
+				if idx := tbl.PKColIndex(); idx >= 0 && tbl.Columns[idx].IsSerial {
+					needsSync = true
+				}
+			}
+			if !needsSync {
+				continue
+			}
+			if maxID, ok := engine.MaxTableInt64PK(tbl.ID); ok && maxID > 0 {
+				tbl.EnsureAutoIDAtLeast(maxID)
+			}
+		}
+	}
 }

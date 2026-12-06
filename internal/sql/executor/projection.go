@@ -19,6 +19,7 @@ type ProjectionExecutor struct {
 	passthrough  bool
 	simpleColMap []int // when every item is a direct column ref, maps outCol -> childCol
 	projKernels  []projKernel
+	missingCol   string
 }
 
 // NewProjectionExecutor creates a new projection operator.
@@ -29,6 +30,7 @@ func NewProjectionExecutor(child Executor, items []parser.SelectItem) *Projectio
 	allSimple := true
 	isPassThrough := len(items) == 1 && items[0].IsAll
 
+	var missingCol string
 	for idx, item := range items {
 		if item.IsAll {
 			for ci, c := range childSchema {
@@ -58,9 +60,17 @@ func NewProjectionExecutor(child Executor, items []parser.SelectItem) *Projectio
 				colMap = append(colMap, cIdx)
 			} else {
 				allSimple = false
+				if missingCol == "" {
+					missingCol = colRef.Name
+				}
 			}
 		} else {
 			allSimple = false
+			if missingCol == "" {
+				if m := findMissingColInExpr(item.Expr, childSchema); m != "" {
+					missingCol = m
+				}
+			}
 			colType = inferExprType(item.Expr, childSchema)
 			if name == "" {
 				if fn, ok := item.Expr.(*parser.FuncCallExpr); ok {
@@ -95,6 +105,7 @@ func NewProjectionExecutor(child Executor, items []parser.SelectItem) *Projectio
 		passthrough:  isPassThrough,
 		simpleColMap: colMap,
 		projKernels:  kernels,
+		missingCol:   missingCol,
 	}
 }
 
@@ -146,11 +157,23 @@ func inferExprType(expr parser.Expression, schema []catalog.Column) catalog.Data
 		if dt, err := catalog.ParseDataType(e.TargetType); err == nil {
 			return dt
 		}
+	case *parser.CaseExpr:
+		for _, w := range e.Whens {
+			if dt := inferExprType(w.Then, schema); dt != catalog.TypeUnknown {
+				return dt
+			}
+		}
+		if e.Else != nil {
+			return inferExprType(e.Else, schema)
+		}
 	}
 	return catalog.TypeUnknown
 }
 
 func (p *ProjectionExecutor) Init() error {
+	if p.missingCol != "" {
+		return fmt.Errorf("column %q does not exist", p.missingCol)
+	}
 	return p.child.Init()
 }
 
@@ -181,7 +204,9 @@ func (p *ProjectionExecutor) Next() (*BatchChunk, error) {
 	}
 	if p.projKernels != nil {
 		for outIdx, k := range p.projKernels {
-			k.evalProj(inChunk, &p.outChunk.Columns[outIdx])
+			if err := k.evalProj(inChunk, &p.outChunk.Columns[outIdx]); err != nil {
+				return nil, err
+			}
 		}
 		p.outChunk.Length = inChunk.Length
 		p.outChunk.RawLen = inChunk.Length
@@ -191,7 +216,9 @@ func (p *ProjectionExecutor) Next() (*BatchChunk, error) {
 	childSchema := p.child.Schema()
 	for i := 0; i < inChunk.Length; i++ {
 		inChunk.GetRow(i, p.inRow)
-		p.evalRowToOut(childSchema)
+		if err := p.evalRowToOut(childSchema); err != nil {
+			return nil, err
+		}
 		p.outChunk.AppendRow(p.outRow)
 	}
 	return p.outChunk, nil
@@ -206,7 +233,7 @@ func copyProjectedColumns(in, out *BatchChunk, colMap []int) {
 	out.RawLen = n
 }
 
-func (p *ProjectionExecutor) evalRowToOut(childSchema []catalog.Column) {
+func (p *ProjectionExecutor) evalRowToOut(childSchema []catalog.Column) error {
 	outIdx := 0
 	for _, item := range p.selectItems {
 		if item.IsAll {
@@ -220,13 +247,14 @@ func (p *ProjectionExecutor) evalRowToOut(childSchema []catalog.Column) {
 		}
 		val, err := EvalRow(item.Expr, childSchema, p.inRow)
 		if err != nil {
-			val = nil
+			return err
 		}
 		if outIdx < len(p.outRow) {
 			p.outRow[outIdx] = val
 			outIdx++
 		}
 	}
+	return nil
 }
 
 func (p *ProjectionExecutor) Close() error {

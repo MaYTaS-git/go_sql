@@ -62,8 +62,12 @@ func (db *DB) tryFastExec(stmt parser.Statement, args []any) (int64, bool, error
 		if !c.Nullable && row[i] == nil && !c.IsSerial {
 			return 0, false, nil
 		}
-		if c.IsSerial && row[i] == nil {
-			row[i] = tbl.NextAutoID()
+		if c.IsSerial {
+			if row[i] == nil {
+				row[i] = tbl.NextAutoID()
+			} else if iv, ok := asInt64Val(row[i]); ok {
+				tbl.EnsureAutoIDAtLeast(iv)
+			}
 		}
 	}
 	var pkStack [64]byte

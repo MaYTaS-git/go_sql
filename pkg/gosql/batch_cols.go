@@ -57,6 +57,15 @@ func (s *Stmt) ExecColumns(ctx context.Context, numRows int, cols ...any) (int64
 				break
 			}
 			intCols[p] = slc
+			if tbl.Columns[colIdx].IsSerial && numRows > 0 {
+				maxV := slc[0]
+				for r := 1; r < numRows; r++ {
+					if slc[r] > maxV {
+						maxV = slc[r]
+					}
+				}
+				tbl.EnsureAutoIDAtLeast(maxV)
+			}
 			slotKind[sl] = 1
 			slotArg[sl] = p
 		case catalog.TypeFloat32, catalog.TypeFloat64:

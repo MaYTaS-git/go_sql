@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"gosql/internal/sql/parser"
 	"gosql/internal/sql/planner"
@@ -88,7 +89,7 @@ func handleCopyStmt(w io.Writer, stmt *parser.CopyStmt, session *Session) error 
 		if !isImplicit || batchRows == 0 {
 			return nil
 		}
-		if err := txn.Commit(); err != nil {
+		if err := commitTxnWithSync(txn, session.Engine, session.Catalog, session.Database); err != nil {
 			return err
 		}
 		txn = storage.NewTxn(session.Engine, session.Clock, false)
@@ -141,7 +142,17 @@ func handleCopyStmt(w io.Writer, stmt *parser.CopyStmt, session *Session) error 
 		return nil
 	}
 
+	hasTimeout := session.Conn != nil && session.Config != nil && session.Config.ConnectionTimeout > 0
 	for {
+		if session.isCanceled() {
+			rollbackIfImp()
+			err := fmt.Errorf("canceling statement due to user request")
+			_ = WriteErrorResponse(w, "ERROR", "57014", err.Error())
+			return err
+		}
+		if hasTimeout && session.Reader.Buffered() == 0 {
+			_ = session.Conn.SetReadDeadline(time.Now().Add(session.Config.ConnectionTimeout))
+		}
 		msgType, payload, err := ReadMessageBuffered(session.Reader, &copyBuf)
 		if err != nil {
 			rollbackIfImp()
@@ -169,7 +180,11 @@ func handleCopyStmt(w io.Writer, stmt *parser.CopyStmt, session *Session) error 
 				data = data[nl+1:]
 			}
 			if len(data) == 0 {
-				lineCarry = lineCarry[:0]
+				if cap(lineCarry) > 64*1024 {
+					lineCarry = nil
+				} else {
+					lineCarry = lineCarry[:0]
+				}
 			}
 		case TypeCopyDone:
 			if len(lineCarry) > 0 {

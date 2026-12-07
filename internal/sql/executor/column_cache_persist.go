@@ -3,7 +3,6 @@ package executor
 import (
 	"encoding/binary"
 	"math"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -12,6 +11,8 @@ import (
 	"gosql/internal/storage"
 )
 
+var persistSem = make(chan struct{}, 4)
+
 const colPersistMagic = 0x47434F4C // legacy "GCOL"
 
 // PersistAsync schedules non-blocking background persistence of a table's cached columnar snapshot.
@@ -19,7 +20,14 @@ func (c *ColumnCache) PersistAsync(engine *storage.Engine, tableID uint32, expec
 	if c == nil || engine == nil || engine.IsInMemory() {
 		return
 	}
-	go c.persistTableIfMatch(engine, tableID, expectedSeq)
+	select {
+	case persistSem <- struct{}{}:
+		go func() {
+			defer func() { <-persistSem }()
+			c.persistTableIfMatch(engine, tableID, expectedSeq)
+		}()
+	default:
+	}
 }
 
 func (c *ColumnCache) persistTableIfMatch(engine *storage.Engine, tableID uint32, expectedSeq uint64) {
@@ -28,21 +36,22 @@ func (c *ColumnCache) persistTableIfMatch(engine *storage.Engine, tableID uint32
 		return
 	}
 	key := colCacheKey{engineID: engine.ID(), tableID: tableID}
-	c.mu.Lock()
-	snap, ok := c.tables[key]
+	sh := c.shardFor(key)
+	sh.mu.Lock()
+	snap, ok := sh.tables[key]
 	if !ok || snap.commitSeq != expectedSeq || snap.totalRows == 0 {
-		c.mu.Unlock()
+		sh.mu.Unlock()
 		return
 	}
 	if snap.published == nil {
 		snap.published = buildPublishedChunks(snap)
 	}
 	if len(snap.published) == 0 {
-		c.mu.Unlock()
+		sh.mu.Unlock()
 		return
 	}
 	hdr, rawChunks := encodeSnapshotBinaryV2(snap)
-	c.mu.Unlock()
+	sh.mu.Unlock()
 	engine.WriteColSnapshot(tableID, expectedSeq, hdr, rawChunks)
 }
 
@@ -60,25 +69,28 @@ func (c *ColumnCache) PersistEngineSnapshots(engine *storage.Engine) {
 	}
 	var todo []snapWork
 
-	c.mu.Lock()
-	for k, snap := range c.tables {
-		if k.engineID != engID || snap.totalRows == 0 {
-			continue
+	for si := 0; si < numColCacheShards; si++ {
+		sh := &c.shards[si]
+		sh.mu.Lock()
+		for k, snap := range sh.tables {
+			if k.engineID != engID || snap.totalRows == 0 {
+				continue
+			}
+			if snap.published == nil {
+				snap.published = buildPublishedChunks(snap)
+			}
+			if len(snap.published) == 0 {
+				continue
+			}
+			seqNow, _ := engine.TableVersion(snap.tableID)
+			if seqNow != snap.commitSeq {
+				continue
+			}
+			hdr, rawChunks := encodeSnapshotBinaryV2(snap)
+			todo = append(todo, snapWork{tableID: snap.tableID, seq: snap.commitSeq, hdr: hdr, chunks: rawChunks})
 		}
-		if snap.published == nil {
-			snap.published = buildPublishedChunks(snap)
-		}
-		if len(snap.published) == 0 {
-			continue
-		}
-		seqNow, _ := engine.TableVersion(snap.tableID)
-		if seqNow != snap.commitSeq {
-			continue
-		}
-		hdr, rawChunks := encodeSnapshotBinaryV2(snap)
-		todo = append(todo, snapWork{tableID: snap.tableID, seq: snap.commitSeq, hdr: hdr, chunks: rawChunks})
+		sh.mu.Unlock()
 	}
-	c.mu.Unlock()
 
 	for i := range todo {
 		engine.WriteColSnapshot(todo[i].tableID, todo[i].seq, todo[i].hdr, todo[i].chunks)
@@ -129,10 +141,7 @@ func (c *ColumnCache) tryLoadPersisted(engine *storage.Engine, tbl *catalog.Tabl
 
 	chunks := make([]cachedChunk, len(rawChunks))
 	if len(rawChunks) >= 4 {
-		workers := runtime.GOMAXPROCS(0)
-		if workers > 8 {
-			workers = 8
-		}
+		workers := parallelWorkerCount(0)
 		if workers > len(rawChunks) {
 			workers = len(rawChunks)
 		}

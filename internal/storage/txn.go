@@ -13,13 +13,15 @@ type PendingRow struct {
 	IsDelete bool
 }
 
-type pendingIndexOp struct {
+type PendingIndexOp struct {
 	TableID      uint32
 	IndexID      uint32
 	IndexedBytes []byte
 	PKBytes      []byte
 	IsDelete     bool
 }
+
+type pendingIndexOp = PendingIndexOp
 
 type undoEntry struct {
 	isIndex   bool
@@ -58,7 +60,12 @@ type Txn struct {
 
 // NewTxn starts a new transaction with snapshot isolation.
 func NewTxn(engine *Engine, clock *Clock, readOnly bool) *Txn {
-	ts := clock.Now()
+	var ts uint64
+	if readOnly {
+		ts = clock.Last()
+	} else {
+		ts = clock.Now()
+	}
 	return &Txn{
 		ID:         ts,
 		ReadTS:     ts,
@@ -69,6 +76,13 @@ func NewTxn(engine *Engine, clock *Clock, readOnly bool) *Txn {
 	}
 }
 
+// SetReadTS overrides the transaction snapshot timestamp (used by distributed HLC queries/2PC).
+func (tx *Txn) SetReadTS(ts uint64) {
+	tx.mu.Lock()
+	tx.ReadTS = ts
+	tx.mu.Unlock()
+}
+
 // SetExplicit marks whether this transaction was explicitly started via BEGIN.
 func (tx *Txn) SetExplicit(explicit bool) {
 	tx.mu.Lock()
@@ -76,7 +90,13 @@ func (tx *Txn) SetExplicit(explicit bool) {
 	if explicit && tx.hasSingle {
 		tx.promoteSingleLocked()
 	}
+	active := tx.isActive
 	tx.mu.Unlock()
+	if explicit && active && tx.engine != nil {
+		tx.engine.registerExplicitRead(tx.ID, tx.ReadTS)
+	} else if !explicit && tx.engine != nil {
+		tx.engine.unregisterExplicitRead(tx.ID)
+	}
 }
 
 // HasPendingWrites returns true if this transaction has buffered uncommitted mutations.
@@ -109,6 +129,38 @@ func (tx *Txn) PendingTableRows(tableID uint32) map[string]PendingRow {
 	return res
 }
 
+// SnapshotPendingRows clones uncommitted row mutations matching keep(tableID).
+func (tx *Txn) SnapshotPendingRows(keep func(tableID uint32) bool) []PendingRow {
+	if tx == nil || keep == nil {
+		return nil
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if !tx.isActive {
+		return nil
+	}
+	var out []PendingRow
+	if tx.hasSingle && keep(tx.singleRow.TableID) {
+		out = append(out, PendingRow{
+			TableID:  tx.singleRow.TableID,
+			PKBytes:  bytes.Clone(tx.singleRow.PKBytes),
+			Payload:  bytes.Clone(tx.singleRow.Payload),
+			IsDelete: tx.singleRow.IsDelete,
+		})
+	}
+	for _, r := range tx.pendingRows {
+		if keep(r.TableID) {
+			out = append(out, PendingRow{
+				TableID:  r.TableID,
+				PKBytes:  bytes.Clone(r.PKBytes),
+				Payload:  bytes.Clone(r.Payload),
+				IsDelete: r.IsDelete,
+			})
+		}
+	}
+	return out
+}
+
 func (tx *Txn) promoteSingleLocked() {
 	if !tx.hasSingle {
 		return
@@ -132,9 +184,8 @@ func (tx *Txn) promoteSingleLocked() {
 // Rollback cancels the transaction and discards any uncommitted writes.
 func (tx *Txn) Rollback() error {
 	tx.mu.Lock()
-	defer tx.mu.Unlock()
-
 	if !tx.isActive {
+		tx.mu.Unlock()
 		return nil
 	}
 	tx.isActive = false
@@ -145,5 +196,10 @@ func (tx *Txn) Rollback() error {
 	tx.pendingIdx = nil
 	tx.undoLog = nil
 	tx.savepoints = nil
+	wasExp := tx.explicit
+	tx.mu.Unlock()
+	if wasExp && tx.engine != nil {
+		tx.engine.unregisterExplicitRead(tx.ID)
+	}
 	return nil
 }

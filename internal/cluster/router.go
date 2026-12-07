@@ -78,6 +78,14 @@ func (r *ShardRouter) RemoveNode(addr string) {
 	r.ring = filteredRing
 }
 
+// Nodes returns a snapshot copy of all registered cluster node addresses.
+func (r *ShardRouter) Nodes() []string {
+	r.mu.RLock()
+	out := append([]string(nil), r.nodes...)
+	r.mu.RUnlock()
+	return out
+}
+
 // RouteKey deterministically maps (tableID, pkBytes) to a shard ID and replica node placement.
 func (r *ShardRouter) RouteKey(tableID uint32, pkBytes []byte, repFactor int) ShardPlacement {
 	h := fnv64TableKey(tableID, pkBytes)
@@ -127,7 +135,7 @@ func fnv64TableKey(tableID uint32, pk []byte) uint64 {
 		h ^= uint64(b)
 		h *= prime64
 	}
-	return h
+	return mixHash64(h)
 }
 
 func fnv64(b []byte) uint64 {
@@ -138,5 +146,13 @@ func fnv64(b []byte) uint64 {
 		h ^= uint64(c)
 		h *= prime64
 	}
-	return h
+	return mixHash64(h)
+}
+
+func mixHash64(h uint64) uint64 {
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	h *= 0x94d049bb133111eb
+	return h ^ (h >> 31)
 }

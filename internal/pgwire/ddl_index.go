@@ -3,7 +3,6 @@ package pgwire
 import (
 	"fmt"
 	"io"
-	"slices"
 	"strings"
 
 	"gosql/internal/catalog"
@@ -50,7 +49,7 @@ func HandleCreateIndex(w io.Writer, stmt *parser.CreateIndexStmt, session *Sessi
 	rows, scanErr := scanLiveTableRows(tbl, tx, session.Engine)
 	if scanErr != nil {
 		_ = tx.Rollback()
-		removeIndexByID(tbl, idx.ID)
+		session.Catalog.RemoveIndexByID(session.Database, stmt.TableName, idx.ID)
 		_ = WriteErrorResponse(w, "ERROR", "XX000", scanErr.Error())
 		return scanErr
 	}
@@ -77,7 +76,7 @@ func HandleCreateIndex(w io.Writer, stmt *parser.CreateIndexStmt, session *Sessi
 		if idx.IsUnique {
 			if _, dup := seen[string(idxBytes)]; dup {
 				_ = tx.Rollback()
-				removeIndexByID(tbl, idx.ID)
+				session.Catalog.RemoveIndexByID(session.Database, stmt.TableName, idx.ID)
 				err := fmt.Errorf("%w: duplicate value in unique index %q", storage.ErrDuplicateKey, idx.Name)
 				_ = WriteErrorResponse(w, "ERROR", "23505", err.Error())
 				return err
@@ -86,13 +85,13 @@ func HandleCreateIndex(w io.Writer, stmt *parser.CreateIndexStmt, session *Sessi
 		}
 		if err := tx.PutIndexEntry(tbl.ID, idx.ID, idxBytes, r.pkBytes); err != nil {
 			_ = tx.Rollback()
-			removeIndexByID(tbl, idx.ID)
+			session.Catalog.RemoveIndexByID(session.Database, stmt.TableName, idx.ID)
 			_ = WriteErrorResponse(w, "ERROR", "XX000", err.Error())
 			return err
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		removeIndexByID(tbl, idx.ID)
+		session.Catalog.RemoveIndexByID(session.Database, stmt.TableName, idx.ID)
 		_ = WriteErrorResponse(w, "ERROR", mapStorageErrCode(err), err.Error())
 		return err
 	}
@@ -103,27 +102,17 @@ func HandleCreateIndex(w io.Writer, stmt *parser.CreateIndexStmt, session *Sessi
 
 // HandleDropIndex removes a secondary index by name from the active database.
 func HandleDropIndex(w io.Writer, stmt *parser.DropIndexStmt, session *Session) error {
-	names, _ := session.Catalog.ListTables(session.Database)
-	for _, tName := range names {
-		tbl, err := session.Catalog.GetTable(session.Database, tName)
-		if err != nil {
-			continue
+	tblID, idxID, method, found := session.Catalog.DropIndex(session.Database, stmt.IndexName)
+	if found {
+		prefix := storage.EncodeIndexPrefix(tblID, idxID, nil)
+		if upper := storage.PrefixUpperBound(prefix); upper != nil {
+			_ = session.Engine.DeleteRange(prefix, upper)
 		}
-		for i, idx := range tbl.Indexes {
-			if strings.EqualFold(idx.Name, stmt.IndexName) {
-				prefix := storage.EncodeIndexPrefix(tbl.ID, idx.ID, nil)
-				if upper := storage.PrefixUpperBound(prefix); upper != nil {
-					_ = session.Engine.DeleteRange(prefix, upper)
-				}
-				if idx.Method == "hnsw" {
-					executor.GlobalHNSW.DropIndex(session.Engine, tbl.ID, idx.ID)
-				}
-				tbl.Indexes = slices.Delete(tbl.Indexes, i, i+1)
-				session.Catalog.MarkChanged()
-				_ = session.Catalog.SaveToStorage(session.Engine)
-				return WriteCommandComplete(w, "DROP INDEX")
-			}
+		if method == "hnsw" {
+			executor.GlobalHNSW.DropIndex(session.Engine, tblID, idxID)
 		}
+		_ = session.Catalog.SaveToStorage(session.Engine)
+		return WriteCommandComplete(w, "DROP INDEX")
 	}
 	if stmt.IfExists {
 		return WriteCommandComplete(w, "DROP INDEX")
@@ -135,11 +124,6 @@ func HandleDropIndex(w io.Writer, stmt *parser.DropIndexStmt, session *Session) 
 
 // HandleAlterTable modifies columns of an existing table using stable storage slots.
 func HandleAlterTable(w io.Writer, stmt *parser.AlterTableStmt, session *Session) error {
-	tbl, err := session.Catalog.GetTable(session.Database, stmt.TableName)
-	if err != nil {
-		_ = WriteErrorResponse(w, "ERROR", "42P01", err.Error())
-		return err
-	}
 	switch stmt.Action {
 	case "ADD_COLUMN", "ADD COLUMN":
 		dt, err := catalog.ParseDataType(stmt.Column.Type)
@@ -147,7 +131,7 @@ func HandleAlterTable(w io.Writer, stmt *parser.AlterTableStmt, session *Session
 			_ = WriteErrorResponse(w, "ERROR", "42704", err.Error())
 			return err
 		}
-		if err := tbl.AddColumn(catalog.Column{
+		if err := session.Catalog.AlterTableAddColumn(session.Database, stmt.TableName, catalog.Column{
 			Name:         stmt.Column.Name,
 			Type:         dt,
 			IsPrimaryKey: stmt.Column.IsPrimaryKey,
@@ -156,12 +140,20 @@ func HandleAlterTable(w io.Writer, stmt *parser.AlterTableStmt, session *Session
 			Nullable:     stmt.Column.Nullable,
 			DefaultValue: evalDefaultMeta(stmt.Column.DefaultValue),
 		}); err != nil {
-			_ = WriteErrorResponse(w, "ERROR", "42701", err.Error())
+			code := "42701"
+			if strings.Contains(err.Error(), "does not exist") {
+				code = "42P01"
+			}
+			_ = WriteErrorResponse(w, "ERROR", code, err.Error())
 			return err
 		}
 	case "DROP_COLUMN", "DROP COLUMN":
-		if err := tbl.DropColumn(stmt.DropColumnName); err != nil {
-			_ = WriteErrorResponse(w, "ERROR", "42703", err.Error())
+		if err := session.Catalog.AlterTableDropColumn(session.Database, stmt.TableName, stmt.DropColumnName); err != nil {
+			code := "42703"
+			if strings.Contains(err.Error(), "table ") && strings.Contains(err.Error(), "does not exist") {
+				code = "42P01"
+			}
+			_ = WriteErrorResponse(w, "ERROR", code, err.Error())
 			return err
 		}
 	default:
@@ -169,16 +161,6 @@ func HandleAlterTable(w io.Writer, stmt *parser.AlterTableStmt, session *Session
 		_ = WriteErrorResponse(w, "ERROR", "42601", err.Error())
 		return err
 	}
-	session.Catalog.MarkChanged()
 	_ = session.Catalog.SaveToStorage(session.Engine)
 	return WriteCommandComplete(w, "ALTER TABLE")
-}
-
-func removeIndexByID(tbl *catalog.Table, idxID uint32) {
-	for i, idx := range tbl.Indexes {
-		if idx.ID == idxID {
-			tbl.Indexes = slices.Delete(tbl.Indexes, i, i+1)
-			return
-		}
-	}
 }

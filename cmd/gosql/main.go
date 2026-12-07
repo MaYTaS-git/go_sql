@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -72,6 +73,11 @@ func main() {
 	supervised := flag.Bool("supervised", false, "Enable supervisor watchdog with automatic crash recovery")
 	replListen := flag.String("repl-listen", "", "Optional TCP address to stream WAL CDC entries to replicas (e.g. :5433)")
 	leaderAddr := flag.String("leader", "", "Optional primary WAL stream address to replicate from (replica mode)")
+	rwListen := flag.String("rw-listen", "", "Optional PGWire Read/Write split proxy address (e.g. :5430)")
+	rwStickyMs := flag.Int64("rw-sticky-ms", 50, "Milliseconds session reads stay sticky to primary after a write in -rw-listen mode")
+	replicasFlag := flag.String("replicas", "", "Comma-separated read replica PG addresses for -rw-listen")
+	shardListen := flag.String("shard-listen", "", "Optional shard RPC address to expose this node as a cluster shard (e.g. :5440)")
+	shardsFlag := flag.String("shards", "", "Comma-separated shard RPC addresses to run PGWire as a distributed coordinator")
 	isChild := flag.Bool("child", false, "Internal child process marker for supervisor")
 	flag.Parse()
 
@@ -132,20 +138,6 @@ func main() {
 	engine.SetGroupCommitUs(cfg.WALGroupCommitUs)
 
 	clock := storage.NewClockFromEngine(engine)
-	var replSrv *cluster.ReplicationServer
-	if *replListen != "" {
-		replSrv = cluster.NewReplicationServer(*replListen, engine)
-		if err := replSrv.Start(); err != nil {
-			logger.Error("Failed to start replication stream on %s: %v", *replListen, err)
-			os.Exit(1)
-		}
-		logger.Info("Primary WAL CDC replication stream listening on %s", replSrv.Addr())
-	}
-	var replicaFollower *cluster.ReplicaFollower
-	if *leaderAddr != "" {
-		replicaFollower = cluster.StartReplicaFollower(*leaderAddr, engine, clock)
-		logger.Info("Replica follower replicating WAL stream from primary %s", *leaderAddr)
-	}
 	cat := catalog.NewCatalog()
 
 	// 4. Auto-Recover Table Metadata from Storage
@@ -157,6 +149,22 @@ func main() {
 		if len(tables) > 0 {
 			logger.Info("Restored %d tables from storage: %v", len(tables), tables)
 		}
+	}
+
+	var replSrv *cluster.ReplicationServer
+	if *replListen != "" {
+		replSrv = cluster.NewReplicationServer(*replListen, engine)
+		if err := replSrv.Start(); err != nil {
+			logger.Error("Failed to start replication stream on %s: %v", *replListen, err)
+			os.Exit(1)
+		}
+		logger.Info("Primary WAL CDC replication stream listening on %s", replSrv.Addr())
+	}
+	var replicaFollower *cluster.ReplicaFollower
+	if *leaderAddr != "" {
+		pgwire.RegisterReplicaHooks(engine, cat)
+		replicaFollower = cluster.StartReplicaFollower(*leaderAddr, engine, clock)
+		logger.Info("Replica follower replicating WAL stream from primary %s", *leaderAddr)
 	}
 
 	// 5. Start Telemetry & Web Dashboard Server
@@ -171,12 +179,53 @@ func main() {
 	}
 
 	// 6. Start PostgreSQL Wire Protocol Server
+	var shardSrv *cluster.ShardServer
+	if *shardListen != "" {
+		shardSrv = cluster.NewShardServer(*shardListen, pgwire.NewFullShardBackend(engine, cat, clock), clock)
+		if err := shardSrv.Start(); err != nil {
+			logger.Error("Failed to start shard RPC server on %s: %v", *shardListen, err)
+			os.Exit(1)
+		}
+		logger.Info("Cluster shard RPC server listening on %s", shardSrv.Addr())
+	}
+
 	pgServer := pgwire.NewServer(cfg, cat, engine, clock)
+	var coord *cluster.Coordinator
+	if *shardsFlag != "" {
+		var shardAddrs []string
+		for _, a := range strings.Split(*shardsFlag, ",") {
+			if t := strings.TrimSpace(a); t != "" {
+				shardAddrs = append(shardAddrs, t)
+			}
+		}
+		if len(shardAddrs) > 0 {
+			coord = cluster.NewCoordinator(shardAddrs, cat, clock)
+			pgServer.SetCoordinator(coord)
+			logger.Info("PGWire Coordinator mode active across %d shards", len(shardAddrs))
+		}
+	}
 	if err := pgServer.Start(); err != nil {
 		logger.Error("Failed to start PostgreSQL wire listener: %v", err)
 		os.Exit(1)
 	}
 	logger.Info("GoSQL PostgreSQL Wire Server listening on %s:%d (auth: %s)", cfg.Host, cfg.Port, cfg.AuthMethod)
+
+	var rwProxy *cluster.RWProxy
+	if *rwListen != "" {
+		var repAddrs []string
+		for _, a := range strings.Split(*replicasFlag, ",") {
+			if t := strings.TrimSpace(a); t != "" {
+				repAddrs = append(repAddrs, t)
+			}
+		}
+		rwProxy = cluster.NewRWProxy(*rwListen, pgServer.Addr().String(), repAddrs)
+		rwProxy.SetStickyWriteWindow(*rwStickyMs)
+		if err := rwProxy.Start(); err != nil {
+			logger.Error("Failed to start Read/Write split proxy on %s: %v", *rwListen, err)
+			os.Exit(1)
+		}
+		logger.Info("PGWire Read/Write split proxy listening on %s (%d replicas)", rwProxy.Addr(), len(repAddrs))
+	}
 
 	// 7. Start Interactive Terminal Console Shortcut Listener
 	sigCh := make(chan os.Signal, 1)
@@ -187,6 +236,15 @@ func main() {
 	sig := <-sigCh
 	logger.Info("Received shutdown signal (%s). Commencing graceful teardown...", sig)
 
+	if rwProxy != nil {
+		_ = rwProxy.Stop()
+	}
+	if coord != nil {
+		coord.Close()
+	}
+	if shardSrv != nil {
+		_ = shardSrv.Stop()
+	}
 	if replicaFollower != nil {
 		replicaFollower.Stop()
 	}

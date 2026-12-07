@@ -57,10 +57,16 @@ func (s *SortExecutor) initTypedOrTopK(schema []catalog.Column) (bool, error) {
 		items = make([]sortItem, 0, min(s.topK, 1024))
 	}
 	var seq uint64
+	budget := QuerySpillBudget()
+	var usedBytes int64
+	var ext *externalSortStream
 
 	for {
 		chunk, err := s.child.Next()
 		if err != nil {
+			if ext != nil {
+				ext.close()
+			}
 			return true, err
 		}
 		if chunk == nil {
@@ -103,8 +109,38 @@ func (s *SortExecutor) initTypedOrTopK(schema []catalog.Column) (bool, error) {
 				}
 			} else {
 				items = append(items, cand)
+				usedBytes += estimateRowMemBytes(row) + 48
+				if usedBytes > budget {
+					if ext == nil {
+						if ext, err = newExternalSortStream(schema, s.orderBy); err != nil {
+							return true, err
+						}
+					}
+					sortTypedItems(items, dt, desc)
+					if err := ext.writeRun(items); err != nil {
+						ext.close()
+						return true, err
+					}
+					items, usedBytes = items[:0], 0
+				}
 			}
 		}
+	}
+
+	if ext != nil {
+		if len(items) > 0 {
+			sortTypedItems(items, dt, desc)
+			if err := ext.writeRun(items); err != nil {
+				ext.close()
+				return true, err
+			}
+		}
+		if err := ext.finishInit(); err != nil {
+			ext.close()
+			return true, err
+		}
+		s.extSort = ext
+		return true, nil
 	}
 
 	slices.SortFunc(items, func(a, b sortItem) int {

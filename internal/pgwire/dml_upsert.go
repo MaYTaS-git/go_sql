@@ -201,9 +201,6 @@ func applyUpsertUpdate(tbl *catalog.Table, pkBytes []byte, excluded []any, assig
 	if err := tx.PutRawRow(tbl.ID, pkBytes, encodeRowBySlots(tbl, newVals)); err != nil {
 		return nil, err
 	}
-	if hasHNSWIndex(tbl) {
-		executor.GlobalHNSW.UpsertRow(engine, tbl.ID, pkBytes, newVals)
-	}
 	return newVals, nil
 }
 

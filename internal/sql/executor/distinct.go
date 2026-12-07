@@ -18,6 +18,7 @@ type DistinctExecutor struct {
 	outChunk *BatchChunk
 	rowBuf   []any
 	keyBuf   []byte
+	spill    *distinctSpillState
 }
 
 // NewDistinctExecutor creates a DISTINCT filter operator.
@@ -29,6 +30,10 @@ func NewDistinctExecutor(child Executor) *DistinctExecutor {
 }
 
 func (d *DistinctExecutor) Init() error {
+	if d.spill != nil {
+		d.spill.close()
+		d.spill = nil
+	}
 	d.seen = make(map[string]struct{})
 	d.seenInt = make(map[int64]struct{})
 	d.seenStr = make(map[string]struct{})
@@ -42,9 +47,13 @@ func (d *DistinctExecutor) Next() (*BatchChunk, error) {
 	if d.outChunk == nil {
 		d.outChunk = AllocChunk(d.child.Schema())
 	}
+	if d.spill != nil {
+		return d.spill.nextChunk(d.outChunk)
+	}
 	schema := d.child.Schema()
 	singleInt := len(schema) == 1 && isIntType(schema[0].Type)
 	singleStr := len(schema) == 1 && isStrCol(schema[0].Type)
+	budget := QuerySpillBudget()
 
 	for {
 		chunk, err := d.child.Next()
@@ -67,6 +76,17 @@ func (d *DistinctExecutor) Next() (*BatchChunk, error) {
 				CloneRowStrings(d.rowBuf)
 				d.outChunk.AppendRow(d.rowBuf)
 			}
+		}
+		if int64(len(d.seenInt)+len(d.seenStr)+len(d.seen))*64 > budget {
+			ds, err := initDistinctSpill(d, nil, 0)
+			if err != nil {
+				return nil, err
+			}
+			d.spill = ds
+			if d.outChunk.Length > 0 {
+				return d.outChunk, nil
+			}
+			return d.spill.nextChunk(d.outChunk)
 		}
 		if d.outChunk.Length > 0 {
 			return d.outChunk, nil
@@ -138,6 +158,10 @@ func (d *DistinctExecutor) dedupStrCol(chunk *BatchChunk) {
 }
 
 func (d *DistinctExecutor) Close() error {
+	if d.spill != nil {
+		d.spill.close()
+		d.spill = nil
+	}
 	if d.outChunk != nil {
 		FreeChunk(d.outChunk)
 		d.outChunk = nil

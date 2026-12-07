@@ -19,6 +19,7 @@ type AggregateExecutor struct {
 	rows     [][]any
 	pos      int
 	chunk    *BatchChunk
+	spill    *groupAggSpillState
 }
 
 // NewAggregateExecutor creates a streaming aggregate execution operator.
@@ -120,6 +121,10 @@ func (a *AggregateExecutor) Init() error {
 	if err := a.child.Init(); err != nil {
 		return err
 	}
+	if a.spill != nil {
+		a.spill.close()
+		a.spill = nil
+	}
 	a.rows = nil
 	a.pos = 0
 	childSchema := a.child.Schema()
@@ -145,99 +150,31 @@ func (a *AggregateExecutor) Init() error {
 	if a.having != nil {
 		a.having = rewriteHavingExpr(a.having, a.items, a.schema)
 	}
+	budget := QuerySpillBudget()
 	if a.compound == nil && !exprHasAggCall(a.having) {
 		if spec, ok := compileFastGroupSpec(a.groupBy, a.items, childSchema, a.schema); ok {
-			tbl := newFastGroupTable(spec)
-			for {
-				chunk, err := a.child.Next()
-				if err != nil {
-					return err
-				}
-				if chunk == nil {
-					break
-				}
-				tbl.accumulateChunk(chunk)
-			}
-			a.rows = tbl.materialize(a.having)
-			return nil
+			return a.runFastGroupBudget(spec, childSchema, budget)
 		}
 	}
-
-	groups := make(map[string]*aggGroup)
-	groupOrder := make([]string, 0, 64)
-	rowBuf := make([]any, len(childSchema))
-	var keyBuf strings.Builder
-
-	for {
-		chunk, err := a.child.Next()
-		if err != nil {
-			return err
-		}
-		if chunk == nil {
-			break
-		}
-		for r := 0; r < chunk.Length; r++ {
-			chunk.GetRow(r, rowBuf)
-			keyBuf.Reset()
-			for _, gExpr := range a.groupBy {
-				v, _ := EvalRow(gExpr, childSchema, rowBuf)
-				keyBuf.WriteString(fmt.Sprintf("%v|", v))
-			}
-			key := keyBuf.String()
-			grp, ok := groups[key]
-			if !ok {
-				rowCopy := make([]any, len(rowBuf))
-				copy(rowCopy, rowBuf)
-				CloneRowStrings(rowCopy)
-				grp = &aggGroup{
-					firstRow: rowCopy,
-					states:   a.initGroupStates(childSchema),
-				}
-				groups[key] = grp
-				groupOrder = append(groupOrder, key)
-			}
-			for si := range grp.states {
-				st := &grp.states[si]
-				if st.fnName == "" {
-					continue
-				}
-				if st.fnName == "COUNT" && (st.isStar || st.argExpr == nil) {
-					st.count++
-					continue
-				}
-				v, err := EvalRow(st.argExpr, childSchema, rowBuf)
-				if err == nil {
-					accumulateValue(st, v)
-				}
-			}
-		}
-	}
-
-	for _, key := range groupOrder {
-		grp := groups[key]
-		outRow, evalSchema, evalRow := finalizeGroupCompoundRow(a.items, a.compound, childSchema, grp.firstRow, grp.states)
-		if a.having != nil {
-			hExpr, hSchema, hRow := a.having, a.schema, outRow
-			if a.compound != nil && a.compound.evalHaving != nil {
-				hExpr, hSchema, hRow = a.compound.evalHaving, evalSchema, evalRow
-			}
-			res, err := EvalRow(hExpr, hSchema, hRow)
-			if err != nil {
-				continue
-			}
-			b, ok := toBool(res)
-			if !ok || !b {
-				continue
-			}
-		}
-		a.rows = append(a.rows, outRow)
-	}
-	return nil
+	return a.runGenericGroupBudget(childSchema, budget)
 }
 
 func (a *AggregateExecutor) Schema() []catalog.Column { return a.schema }
 
 func (a *AggregateExecutor) Next() (*BatchChunk, error) {
+	if a.spill != nil {
+		for a.pos >= len(a.rows) {
+			rows, ok, err := a.spill.nextPartitionRows(a)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, nil
+			}
+			a.rows = rows
+			a.pos = 0
+		}
+	}
 	if a.pos >= len(a.rows) {
 		return nil, nil
 	}
@@ -254,6 +191,10 @@ func (a *AggregateExecutor) Next() (*BatchChunk, error) {
 }
 
 func (a *AggregateExecutor) Close() error {
+	if a.spill != nil {
+		a.spill.close()
+		a.spill = nil
+	}
 	if a.chunk != nil {
 		FreeChunk(a.chunk)
 		a.chunk = nil

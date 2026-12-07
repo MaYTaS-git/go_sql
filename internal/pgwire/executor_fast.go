@@ -153,7 +153,7 @@ func handleTxnStmt(w io.Writer, stmt *parser.TxnStmt, session *Session) error {
 			session.InError = false
 			return WriteCommandComplete(w, "ROLLBACK")
 		}
-		err := session.ActiveTxn.Commit()
+		err := commitTxnWithSync(session.ActiveTxn, session.Engine, session.Catalog, session.Database)
 		session.ActiveTxn = nil
 		session.InTxn = false
 		session.InError = false

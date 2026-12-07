@@ -12,6 +12,7 @@ type CreateTableStmt struct {
 	IfNotExists bool
 	Columns     []ColumnDef
 	PrimaryKeys []string
+	ShardBy     []string
 }
 
 func (s *CreateTableStmt) statementNode() {}
@@ -221,12 +222,20 @@ type ExplainStmt struct {
 
 func (s *ExplainStmt) statementNode() {}
 
-// NoOpStmt represents harmless session commands like DISCARD ALL or DEALLOCATE.
+// NoOpStmt represents harmless session commands like DISCARD ALL.
 type NoOpStmt struct {
 	Tag string
 }
 
 func (s *NoOpStmt) statementNode() {}
+
+// DeallocateStmt represents DEALLOCATE [PREPARE] { name | ALL }.
+type DeallocateStmt struct {
+	Name string
+	All  bool
+}
+
+func (s *DeallocateStmt) statementNode() {}
 
 // CopyStmt represents COPY table [(cols)] FROM STDIN / TO STDOUT.
 type CopyStmt struct {

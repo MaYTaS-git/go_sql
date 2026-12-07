@@ -40,21 +40,29 @@ func (e *Engine) GroupCommitUs() int {
 
 // TableVersion returns the atomic commit counter and highest committed timestamp for tableID.
 func (e *Engine) TableVersion(tableID uint32) (commitSeq uint64, maxTS uint64) {
-	idx := tableID & 4095
-	return e.tableCommitSeq[idx].Load(), e.tableMaxTS[idx].Load()
+	if ts := e.findTableState(tableID); ts != nil {
+		return ts.commitSeq.Load(), ts.maxTS.Load()
+	}
+	return 0, 0
 }
 
 func (e *Engine) noteTableWrite(tableID uint32, commitTS uint64) uint64 {
-	idx := tableID & 4095
+	ts := e.getTableState(tableID)
 	if commitTS > 0 {
 		for {
-			cur := e.tableMaxTS[idx].Load()
-			if cur >= commitTS || e.tableMaxTS[idx].CompareAndSwap(cur, commitTS) {
+			cur := ts.maxTS.Load()
+			if cur >= commitTS || ts.maxTS.CompareAndSwap(cur, commitTS) {
+				break
+			}
+		}
+		for {
+			cur := e.maxSeenTS.Load()
+			if cur >= commitTS || e.maxSeenTS.CompareAndSwap(cur, commitTS) {
 				break
 			}
 		}
 	}
-	return e.tableCommitSeq[idx].Add(1)
+	return ts.commitSeq.Add(1)
 }
 
 func (e *Engine) commitSingleKey(key, val []byte) error {

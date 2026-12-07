@@ -74,12 +74,18 @@ func (p *Parser) parseCreate() (Statement, error) {
 		}
 	}
 
+	shardBy, err := p.parseOptionalShardBy()
+	if err != nil {
+		return nil, err
+	}
+
 	return &CreateTableStmt{
 		Schema:      schema,
 		TableName:   tblName,
 		IfNotExists: ifNotExists,
 		Columns:     cols,
 		PrimaryKeys: tablePKs,
+		ShardBy:     shardBy,
 	}, nil
 }
 

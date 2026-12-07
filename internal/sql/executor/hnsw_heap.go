@@ -106,6 +106,11 @@ type hnswScratch struct {
 	candMin  hnswMinHeap
 	resMax   hnswMaxHeap
 	qBuf     []float32
+	qBytes   []uint8
+	qMin     float32
+	qStep    float32
+	qSum     float32
+	qNorm    float32
 	outBuf   []distNode
 }
 

@@ -20,7 +20,7 @@ type ColumnarBatchInput struct {
 // AppendTypedColumns ingests pre-typed columnar slices directly into the live columnar cache.
 // Returns false if any schema or type check requires falling back to payload decoding.
 func (c *ColumnCache) AppendTypedColumns(engineID uint64, tbl *catalog.Table, prevSeq, newSeq, commitTS uint64, in ColumnarBatchInput) bool {
-	if c == nil || tbl == nil || in.NumRows <= 0 || in.NumRows > maxCachedTableRowsTotal {
+	if c == nil || tbl == nil || in.NumRows <= 0 {
 		return false
 	}
 	if len(in.ColArg) != len(tbl.Columns) || !tableColsCacheable(tbl.Columns, nil) {
@@ -31,19 +31,20 @@ func (c *ColumnCache) AppendTypedColumns(engineID uint64, tbl *catalog.Table, pr
 	}
 
 	key := colCacheKey{engineID: engineID, tableID: tbl.ID}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	sh := c.shardFor(key)
+	sh.mu.Lock()
 
-	snap, ok := c.tables[key]
+	var addedBytes int64
+	snap, ok := sh.tables[key]
 	if !ok {
 		if prevSeq != 0 {
+			sh.mu.Unlock()
 			return false
 		}
 		valid := make([]bool, len(tbl.Columns))
 		for i := range valid {
 			valid[i] = true
 		}
-		c.evictUntilFitLocked(in.NumRows)
 		snap = &cachedTableSnapshot{
 			engineID:  engineID,
 			tableID:   tbl.ID,
@@ -51,22 +52,15 @@ func (c *ColumnCache) AppendTypedColumns(engineID uint64, tbl *catalog.Table, pr
 			numCols:   len(tbl.Columns),
 			colValid:  valid,
 		}
-		c.tables[key] = snap
-		c.order = append(c.order, key)
-	} else {
-		if snap.commitSeq != prevSeq || snap.numCols != len(tbl.Columns) || !colsCovered(snap.colValid, nil) {
-			return false
-		}
-		if c.totalRows+in.NumRows > maxCachedTableRowsTotal {
-			c.evictUntilFitLocked(in.NumRows)
-			if _, still := c.tables[key]; !still {
-				return false
-			}
-		}
+		sh.tables[key] = snap
+	} else if snap.commitSeq != prevSeq || snap.numCols != len(tbl.Columns) || !colsCovered(snap.colValid, nil) {
+		sh.mu.Unlock()
+		return false
 	}
 
 	if snap.tail == nil {
 		snap.tail = allocMutableCachedChunk(tbl.Columns)
+		addedBytes += chunkMemBytes(*snap.tail)
 	}
 	off := 0
 	for off < in.NumRows {
@@ -84,6 +78,7 @@ func (c *ColumnCache) AppendTypedColumns(engineID uint64, tbl *catalog.Table, pr
 				snap.sealed = append(snap.sealed, *snap.tail)
 			}
 			snap.tail = allocMutableCachedChunk(tbl.Columns)
+			addedBytes += chunkMemBytes(*snap.tail)
 		}
 	}
 
@@ -93,7 +88,11 @@ func (c *ColumnCache) AppendTypedColumns(engineID uint64, tbl *catalog.Table, pr
 	}
 	snap.published = nil
 	snap.totalRows += in.NumRows
-	c.totalRows += in.NumRows
+	snap.approxBytes += addedBytes
+	snap.lastAccess.Store(c.tick.Add(1))
+	c.totalBytes.Add(addedBytes)
+	sh.mu.Unlock()
+	c.evictLRUOverBudget(key)
 	return true
 }
 

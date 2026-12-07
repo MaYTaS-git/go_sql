@@ -32,7 +32,7 @@ func allocMutableCachedChunk(cols []catalog.Column) *cachedChunk {
 
 // AppendRawBatch incrementally appends uniquely inserted payloads into an active columnar cache snapshot.
 func (c *ColumnCache) AppendRawBatch(engineID uint64, tbl *catalog.Table, prevSeq, newSeq, commitTS uint64, rows []storage.BatchRow) {
-	if c == nil || tbl == nil || len(rows) == 0 || len(rows) > maxCachedTableRowsTotal {
+	if c == nil || tbl == nil || len(rows) == 0 {
 		return
 	}
 	if !tableColsCacheable(tbl.Columns, nil) {
@@ -40,20 +40,20 @@ func (c *ColumnCache) AppendRawBatch(engineID uint64, tbl *catalog.Table, prevSe
 	}
 	slotToOut := tbl.GetSlotToOut()
 	key := colCacheKey{engineID: engineID, tableID: tbl.ID}
+	sh := c.shardFor(key)
+	sh.mu.Lock()
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	snap, ok := c.tables[key]
+	var addedBytes int64
+	snap, ok := sh.tables[key]
 	if !ok {
 		if prevSeq != 0 {
+			sh.mu.Unlock()
 			return
 		}
 		valid := make([]bool, len(tbl.Columns))
 		for i := range valid {
 			valid[i] = true
 		}
-		c.evictUntilFitLocked(len(rows))
 		snap = &cachedTableSnapshot{
 			engineID:  engineID,
 			tableID:   tbl.ID,
@@ -61,24 +61,18 @@ func (c *ColumnCache) AppendRawBatch(engineID uint64, tbl *catalog.Table, prevSe
 			numCols:   len(tbl.Columns),
 			colValid:  valid,
 		}
-		c.tables[key] = snap
-		c.order = append(c.order, key)
-	} else {
-		if snap.commitSeq != prevSeq || snap.numCols != len(tbl.Columns) || !colsCovered(snap.colValid, nil) {
-			return
-		}
-		if c.totalRows+len(rows) > maxCachedTableRowsTotal {
-			c.evictUntilFitLocked(len(rows))
-			if _, still := c.tables[key]; !still {
-				return
-			}
-		}
+		sh.tables[key] = snap
+	} else if snap.commitSeq != prevSeq || snap.numCols != len(tbl.Columns) || !colsCovered(snap.colValid, nil) {
+		sh.mu.Unlock()
+		return
 	}
 
 	if snap.tail == nil {
 		snap.tail = allocMutableCachedChunk(tbl.Columns)
+		addedBytes += chunkMemBytes(*snap.tail)
 	}
 	for i := range rows {
+		addedBytes += int64(len(rows[i].Payload))
 		decodePayloadIntoCached(rows[i].Payload, slotToOut, tbl.Columns, snap.tail)
 		if snap.tail.Length == DefaultBatchSize {
 			if len(snap.tail.Cols) > 0 {
@@ -86,6 +80,7 @@ func (c *ColumnCache) AppendRawBatch(engineID uint64, tbl *catalog.Table, prevSe
 				snap.sealed = append(snap.sealed, *snap.tail)
 			}
 			snap.tail = allocMutableCachedChunk(tbl.Columns)
+			addedBytes += chunkMemBytes(*snap.tail)
 		}
 	}
 	snap.commitSeq = newSeq
@@ -94,7 +89,11 @@ func (c *ColumnCache) AppendRawBatch(engineID uint64, tbl *catalog.Table, prevSe
 	}
 	snap.published = nil
 	snap.totalRows += len(rows)
-	c.totalRows += len(rows)
+	snap.approxBytes += addedBytes
+	snap.lastAccess.Store(c.tick.Add(1))
+	c.totalBytes.Add(addedBytes)
+	sh.mu.Unlock()
+	c.evictLRUOverBudget(key)
 }
 
 // AppendRawRow incrementally appends a single newly committed unique row payload into the live cache.
@@ -179,7 +178,13 @@ func decodePayloadIntoCached(data []byte, slotToOut []int, cols []catalog.Column
 					cv.Strings[rowIdx] = ""
 				} else {
 					if cap(cv.StrArena) == 0 {
-						cv.StrArena = make([]byte, 0, DefaultBatchSize*24)
+						need := DefaultBatchSize * 24
+						if n > need {
+							need = n
+						}
+						cv.StrArena = make([]byte, 0, need)
+					} else if len(cv.StrArena)+n > cap(cv.StrArena) {
+						growStrArenaAndRebind(cv, rowIdx, len(cv.StrArena)+n)
 					}
 					start := len(cv.StrArena)
 					cv.StrArena = append(cv.StrArena, data[pos:pos+n]...)

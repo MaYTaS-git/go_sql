@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"runtime"
 	"sync"
 	"sync/atomic"
 
@@ -93,10 +92,7 @@ func (p *ParallelScanExecutor) Init() error {
 		return nil
 	}
 
-	workers := runtime.GOMAXPROCS(0)
-	if workers > 8 {
-		workers = 8
-	}
+	workers := parallelWorkerCount(0)
 	prefix := storage.EncodeTablePrefix(p.table.ID)
 	upper := storage.EncodeTableUpperBound(p.table.ID)
 	splits := p.engine.FindTableSplitKeys(prefix, upper, workers)

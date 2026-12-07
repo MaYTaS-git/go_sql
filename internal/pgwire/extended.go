@@ -39,7 +39,7 @@ func handleParse(w io.Writer, payload []byte, session *Session) {
 
 	trimmed := strings.TrimSpace(query)
 	if trimmed == "" || trimmed == ";" {
-		session.Statements[stmtName] = &PreparedStmt{Name: stmtName, Query: trimmed}
+		session.putStatement(stmtName, &PreparedStmt{Name: stmtName, Query: trimmed})
 		_ = WriteParseComplete(w)
 		return
 	}
@@ -82,7 +82,7 @@ func handleParse(w io.Writer, payload []byte, session *Session) {
 	} else if del, ok := ast.(*parser.DeleteStmt); ok && del.TableName != "" {
 		_, _ = ensureFastTable(prep, del.TableName, session.Database, session)
 	}
-	session.Statements[stmtName] = prep
+	session.putStatement(stmtName, prep)
 	_ = WriteParseComplete(w)
 }
 
@@ -225,16 +225,18 @@ func handleBind(w io.Writer, payload []byte, session *Session) {
 		}
 		session.hasUnnamedPortal = true
 	} else {
-		if old, ok := session.Portals[portalName]; ok {
-			session.resetPortalResources(old)
-		}
-		session.Portals[portalName] = &Portal{
+		p := &Portal{
 			Name:          portalName,
 			Stmt:          stmt,
 			BoundAST:      boundAST,
 			Params:        params,
 			ResultFormats: resFmts,
 			Schema:        stmt.ResultCols,
+		}
+		if !session.putPortal(portalName, p) {
+			_ = WriteErrorResponse(w, "ERROR", "53000", "too many open portals")
+			session.InPipeErr = true
+			return
 		}
 	}
 	_ = WriteBindComplete(w)

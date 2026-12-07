@@ -98,7 +98,12 @@ func executePortal(w io.Writer, portal *Portal, maxRows int, session *Session) e
 	}
 
 	sel, isSelect := stmt.(*parser.SelectStmt)
-	if !isSelect {
+	if session.Coord != nil {
+		done, err := handleClusterPortal(w, portal, maxRows, isSelect, stmt, session)
+		if done || err != nil {
+			return err
+		}
+	} else if !isSelect {
 		if err := executeStatement(w, stmt, portal.ResultFormats, false, session); err != nil {
 			if session.InTxn {
 				session.InError = true
@@ -160,6 +165,18 @@ func executePortal(w io.Writer, portal *Portal, maxRows int, session *Session) e
 
 	sentThisCall := 0
 	for {
+		if session.isCanceled() {
+			if portal.ActivePlan != nil {
+				_ = portal.ActivePlan.Close()
+				portal.ActivePlan = nil
+			}
+			if portal.IsImplicitTxn && portal.ActiveTxn != nil {
+				_ = portal.ActiveTxn.Rollback()
+			}
+			err := fmt.Errorf("canceling statement due to user request")
+			_ = WriteErrorResponse(w, "ERROR", "57014", err.Error())
+			return err
+		}
 		if portal.PendingChunk == nil || portal.PendingRow >= portal.PendingChunk.Length {
 			chunk, err := portal.ActivePlan.Next()
 			if err != nil {
@@ -179,7 +196,7 @@ func executePortal(w io.Writer, portal *Portal, maxRows int, session *Session) e
 				portal.ActivePlan = nil
 				portal.PendingChunk = nil
 				if portal.IsImplicitTxn && portal.ActiveTxn != nil {
-					_ = portal.ActiveTxn.Commit()
+					_ = commitTxnWithSync(portal.ActiveTxn, session.Engine, session.Catalog, session.Database)
 				}
 				_ = WriteCommandComplete(w, fmt.Sprintf("SELECT %d", portal.RowsSent))
 				return nil

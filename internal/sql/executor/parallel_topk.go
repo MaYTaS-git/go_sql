@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -95,13 +94,7 @@ func (p *ParallelTopKSortExecutor) Init() error {
 		return p.initFallback()
 	}
 
-	workers := runtime.GOMAXPROCS(0)
-	if workers > 8 {
-		workers = 8
-	}
-	if len(chunks) < workers*2 {
-		workers = 1
-	}
+	workers := effectiveChunkWorkers(len(chunks), parallelWorkerCount(0))
 
 	perWorker := make([][]topKHit, workers)
 	var wg sync.WaitGroup
@@ -151,8 +144,8 @@ func (p *ParallelTopKSortExecutor) initFallback() error {
 	} else if p.whereExpr != nil {
 		cur = NewFilterExecutor(scan, p.whereExpr)
 	}
-	proj := NewProjectionExecutor(cur, p.items)
-	p.fallback = NewTopKSortExecutor(proj, p.orderBy, p.topK)
+	sorted := NewTopKSortExecutor(cur, p.orderBy, p.topK)
+	p.fallback = NewProjectionExecutor(sorted, p.items)
 	return p.fallback.Init()
 }
 

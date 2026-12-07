@@ -35,6 +35,20 @@ func NewStatsCatalog() *StatsCatalog {
 	return &StatsCatalog{tables: make(map[uint32]*TableStats)}
 }
 
+// Invalidate drops cached cardinality statistics for tableID (or all tables if tableID == 0).
+func (s *StatsCatalog) Invalidate(tableID uint32) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if tableID == 0 {
+		clear(s.tables)
+	} else {
+		delete(s.tables, tableID)
+	}
+	s.mu.Unlock()
+}
+
 // ObserveRowCount records an observed table row count (e.g. from ANALYZE or full scan).
 func (s *StatsCatalog) ObserveRowCount(tableID uint32, count int64) {
 	if s == nil || count < 0 {

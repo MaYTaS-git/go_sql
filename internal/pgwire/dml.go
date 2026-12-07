@@ -140,6 +140,9 @@ func HandleInsert(w io.Writer, stmt *parser.InsertStmt, formats []int16, sendDes
 				return err
 			}
 			affectedCount++
+			if trackHNSW {
+				hnswOps = append(hnswOps, hnswUp{pk: conflictPK, vals: updated})
+			}
 			if len(stmt.Returning) > 0 {
 				returningRows = append(returningRows, updated)
 			}

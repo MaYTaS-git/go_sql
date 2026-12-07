@@ -4,14 +4,17 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"gosql/internal/catalog"
+	"gosql/internal/cluster"
 	"gosql/internal/config"
 	"gosql/internal/storage"
 )
@@ -32,6 +35,7 @@ type Server struct {
 	conns    map[net.Conn]struct{}
 	cancels  map[int32]cancelTarget
 	nextPID  atomic.Int32
+	coord    *cluster.Coordinator
 	mu       sync.Mutex
 	closed   bool
 }
@@ -117,9 +121,13 @@ func (s *Server) acceptLoop() {
 		}
 
 		s.mu.Lock()
-		if len(s.conns) >= s.cfg.MaxConnections {
+		maxConns := 1000
+		if s.cfg != nil && s.cfg.MaxConnections > 0 {
+			maxConns = s.cfg.MaxConnections
+		}
+		if len(s.conns) >= maxConns {
 			s.mu.Unlock()
-			_ = conn.Close()
+			go rejectMaxConnections(conn)
 			continue
 		}
 		s.conns[conn] = struct{}{}
@@ -171,4 +179,16 @@ func (s *Server) Addr() net.Addr {
 		return s.listener.Addr()
 	}
 	return nil
+}
+
+func rejectMaxConnections(conn net.Conn) {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	var hdr [8]byte
+	if _, err := io.ReadFull(conn, hdr[:]); err == nil {
+		if int(hdr[4])<<24|int(hdr[5])<<16|int(hdr[6])<<8|int(hdr[7]) == MsgSSLRequest {
+			_, _ = conn.Write([]byte{'N'})
+		}
+	}
+	_ = WriteErrorResponse(conn, "FATAL", "53300", "sorry, too many clients already")
 }

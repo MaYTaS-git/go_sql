@@ -22,9 +22,7 @@ func (c *Catalog) Serialize() ([]byte, error) {
 
 	for _, db := range c.Databases {
 		for _, tbl := range db.Tables {
-			if cur := tbl.autoSeq.Load(); cur > tbl.AutoIncr {
-				tbl.AutoIncr = cur
-			}
+			tbl.AutoIncr = tbl.autoSeq.Load()
 		}
 	}
 	return json.Marshal(c)
@@ -46,12 +44,36 @@ func (c *Catalog) RestoreFromBytes(data []byte) error {
 
 	if loaded.Databases != nil {
 		c.Databases = loaded.Databases
-		// Rebuild column index lookup maps for fast access
+		maxID := loaded.NextGlobalTableID
+		if maxID < 1000 {
+			maxID = 1000
+		}
+		// Rebuild column index lookup maps and ensure global tableID ceiling is monotonic.
 		for _, db := range c.Databases {
+			if db.NextTableID > maxID {
+				maxID = db.NextTableID
+			}
+			hasHNSW := false
 			for _, tbl := range db.Tables {
 				tbl.InitRuntime()
+				if tbl.ID >= maxID {
+					maxID = tbl.ID + 1
+				}
+				if !hasHNSW {
+					for _, idx := range tbl.Indexes {
+						if idx.Method == "hnsw" {
+							hasHNSW = true
+							break
+						}
+					}
+				}
+			}
+			if hasHNSW {
+				c.mayHaveHNSW.Store(true)
 			}
 		}
+		c.NextGlobalTableID = maxID
+		c.epoch.Add(1)
 	}
 	return nil
 }

@@ -2,7 +2,6 @@ package executor
 
 import (
 	"bytes"
-	"runtime"
 	"sync"
 	"sync/atomic"
 )
@@ -10,6 +9,12 @@ import (
 // BuildBulk constructs the HNSW graph over many vectors concurrently using fine-grained per-node mutexes
 // on normalized float32 arenas, accelerating bulk CREATE INDEX builds by up to core count.
 func (h *HNSWIndex) BuildBulk(pks [][]byte, rawVecs [][]float64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.buildBulkLocked(pks, rawVecs)
+}
+
+func (h *HNSWIndex) buildBulkLocked(pks [][]byte, rawVecs [][]float64) {
 	if len(pks) == 0 || len(pks) != len(rawVecs) {
 		return
 	}
@@ -44,9 +49,6 @@ func (h *HNSWIndex) BuildBulk(pks [][]byte, rawVecs [][]float64) {
 		return
 	}
 
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
 	if len(h.levels) > 0 {
 		for _, idx := range keep {
 			h.upsertLocked(pks[idx], rawVecs[idx])
@@ -55,7 +57,16 @@ func (h *HNSWIndex) BuildBulk(pks [][]byte, rawVecs [][]float64) {
 	}
 
 	h.dim = dim
-	h.vecs = make([]float32, n*dim)
+	h.isSQ8 = hnswSQ8EnabledFor(n)
+	if h.isSQ8 {
+		h.qVecs = make([]uint8, n*dim)
+		h.qMin = make([]float32, n)
+		h.qStep = make([]float32, n)
+		h.qSum = make([]float32, n)
+		h.qNorm = make([]float32, n)
+	} else {
+		h.vecs = make([]float32, n*dim)
+	}
 	h.levels = make([]uint8, n)
 	h.l0Counts = make([]uint8, n)
 	h.l0Neighbors = make([]int32, n*h.m0Cap)
@@ -84,10 +95,7 @@ func (h *HNSWIndex) BuildBulk(pks [][]byte, rawVecs [][]float64) {
 	}
 
 	// Parallelize float64 -> normalized float32 copy & conversion.
-	workers := runtime.GOMAXPROCS(0)
-	if workers > 8 {
-		workers = 8
-	}
+	workers := parallelWorkerCount(0)
 	if n < 256 {
 		workers = 1
 	}
@@ -98,13 +106,26 @@ func (h *HNSWIndex) BuildBulk(pks [][]byte, rawVecs [][]float64) {
 		hi := ((w + 1) * n) / workers
 		go func(sIdx, eIdx int) {
 			defer wg.Done()
+			var fbuf []float32
+			if h.isSQ8 {
+				fbuf = make([]float32, dim)
+			}
 			for id := sIdx; id < eIdx; id++ {
 				rv := rawVecs[keep[id]]
-				dst := h.vecs[id*dim : (id+1)*dim]
-				if h.metric == MetricCosine {
-					normalizeVec32Into(dst, rv)
+				if h.isSQ8 {
+					if h.metric == MetricCosine {
+						normalizeVec32Into(fbuf, rv)
+					} else {
+						convertVec32Into(fbuf, rv)
+					}
+					h.qMin[id], h.qStep[id], h.qSum[id], h.qNorm[id] = quantizeSQ8Into(h.qVecs[id*dim:(id+1)*dim], fbuf)
 				} else {
-					convertVec32Into(dst, rv)
+					dst := h.vecs[id*dim : (id+1)*dim]
+					if h.metric == MetricCosine {
+						normalizeVec32Into(dst, rv)
+					} else {
+						convertVec32Into(dst, rv)
+					}
 				}
 			}
 		}(lo, hi)
@@ -179,13 +200,13 @@ func (h *HNSWIndex) repairOrphansLocked() {
 		if int32(id) == h.entryID || inDeg[id] > 3 || h.deleted[id] {
 			continue
 		}
-		q := h.vecs[id*h.dim : (id+1)*h.dim]
+		q := h.prepareNodeScratch(int32(id), sc)
 		curr := h.entryID
-		currDist := h.distPrepared32(q, curr)
+		currDist := h.distPreparedSc(q, sc, curr)
 		for lc := h.maxLevel; lc >= 1; lc-- {
-			curr, currDist = h.greedyStepLocked(q, curr, currDist, lc)
+			curr, currDist = h.greedyStepScratch(q, sc, curr, currDist, lc, false)
 		}
-		cands := h.searchLayerLocked(q, curr, h.efConst, 0, sc)
+		cands := h.searchLayerScratch(q, sc, curr, h.efConst, 0, false)
 		added := 0
 		for _, cand := range cands {
 			nb := cand.id
@@ -204,7 +225,7 @@ func (h *HNSWIndex) repairOrphansLocked() {
 }
 
 func (h *HNSWIndex) insertPreallocNode(id int32, entryMu *sync.Mutex, sc *hnswScratch) {
-	q := h.vecs[int(id)*h.dim : (int(id)+1)*h.dim]
+	q := h.prepareNodeScratch(id, sc)
 	lvl := int(h.levels[id])
 
 	var curr int32
@@ -219,13 +240,13 @@ func (h *HNSWIndex) insertPreallocNode(id int32, entryMu *sync.Mutex, sc *hnswSc
 		maxLvl = h.maxLevel
 	}
 
-	currDist := h.distPrepared32(q, curr)
+	currDist := h.distPreparedSc(q, sc, curr)
 	for lc := maxLvl; lc > lvl; lc-- {
-		curr, currDist = h.greedyStepConcurrent(q, curr, currDist, lc, entryMu != nil)
+		curr, currDist = h.greedyStepScratch(q, sc, curr, currDist, lc, entryMu != nil)
 	}
 	topConn := min(lvl, maxLvl)
 	for lc := topConn; lc >= 0; lc-- {
-		cands := h.searchLayerConcurrent(q, curr, h.efConst, lc, sc, entryMu != nil)
+		cands := h.searchLayerScratch(q, sc, curr, h.efConst, lc, entryMu != nil)
 		maxConn := h.m
 		if lc == 0 {
 			maxConn = h.m0

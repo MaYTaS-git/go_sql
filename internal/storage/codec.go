@@ -259,7 +259,7 @@ func StripeForKey(tableID uint32, pkBytes []byte) uint32 {
 		h ^= uint32(b)
 		h *= 16777619
 	}
-	return h & 1023
+	return h & stripeMask
 }
 
 // ExtractPKFromIndexKey extracts the primary key bytes from a secondary index key.

@@ -39,6 +39,7 @@ type Table struct {
 	Columns      []Column       `json:"columns"`
 	ColMap       map[string]int `json:"-"`
 	PrimaryKey   []uint32       `json:"primary_key"`
+	ShardKey     []uint32       `json:"shard_key,omitempty"`
 	Indexes      []Index        `json:"indexes"`
 	NextColumnID uint32         `json:"next_column_id"`
 	NextIndexID  uint32         `json:"next_index_id"`
@@ -46,6 +47,17 @@ type Table struct {
 	AutoIncr     int64          `json:"auto_incr"`
 	SlotToOut    []int          `json:"-"`
 	autoSeq      atomic.Int64   `json:"-"`
+}
+
+// EffectiveShardKey returns explicit SHARD BY column IDs when set, otherwise PrimaryKey.
+func (t *Table) EffectiveShardKey() []uint32 {
+	if t != nil && len(t.ShardKey) > 0 {
+		return t.ShardKey
+	}
+	if t == nil {
+		return nil
+	}
+	return t.PrimaryKey
 }
 
 // InitRuntime initializes non-serialized lookups and counters on a table.
@@ -104,6 +116,19 @@ func (t *Table) GetColumn(name string) (*Column, int, bool) {
 		return nil, -1, false
 	}
 	return &t.Columns[idx], idx, true
+}
+
+// GetColumnByID returns the column matching colID and its active slice index.
+func (t *Table) GetColumnByID(id uint32) (*Column, int, bool) {
+	if t == nil {
+		return nil, -1, false
+	}
+	for i := range t.Columns {
+		if t.Columns[i].ID == id {
+			return &t.Columns[i], i, true
+		}
+	}
+	return nil, -1, false
 }
 
 // SlotCount returns the number of physical slots allocated in encoded row payloads.

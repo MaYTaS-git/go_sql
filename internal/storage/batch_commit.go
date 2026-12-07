@@ -36,12 +36,15 @@ func (e *Engine) IsInMemory() bool {
 // CommitDirectBatch validates absence (when checkAbsent), acquires stripe locks via stack bitset,
 // applies all rows in one Pebble batch, populates rowCache & CDC, and returns (prevSeq, newSeq, commitTS, err).
 func (e *Engine) CommitDirectBatch(tableID uint32, rows []BatchRow, checkAbsent bool, clock *Clock) (uint64, uint64, uint64, error) {
+	if e.IsReadOnlyReplica() {
+		return 0, 0, 0, ErrReadOnlyReplica
+	}
 	if len(rows) == 0 {
 		seq, ts := e.TableVersion(tableID)
 		return seq, seq, ts, nil
 	}
 
-	var stripeMask [16]uint64
+	var stripeMask [32]uint64
 	for i := range rows {
 		s := StripeForKey(tableID, rows[i].PKBytes)
 		stripeMask[s>>6] |= uint64(1) << (s & 63)
@@ -53,7 +56,7 @@ func (e *Engine) CommitDirectBatch(tableID uint32, rows []BatchRow, checkAbsent 
 			b := bits.TrailingZeros64(m)
 			s := uint32(w*64 + b)
 			e.lockStripe(s)
-			e.stripeSeq[s].Add(1)
+			e.stripes[s].seq.Add(1)
 			m &= m - 1
 		}
 	}
@@ -63,7 +66,7 @@ func (e *Engine) CommitDirectBatch(tableID uint32, rows []BatchRow, checkAbsent 
 			for m != 0 {
 				b := bits.Len64(m) - 1
 				s := uint32(w*64 + b)
-				e.stripeSeq[s].Add(1)
+				e.stripes[s].seq.Add(1)
 				e.unlockStripe(s)
 				m &^= uint64(1) << b
 			}
@@ -106,7 +109,7 @@ func (e *Engine) CommitDirectBatch(tableID uint32, rows []BatchRow, checkAbsent 
 		return 0, 0, 0, err
 	}
 
-	epoch := e.tableEpoch[tableID&4095].Load()
+	epoch := e.getTableEpoch(tableID)
 	for i := range rows {
 		r := &rows[i]
 		val := r.Payload
@@ -114,11 +117,11 @@ func (e *Engine) CommitDirectBatch(tableID uint32, rows []BatchRow, checkAbsent 
 			val = TombstoneValue
 		}
 		e.rowCache.Put(tableID, r.PKBytes, commitTS, epoch, val, r.IsDelete, false)
-		e.recordCDC(tableID, r.PKBytes, val, r.IsDelete, commitTS)
 		if guard != nil {
 			guard.observeKey(r.PKBytes)
 		}
 	}
+	e.recordCDCRowBatch(tableID, rows, commitTS)
 	newSeq := e.noteTableWrite(tableID, commitTS)
 	unlockAll()
 	return newSeq - 1, newSeq, commitTS, nil
@@ -128,7 +131,7 @@ func (e *Engine) checkBatchAbsentLocked(tableID uint32, rows []BatchRow, readTS 
 	if guard != nil && guard.all8BatchStrictAscAbsent(rows) {
 		return nil
 	}
-	epoch := e.tableEpoch[tableID&4095].Load()
+	epoch := e.getTableEpoch(tableID)
 	var missStack [64]int
 	missIdx := missStack[:0]
 	for i := range rows {
@@ -221,30 +224,24 @@ func encodeColDirtyKey(dst []byte, tableID uint32) []byte {
 }
 
 func (e *Engine) markColSnapDirtyInBatch(tableID uint32, b *pebble.Batch) {
-	idx := tableID & 4095
-	e.tableIntentSeq[idx].Add(1)
+	ts := e.getTableState(tableID)
+	ts.intentSeq.Add(1)
 	if e.isMem || b == nil {
 		return
 	}
-	w := idx >> 6
-	bit := uint64(1) << (idx & 63)
-	if (e.colSavedBits[w].Load() & bit) != 0 {
-		e.colSavedBits[w].And(^bit)
+	if ts.colSaved.Swap(false) {
 		var dk [8]byte
 		_ = b.Set(encodeColDirtyKey(dk[:0], tableID), []byte{1}, nil)
 	}
 }
 
 func (e *Engine) markColSnapDirty(tableID uint32) {
-	idx := tableID & 4095
-	e.tableIntentSeq[idx].Add(1)
+	ts := e.getTableState(tableID)
+	ts.intentSeq.Add(1)
 	if e.isMem {
 		return
 	}
-	w := idx >> 6
-	bit := uint64(1) << (idx & 63)
-	if (e.colSavedBits[w].Load() & bit) != 0 {
-		e.colSavedBits[w].And(^bit)
+	if ts.colSaved.Swap(false) {
 		var dk [8]byte
 		_ = e.Set(encodeColDirtyKey(dk[:0], tableID), []byte{1})
 	}

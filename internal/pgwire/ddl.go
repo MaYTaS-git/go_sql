@@ -45,8 +45,7 @@ func HandleTruncate(w io.Writer, stmt *parser.TruncateStmt, session *Session) er
 	_ = session.Engine.DeleteRange(storage.EncodeTablePrefix(tbl.ID), storage.EncodeTableUpperBound(tbl.ID))
 	_ = session.Engine.DeleteRange(storage.EncodeIndexTablePrefix(tbl.ID), storage.EncodeIndexTableUpperBound(tbl.ID))
 	executor.GlobalHNSW.DropTable(session.Engine, tbl.ID)
-	tbl.AutoIncr = 0
-	tbl.InitRuntime()
+	_ = session.Catalog.TruncateTableMeta(session.Database, stmt.TableName)
 	_ = session.Catalog.SaveToStorage(session.Engine)
 	return WriteCommandComplete(w, "TRUNCATE TABLE")
 }
@@ -89,10 +88,28 @@ func HandleCreateTable(w io.Writer, stmt *parser.CreateTableStmt, session *Sessi
 		})
 	}
 
+	var shardColIDs []uint32
+	for _, sc := range stmt.ShardBy {
+		found := false
+		for _, c := range cols {
+			if strings.EqualFold(c.Name, sc) {
+				shardColIDs = append(shardColIDs, c.ID)
+				found = true
+				break
+			}
+		}
+		if !found {
+			err := fmt.Errorf("SHARD BY column %q does not exist in table %q", sc, stmt.TableName)
+			_ = WriteErrorResponse(w, "ERROR", "42703", err.Error())
+			return err
+		}
+	}
+
 	tbl := &catalog.Table{
 		Name:         stmt.TableName,
 		Columns:      cols,
 		PrimaryKey:   pkColIDs,
+		ShardKey:     shardColIDs,
 		NextColumnID: uint32(len(cols) + 1),
 		NextIndexID:  1,
 		NumSlots:     len(cols),

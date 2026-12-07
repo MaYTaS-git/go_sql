@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"gosql/internal/catalog"
+	"gosql/internal/cluster"
 	"gosql/internal/config"
 	"gosql/internal/sql/planner"
 	"gosql/internal/storage"
@@ -53,6 +54,11 @@ func runConnection(conn net.Conn, cat *catalog.Catalog, engine *storage.Engine, 
 	writer := bufio.NewWriterSize(conn, 64*1024)
 	fw := flushableWriter{Writer: writer, flushFn: writer.Flush}
 
+	hasTimeout := cfg != nil && cfg.ConnectionTimeout > 0
+	if hasTimeout {
+		_ = conn.SetDeadline(time.Now().Add(cfg.ConnectionTimeout))
+	}
+
 	protoVer, params, err := ReadStartupMessage(reader)
 	if err != nil {
 		return
@@ -62,6 +68,9 @@ func runConnection(conn net.Conn, cat *catalog.Catalog, engine *storage.Engine, 
 		if srv != nil && srv.tlsCfg != nil {
 			_, _ = conn.Write([]byte{'S'})
 			tlsConn := tls.Server(conn, srv.tlsCfg)
+			if hasTimeout {
+				_ = tlsConn.SetDeadline(time.Now().Add(cfg.ConnectionTimeout))
+			}
 			if err := tlsConn.Handshake(); err != nil {
 				return
 			}
@@ -103,13 +112,20 @@ func runConnection(conn net.Conn, cat *catalog.Catalog, engine *storage.Engine, 
 	var secBytes [4]byte
 	_, _ = rand.Read(secBytes[:])
 	secret := int32(binary.BigEndian.Uint32(secBytes[:]))
-	ctx, cancel := context.WithCancel(context.Background())
-	if srv != nil {
-		srv.registerSessionCancel(pid, secret, cancel)
-		defer srv.unregisterSessionCancel(pid)
+	var nextWDeadline time.Time
+	flushWithDeadline := func() error {
+		if hasTimeout {
+			now := time.Now()
+			if now.After(nextWDeadline) {
+				_ = conn.SetWriteDeadline(now.Add(cfg.ConnectionTimeout))
+				nextWDeadline = now.Add(cfg.ConnectionTimeout / 4)
+			}
+		}
+		return writer.Flush()
 	}
-	defer cancel()
+	fw = flushableWriter{Writer: writer, flushFn: flushWithDeadline}
 
+	ctx, cancel := context.WithCancel(context.Background())
 	session := &Session{
 		PID:        pid,
 		Secret:     secret,
@@ -119,20 +135,33 @@ func runConnection(conn net.Conn, cat *catalog.Catalog, engine *storage.Engine, 
 		Engine:     engine,
 		Clock:      clock,
 		Config:     cfg,
+		Coord:      func() *cluster.Coordinator { if srv != nil { return srv.coord }; return nil }(),
 		Statements: make(map[string]*PreparedStmt, 16),
 		Portals:    make(map[string]*Portal, 8),
 		RowScratch: make([]byte, 0, 1024),
 		Reader:     reader,
+		Conn:       conn,
 		FlushFn:    fw.Flush,
 		Ctx:        ctx,
 		Cancel:     cancel,
 	}
+	if srv != nil {
+		srv.registerSessionCancel(pid, secret, session.triggerCancel)
+		defer srv.unregisterSessionCancel(pid)
+	}
+	defer cancel()
 	defer session.closeAllPortals()
 
+	if hasTimeout {
+		_ = conn.SetDeadline(time.Now().Add(cfg.ConnectionTimeout))
+	}
 	if err := Authenticate(reader, fw, user, cfg); err != nil {
 		_ = fw.Flush()
 		logger.Warn("Failed authentication attempt for user %q from %s", user, conn.RemoteAddr())
 		return
+	}
+	if hasTimeout {
+		_ = conn.SetWriteDeadline(time.Time{})
 	}
 
 	_ = WriteParameterStatus(fw, "server_version", "16.0")
@@ -148,7 +177,6 @@ func runConnection(conn net.Conn, cat *catalog.Catalog, engine *storage.Engine, 
 	_ = fw.Flush()
 
 	var msgBuf []byte
-	hasTimeout := cfg != nil && cfg.ConnectionTimeout > 0
 	for {
 		if hasTimeout && reader.Buffered() == 0 {
 			_ = conn.SetReadDeadline(time.Now().Add(cfg.ConnectionTimeout))
@@ -157,12 +185,16 @@ func runConnection(conn net.Conn, cat *catalog.Catalog, engine *storage.Engine, 
 		if err != nil {
 			break
 		}
+		if cap(msgBuf) > 256*1024 && len(frameBuf) <= 64*1024 {
+			msgBuf = nil
+		}
 
 		if msgType == TypeTerminate {
 			return
 		}
 		if msgType == TypeSync {
 			session.InPipeErr = false
+			session.clearCancel()
 			_ = WriteReadyForQuery(fw, session.txStatusByte())
 			_ = fw.Flush()
 			continue
@@ -179,13 +211,18 @@ func runConnection(conn net.Conn, cat *catalog.Catalog, engine *storage.Engine, 
 		case TypeQuery:
 			rawQ := bytes.TrimSpace(bytes.TrimRight(frameBuf, "\x00"))
 			telemetry.TotalQueries.Add(1)
+			session.beginQuery()
 			if len(rawQ) == 0 || (len(rawQ) == 1 && rawQ[0] == ';') {
 				_ = WriteEmptyQueryResponse(fw)
 			} else if ast, ok := planner.GlobalPlanCache.GetBytes(rawQ); ok {
+				if session.Coord != nil {
+					session.LastRawSQL = string(rawQ)
+				}
 				_ = dispatchSingleStmt(fw, ast, session)
 			} else {
 				_ = DispatchQuery(fw, string(rawQ), session)
 			}
+			session.endQuery()
 			_ = WriteReadyForQuery(fw, session.txStatusByte())
 			_ = fw.Flush()
 		case TypeParse:
@@ -195,7 +232,9 @@ func runConnection(conn net.Conn, cat *catalog.Catalog, engine *storage.Engine, 
 		case TypeDescribe:
 			handleDescribe(fw, frameBuf, session)
 		case TypeExecute:
+			session.beginQuery()
 			handleExecute(fw, frameBuf, session)
+			session.endQuery()
 		case TypeClose:
 			handleClose(fw, frameBuf, session)
 		default:

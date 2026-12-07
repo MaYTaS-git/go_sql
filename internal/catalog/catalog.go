@@ -16,9 +16,11 @@ type Database struct {
 
 // Catalog manages databases and tables with thread safety.
 type Catalog struct {
-	mu        sync.RWMutex
-	epoch     atomic.Uint64
-	Databases map[string]*Database `json:"databases"`
+	mu                sync.RWMutex
+	epoch             atomic.Uint64
+	mayHaveHNSW       atomic.Bool
+	NextGlobalTableID uint32               `json:"next_global_table_id,omitempty"`
+	Databases         map[string]*Database `json:"databases"`
 }
 
 // Epoch returns the monotonically increasing DDL schema version counter.
@@ -34,7 +36,8 @@ func (c *Catalog) MarkChanged() {
 // NewCatalog initializes a fresh catalog with default "postgres" database.
 func NewCatalog() *Catalog {
 	c := &Catalog{
-		Databases: make(map[string]*Database),
+		NextGlobalTableID: 1000,
+		Databases:         make(map[string]*Database),
 	}
 	c.Databases["postgres"] = &Database{
 		Name:        "postgres",
@@ -42,6 +45,28 @@ func NewCatalog() *Catalog {
 		NextTableID: 1000,
 	}
 	return c
+}
+
+func (c *Catalog) allocTableIDLocked(db *Database) uint32 {
+	if c.NextGlobalTableID < 1000 {
+		c.NextGlobalTableID = 1000
+	}
+	for _, d := range c.Databases {
+		if d.NextTableID > c.NextGlobalTableID {
+			c.NextGlobalTableID = d.NextTableID
+		}
+		for _, t := range d.Tables {
+			if t.ID >= c.NextGlobalTableID {
+				c.NextGlobalTableID = t.ID + 1
+			}
+		}
+	}
+	id := c.NextGlobalTableID
+	c.NextGlobalTableID++
+	if db.NextTableID <= id {
+		db.NextTableID = id + 1
+	}
+	return id
 }
 
 // CreateDatabase registers a new database in the catalog.
@@ -52,10 +77,13 @@ func (c *Catalog) CreateDatabase(dbName string) error {
 	if _, exists := c.Databases[lower]; exists {
 		return fmt.Errorf("database %q already exists", dbName)
 	}
+	if c.NextGlobalTableID < 1000 {
+		c.NextGlobalTableID = 1000
+	}
 	c.Databases[lower] = &Database{
 		Name:        lower,
 		Tables:      make(map[string]*Table),
-		NextTableID: 1000,
+		NextTableID: c.NextGlobalTableID,
 	}
 	c.epoch.Add(1)
 	return nil
@@ -79,20 +107,32 @@ func (c *Catalog) DropDatabase(dbName string) error {
 
 // GetTable retrieves a table by database name and table name.
 func (c *Catalog) GetTable(dbName, tableName string) (*Table, error) {
+	lowerDB := strings.ToLower(dbName)
+	lowerTbl := strings.ToLower(tableName)
 	c.mu.RLock()
-	defer c.mu.RUnlock()
-
-	db, ok := c.Databases[strings.ToLower(dbName)]
+	db, ok := c.Databases[lowerDB]
 	if !ok {
+		c.mu.RUnlock()
 		return nil, fmt.Errorf("database %q does not exist", dbName)
 	}
-
-	tbl, ok := db.Tables[strings.ToLower(tableName)]
+	tbl, ok := db.Tables[lowerTbl]
 	if !ok {
+		c.mu.RUnlock()
 		return nil, fmt.Errorf("table %q does not exist", tableName)
 	}
-	if tbl.ColMap == nil {
-		tbl.InitRuntime()
+	needsInit := tbl.ColMap == nil
+	c.mu.RUnlock()
+	if needsInit {
+		c.mu.Lock()
+		if db2, ok2 := c.Databases[lowerDB]; ok2 {
+			if t2, ok3 := db2.Tables[lowerTbl]; ok3 {
+				if t2.ColMap == nil {
+					t2.InitRuntime()
+				}
+				tbl = t2
+			}
+		}
+		c.mu.Unlock()
 	}
 	return tbl, nil
 }
@@ -118,8 +158,9 @@ func (c *Catalog) CreateTable(dbName string, tbl *Table) error {
 	}
 
 	if tbl.ID == 0 {
-		tbl.ID = db.NextTableID
-		db.NextTableID++
+		tbl.ID = c.allocTableIDLocked(db)
+	} else if tbl.ID >= c.NextGlobalTableID {
+		c.NextGlobalTableID = tbl.ID + 1
 	}
 	if tbl.NextColumnID == 0 {
 		tbl.NextColumnID = uint32(len(tbl.Columns) + 1)
@@ -175,24 +216,29 @@ func (c *Catalog) CreateIndexTypedReturning(dbName, tableName, indexName string,
 		lowerCols = append(lowerCols, strings.ToLower(col.Name))
 	}
 
-	if tbl.NextIndexID == 0 {
-		tbl.NextIndexID = 1
+	cp := cloneTableMeta(tbl)
+	if cp.NextIndexID == 0 {
+		cp.NextIndexID = 1
 	}
-	idxID := tbl.NextIndexID
-	tbl.NextIndexID++
+	idxID := cp.NextIndexID
+	cp.NextIndexID++
 
 	newIdx := Index{
 		ID:        idxID,
 		Name:      strings.ToLower(indexName),
-		TableID:   tbl.ID,
+		TableID:   cp.ID,
 		ColumnIDs: colIDs,
 		Columns:   lowerCols,
 		IsUnique:  isUnique,
 		Method:    strings.ToLower(method),
 	}
-	tbl.Indexes = append(tbl.Indexes, newIdx)
+	cp.Indexes = append(cp.Indexes, newIdx)
+	db.Tables[strings.ToLower(tableName)] = cp
+	if newIdx.Method == "hnsw" {
+		c.mayHaveHNSW.Store(true)
+	}
 	c.epoch.Add(1)
-	return &tbl.Indexes[len(tbl.Indexes)-1], nil
+	return &cp.Indexes[len(cp.Indexes)-1], nil
 }
 
 // DropTable removes a table from the catalog.

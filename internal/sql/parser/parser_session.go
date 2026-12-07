@@ -203,6 +203,41 @@ func (p *Parser) parseNoOp() (Statement, error) {
 	return &NoOpStmt{Tag: tag}, nil
 }
 
+func (p *Parser) parseDeallocate() (Statement, error) {
+	p.nextToken() // DEALLOCATE
+	if (p.cur.Type == TokenKeyword || p.cur.Type == TokenIdent) && strings.EqualFold(p.cur.Value, "PREPARE") {
+		p.nextToken()
+	}
+	if p.cur.Type == TokenKeyword && strings.EqualFold(p.cur.Value, "ALL") {
+		p.nextToken()
+		return &DeallocateStmt{All: true}, nil
+	}
+	if p.cur.Type == TokenEOF || (p.cur.Type == TokenSymbol && p.cur.Value == ";") {
+		return nil, fmt.Errorf("syntax error at or near end of DEALLOCATE: expected statement name or ALL")
+	}
+	name := p.cur.Value
+	p.nextToken()
+	return &DeallocateStmt{Name: name}, nil
+}
+
+func (p *Parser) parseOptionalShardBy() ([]string, error) {
+	if !((p.cur.Type == TokenIdent || p.cur.Type == TokenKeyword) && strings.EqualFold(p.cur.Value, "SHARD")) {
+		return nil, nil
+	}
+	p.nextToken()
+	if err := p.expectKeyword("BY"); err != nil {
+		return nil, err
+	}
+	if p.cur.Type == TokenSymbol && p.cur.Value == "(" {
+		return p.parseIdentListParens()
+	}
+	c, err := p.expectIdent()
+	if err != nil {
+		return nil, err
+	}
+	return []string{c}, nil
+}
+
 func (p *Parser) parseCopy() (Statement, error) {
 	p.nextToken() // COPY
 	_, tbl, err := p.parseQualifiedName()

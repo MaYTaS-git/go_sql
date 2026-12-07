@@ -67,6 +67,20 @@ func newShardedRowCache(totalSlots, cacheSizeMB int) *shardedRowCache {
 	return c
 }
 
+// Clear resets all cached row slots across every shard cleanly under shard locks.
+func (c *shardedRowCache) Clear() {
+	if c == nil {
+		return
+	}
+	for i := range c.shards {
+		sh := &c.shards[i]
+		sh.mu.Lock()
+		clear(sh.buckets)
+		sh.ringHead = 0
+		sh.mu.Unlock()
+	}
+}
+
 func mix64(x uint64) uint64 {
 	x ^= x >> 30
 	x *= 0xbf58476d1ce4e5b9

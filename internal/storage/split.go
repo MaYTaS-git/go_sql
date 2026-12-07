@@ -82,7 +82,61 @@ func (e *Engine) FindTableSplitKeys(prefix, upper []byte, targetSplits int) [][]
 			}
 		}
 	}
-	return nil
+	return splitByByteProbing(iter, prefix, upper, firstKey, lastKey, targetSplits)
+}
+
+func splitByByteProbing(iter *pebble.Iterator, prefix, upper, firstKey, lastKey []byte, targetSplits int) [][]byte {
+	if len(firstKey) <= len(prefix)+8 || len(lastKey) <= len(prefix)+8 {
+		return nil
+	}
+	firstPK := firstKey[len(prefix) : len(firstKey)-8]
+	lastPK := lastKey[len(prefix) : len(lastKey)-8]
+	minLen := len(firstPK)
+	if len(lastPK) < minLen {
+		minLen = len(lastPK)
+	}
+	diff := 0
+	for diff < minLen && firstPK[diff] == lastPK[diff] {
+		diff++
+	}
+	readWin := func(pk []byte) uint64 {
+		var buf [8]byte
+		for j := 0; j < 8 && diff+j < len(pk); j++ {
+			buf[j] = pk[diff+j]
+		}
+		return binary.BigEndian.Uint64(buf[:])
+	}
+	loW, hiW := readWin(firstPK), readWin(lastPK)
+	if hiW <= loW {
+		return nil
+	}
+	step := (hiW - loW) / uint64(targetSplits)
+	if step == 0 {
+		return nil
+	}
+	probe := make([]byte, len(prefix)+diff+8)
+	copy(probe, prefix)
+	copy(probe[len(prefix):], firstPK[:diff])
+
+	var out [][]byte
+	for i := 1; i < targetSplits; i++ {
+		w := loW + step*uint64(i)
+		binary.BigEndian.PutUint64(probe[len(prefix)+diff:], w)
+		if !iter.SeekGE(probe) {
+			break
+		}
+		k := iter.Key()
+		if len(k) <= len(prefix)+8 {
+			continue
+		}
+		bound := PrefixUpperBound(k[:len(k)-8])
+		if len(bound) > 0 && bytes.Compare(bound, prefix) > 0 && bytes.Compare(bound, upper) < 0 {
+			if len(out) == 0 || bytes.Compare(bound, out[len(out)-1]) > 0 {
+				out = append(out, bound)
+			}
+		}
+	}
+	return out
 }
 
 func pickEvenBoundaries(candidates [][]byte, targetSplits int) [][]byte {

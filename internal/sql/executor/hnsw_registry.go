@@ -272,7 +272,7 @@ func (r *HNSWRegistry) GetOrLoadIndex(engine *storage.Engine, tbl *catalog.Table
 					continue
 				}
 				ts, tErr := storage.ExtractTimestampFromKey(ik)
-				if tErr != nil || !storage.IsVisible(ts, readTS) {
+				if tErr != nil || !storage.IsVisible(ts, ^uint64(0)) {
 					continue
 				}
 				lastPK = append(lastPK[:0], pk...)

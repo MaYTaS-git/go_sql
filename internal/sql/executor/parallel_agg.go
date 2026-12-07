@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"runtime"
 	"sync"
 
 	"gosql/internal/catalog"
@@ -43,10 +42,7 @@ func (p *ParallelScalarAggExecutor) Init() error {
 	p.emitted = false
 	dummyBase := &ScanExecutor{table: p.table, schema: p.table.Columns}
 	meta := NewAggregateExecutor(dummyBase, nil, p.items)
-	workers := runtime.GOMAXPROCS(0)
-	if workers > 8 {
-		workers = 8
-	}
+	workers := parallelWorkerCount(0)
 
 	seq, maxTS := p.engine.TableVersion(p.table.ID)
 	if chunks, ok := GlobalColumnCache.GetChunksOrLoad(p.engine, p.table, seq, maxTS, p.txn.ReadTS, p.needed); ok && len(chunks) > 0 {
@@ -90,9 +86,7 @@ func (p *ParallelScalarAggExecutor) Init() error {
 }
 
 func (p *ParallelScalarAggExecutor) aggFromCachedChunks(meta *AggregateExecutor, chunks []cachedChunk, workers int) []any {
-	if len(chunks) < workers*2 {
-		workers = 1
-	}
+	workers = effectiveChunkWorkers(len(chunks), workers)
 	partials := make([][]aggItemState, workers)
 	var wg sync.WaitGroup
 	wg.Add(workers)

@@ -2,7 +2,6 @@ package executor
 
 import (
 	"bytes"
-	"runtime"
 	"sync"
 
 	"github.com/cockroachdb/pebble"
@@ -66,10 +65,7 @@ func NewParallelGroupAggExecutor(
 func (p *ParallelGroupAggExecutor) Init() error {
 	p.rows = nil
 	p.pos = 0
-	workers := runtime.GOMAXPROCS(0)
-	if workers > 8 {
-		workers = 8
-	}
+	workers := parallelWorkerCount(0)
 
 	seq, maxTS := p.engine.TableVersion(p.table.ID)
 	if chunks, ok := GlobalColumnCache.GetChunksOrLoad(p.engine, p.table, seq, maxTS, p.txn.ReadTS, p.needed); ok && len(chunks) > 0 {
@@ -114,9 +110,7 @@ func (p *ParallelGroupAggExecutor) Init() error {
 }
 
 func (p *ParallelGroupAggExecutor) aggCachedGroups(chunks []cachedChunk, workers int) [][]any {
-	if len(chunks) < workers*2 {
-		workers = 1
-	}
+	workers = effectiveChunkWorkers(len(chunks), workers)
 	partials := make([]*fastGroupTable, workers)
 	var wg sync.WaitGroup
 	wg.Add(workers)

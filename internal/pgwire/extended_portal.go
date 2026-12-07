@@ -6,6 +6,7 @@ import (
 	"io"
 
 	"gosql/internal/sql/parser"
+	"gosql/internal/storage"
 	"gosql/internal/telemetry"
 )
 
@@ -100,6 +101,12 @@ func handleClose(w io.Writer, payload []byte, session *Session) {
 }
 
 func tryExecuteFastPortal(w io.Writer, portal *Portal, maxRows int, session *Session) (bool, error) {
+	if rejectWriteOnReplica(w, portal.Stmt.AST, session) {
+		return true, storage.ErrReadOnlyReplica
+	}
+	if session != nil && session.Coord != nil {
+		return false, nil
+	}
 	switch s := portal.Stmt.AST.(type) {
 	case *parser.SelectStmt:
 		if maxRows != 0 {

@@ -54,10 +54,16 @@ func (e *Engine) restoreColSnapsOnOpen() {
 			maxTS := binary.BigEndian.Uint64(val[12:20])
 			var dk [8]byte
 			if _, cl, derr := e.db.Get(encodeColDirtyKey(dk[:0], tid)); derr == pebble.ErrNotFound {
-				idx := tid & 4095
-				e.tableCommitSeq[idx].Store(seq)
-				e.tableMaxTS[idx].Store(maxTS)
-				e.colSavedBits[idx>>6].Or(uint64(1) << (idx & 63))
+				ts := e.getTableState(tid)
+				ts.commitSeq.Store(seq)
+				ts.maxTS.Store(maxTS)
+				ts.colSaved.Store(true)
+				for {
+					cur := e.maxSeenTS.Load()
+					if cur >= maxTS || e.maxSeenTS.CompareAndSwap(cur, maxTS) {
+						break
+					}
+				}
 			} else if derr == nil && cl != nil {
 				_ = cl.Close()
 			}
@@ -76,7 +82,7 @@ func (e *Engine) WriteColSnapshot(tableID uint32, expectedSeq uint64, header []b
 	if e.isMem || e.db == nil || len(chunks) == 0 || len(header) < 20 {
 		return false
 	}
-	idx := tableID & 4095
+	ts := e.getTableState(tableID)
 	e.colPersistMu.Lock()
 	defer e.colPersistMu.Unlock()
 
@@ -86,13 +92,13 @@ func (e *Engine) WriteColSnapshot(tableID uint32, expectedSeq uint64, header []b
 		return false
 	}
 
-	intentStart := e.tableIntentSeq[idx].Load()
-	if e.tableCommitSeq[idx].Load() != expectedSeq {
+	intentStart := ts.intentSeq.Load()
+	if ts.commitSeq.Load() != expectedSeq {
 		return false
 	}
-	e.colSavedBits[idx>>6].Or(uint64(1) << (idx & 63))
-	if e.tableCommitSeq[idx].Load() != expectedSeq || e.tableIntentSeq[idx].Load() != intentStart {
-		e.colSavedBits[idx>>6].And(^(uint64(1) << (idx & 63)))
+	ts.colSaved.Store(true)
+	if ts.commitSeq.Load() != expectedSeq || ts.intentSeq.Load() != intentStart {
+		ts.colSaved.Store(false)
 		return false
 	}
 
@@ -113,12 +119,12 @@ func (e *Engine) WriteColSnapshot(tableID uint32, expectedSeq uint64, header []b
 	err := b.Commit(pebble.NoSync)
 	_ = b.Close()
 	if err != nil {
-		e.colSavedBits[idx>>6].And(^(uint64(1) << (idx & 63)))
+		ts.colSaved.Store(false)
 		return false
 	}
 
 	var dk [8]byte
-	if e.tableCommitSeq[idx].Load() != expectedSeq || e.tableIntentSeq[idx].Load() != intentStart {
+	if ts.commitSeq.Load() != expectedSeq || ts.intentSeq.Load() != intentStart {
 		_ = e.db.Set(encodeColDirtyKey(dk[:0], tableID), []byte{1}, pebble.NoSync)
 		return false
 	}
@@ -126,7 +132,7 @@ func (e *Engine) WriteColSnapshot(tableID uint32, expectedSeq uint64, header []b
 	_ = e.db.Delete(encodeColDirtyKey(dk[:0], tableID), pebble.NoSync)
 
 	// Linearizability guard: if any writer slipped in during Delete(dirty), re-mark dirty immediately.
-	if e.tableCommitSeq[idx].Load() != expectedSeq || e.tableIntentSeq[idx].Load() != intentStart {
+	if ts.commitSeq.Load() != expectedSeq || ts.intentSeq.Load() != intentStart {
 		_ = e.db.Set(encodeColDirtyKey(dk[:0], tableID), []byte{1}, pebble.NoSync)
 		return false
 	}
@@ -138,8 +144,8 @@ func (e *Engine) ReadColSnapshot(tableID uint32) ([]byte, [][]byte, bool) {
 	if e.isMem || e.db == nil {
 		return nil, nil, false
 	}
-	idx := tableID & 4095
-	if (e.colSavedBits[idx>>6].Load() & (uint64(1) << (idx & 63))) == 0 {
+	ts := e.findTableState(tableID)
+	if ts == nil || !ts.colSaved.Load() {
 		return nil, nil, false
 	}
 	e.mu.RLock()
@@ -193,12 +199,7 @@ func (e *Engine) ReadColSnapshot(tableID uint32) ([]byte, [][]byte, bool) {
 // NewClockAt creates a clock guaranteed to advance beyond persisted timestamps after restart.
 func NewClockFromEngine(eng *Engine) *Clock {
 	c := NewClock()
-	var maxSeen uint64
-	for i := range eng.tableMaxTS {
-		if v := eng.tableMaxTS[i].Load(); v > maxSeen {
-			maxSeen = v
-		}
-	}
+	maxSeen := eng.maxSeenTS.Load()
 	now := uint64(time.Now().UnixNano())
 	if maxSeen >= now {
 		c.AdvanceTo(maxSeen)

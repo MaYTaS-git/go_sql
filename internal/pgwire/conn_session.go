@@ -5,8 +5,11 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
+	"sync/atomic"
 
 	"gosql/internal/catalog"
+	"gosql/internal/cluster"
 	"gosql/internal/config"
 	"gosql/internal/sql/executor"
 	"gosql/internal/sql/parser"
@@ -59,6 +62,10 @@ type Session struct {
 	Engine           *storage.Engine
 	Clock            *storage.Clock
 	Config           *config.Config
+	Coord            *cluster.Coordinator
+	ClusterTx        *cluster.ClusterTxn
+	LastRawSQL       string
+	HasBoundParams   bool
 	Statements       map[string]*PreparedStmt
 	Portals          map[string]*Portal
 	unnamedPortal    Portal
@@ -70,12 +77,21 @@ type Session struct {
 	RowRawBuf        []byte
 	RowBuf           []any
 	Reader           *bufio.Reader
+	Conn             net.Conn
 	FlushFn          func() error
 	Ctx              context.Context
 	Cancel           context.CancelFunc
+	canceled         atomic.Bool
+	inQuery          atomic.Bool
+	stmtOrder        []string
 	rowDescSlots     [4]rowDescEntry
 	rowDescNext      int
 }
+
+const (
+	maxSessionStatements = 2048
+	maxSessionPortals    = 256
+)
 
 type rowDescEntry struct {
 	tableID uint32
@@ -130,6 +146,71 @@ func (s *Session) GetOrStartTxn(readOnly bool) (*storage.Txn, bool) {
 		return s.ActiveTxn, false
 	}
 	return storage.NewTxn(s.Engine, s.Clock, readOnly), true
+}
+
+func (s *Session) triggerCancel() {
+	if s != nil && s.inQuery.Load() {
+		s.canceled.Store(true)
+	}
+}
+
+func (s *Session) beginQuery() {
+	if s != nil {
+		s.canceled.Store(false)
+		s.inQuery.Store(true)
+	}
+}
+
+func (s *Session) endQuery() {
+	if s != nil {
+		s.inQuery.Store(false)
+		s.canceled.Store(false)
+	}
+}
+
+func (s *Session) isCanceled() bool {
+	return s != nil && s.canceled.Load()
+}
+
+func (s *Session) clearCancel() {
+	if s != nil {
+		s.inQuery.Store(false)
+		s.canceled.Store(false)
+	}
+}
+
+func (s *Session) putStatement(name string, prep *PreparedStmt) {
+	if name != "" {
+		if _, exists := s.Statements[name]; !exists {
+			for len(s.stmtOrder) > 0 && len(s.Statements) >= maxSessionStatements {
+				old := s.stmtOrder[0]
+				s.stmtOrder = s.stmtOrder[1:]
+				delete(s.Statements, old)
+			}
+			s.stmtOrder = append(s.stmtOrder, name)
+		}
+	}
+	s.Statements[name] = prep
+}
+
+func (s *Session) deallocateStmt(name string, all bool) {
+	if all {
+		clear(s.Statements)
+		s.stmtOrder = s.stmtOrder[:0]
+		return
+	}
+	delete(s.Statements, name)
+}
+
+func (s *Session) putPortal(name string, p *Portal) bool {
+	if _, exists := s.Portals[name]; !exists && len(s.Portals) >= maxSessionPortals {
+		return false
+	}
+	if old, ok := s.Portals[name]; ok {
+		s.resetPortalResources(old)
+	}
+	s.Portals[name] = p
+	return true
 }
 
 func (s *Session) txStatusByte() byte {

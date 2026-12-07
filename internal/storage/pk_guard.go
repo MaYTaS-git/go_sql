@@ -27,18 +27,20 @@ type pkTableGuard struct {
 }
 
 func (e *Engine) resetPKGuard(tableID uint32) {
-	e.pkGuards[tableID&4095].Store(nil)
+	if ts := e.findTableState(tableID); ts != nil {
+		ts.pkGuard.Store(nil)
+	}
 }
 
 func (e *Engine) getPKGuard(tableID uint32) *pkTableGuard {
-	idx := tableID & 4095
-	g := e.pkGuards[idx].Load()
+	ts := e.getTableState(tableID)
+	g := ts.pkGuard.Load()
 	if g == nil {
 		cand := &pkTableGuard{tableID: tableID}
-		if e.pkGuards[idx].CompareAndSwap(nil, cand) {
+		if ts.pkGuard.CompareAndSwap(nil, cand) {
 			g = cand
 		} else {
-			g = e.pkGuards[idx].Load()
+			g = ts.pkGuard.Load()
 		}
 	}
 	if g == nil || g.tableID != tableID {

@@ -2,11 +2,7 @@ package executor
 
 import "math"
 
-func (h *HNSWIndex) greedyStepLocked(q []float32, curr int32, currDist float32, level int) (int32, float32) {
-	return h.greedyStepConcurrent(q, curr, currDist, level, false)
-}
-
-func (h *HNSWIndex) greedyStepConcurrent(q []float32, curr int32, currDist float32, level int, concurrent bool) (int32, float32) {
+func (h *HNSWIndex) greedyStepScratch(q []float32, sc *hnswScratch, curr int32, currDist float32, level int, concurrent bool) (int32, float32) {
 	var nbStack [40]int32
 	for {
 		changed := false
@@ -19,7 +15,7 @@ func (h *HNSWIndex) greedyStepConcurrent(q []float32, curr int32, currDist float
 					if nb < 0 {
 						continue
 					}
-					d := h.distPrepared32(q, nb)
+					d := h.distPreparedSc(q, sc, nb)
 					if d < currDist {
 						currDist = d
 						curr = nb
@@ -29,7 +25,7 @@ func (h *HNSWIndex) greedyStepConcurrent(q []float32, curr int32, currDist float
 			} else if level-1 < len(h.upper[curr]) {
 				for nbInt := range h.upper[curr][level-1] {
 					nb := int32(nbInt)
-					d := h.distPrepared32(q, nb)
+					d := h.distPreparedSc(q, sc, nb)
 					if d < currDist {
 						currDist = d
 						curr = nb
@@ -40,7 +36,7 @@ func (h *HNSWIndex) greedyStepConcurrent(q []float32, curr int32, currDist float
 		} else {
 			nbs := h.readNodeNeighbors(curr, level, true, nbStack[:0])
 			for _, nb := range nbs {
-				d := h.distPrepared32(q, nb)
+				d := h.distPreparedSc(q, sc, nb)
 				if d < currDist {
 					currDist = d
 					curr = nb
@@ -54,11 +50,7 @@ func (h *HNSWIndex) greedyStepConcurrent(q []float32, curr int32, currDist float
 	}
 }
 
-func (h *HNSWIndex) searchLayerLocked(q []float32, entry int32, ef, level int, sc *hnswScratch) []distNode {
-	return h.searchLayerConcurrent(q, entry, ef, level, sc, false)
-}
-
-func (h *HNSWIndex) searchLayerConcurrent(q []float32, entry int32, ef, level int, sc *hnswScratch, concurrent bool) []distNode {
+func (h *HNSWIndex) searchLayerScratch(q []float32, sc *hnswScratch, entry int32, ef, level int, concurrent bool) []distNode {
 	sc.ensureNodes(len(h.levels))
 	sc.candMin = sc.candMin[:0]
 	sc.resMax = sc.resMax[:0]
@@ -66,7 +58,7 @@ func (h *HNSWIndex) searchLayerConcurrent(q []float32, entry int32, ef, level in
 
 	gen := sc.visitGen
 	sc.visit[entry] = gen
-	ed := h.distPrepared32(q, entry)
+	ed := h.distPreparedSc(q, sc, entry)
 	sc.candMin.push(distNode{id: entry, dist: ed})
 	sc.resMax.push(distNode{id: entry, dist: ed})
 	var nbStack [40]int32
@@ -86,7 +78,7 @@ func (h *HNSWIndex) searchLayerConcurrent(q []float32, entry int32, ef, level in
 						continue
 					}
 					sc.visit[nb] = gen
-					d := h.distPrepared32(q, nb)
+					d := h.distPreparedSc(q, sc, nb)
 					if len(sc.resMax) < ef || d < sc.resMax[0].dist {
 						dn := distNode{id: nb, dist: d}
 						sc.candMin.push(dn)
@@ -103,7 +95,7 @@ func (h *HNSWIndex) searchLayerConcurrent(q []float32, entry int32, ef, level in
 						continue
 					}
 					sc.visit[nb] = gen
-					d := h.distPrepared32(q, nb)
+					d := h.distPreparedSc(q, sc, nb)
 					if len(sc.resMax) < ef || d < sc.resMax[0].dist {
 						dn := distNode{id: nb, dist: d}
 						sc.candMin.push(dn)
@@ -121,7 +113,7 @@ func (h *HNSWIndex) searchLayerConcurrent(q []float32, entry int32, ef, level in
 					continue
 				}
 				sc.visit[nb] = gen
-				d := h.distPrepared32(q, nb)
+				d := h.distPreparedSc(q, sc, nb)
 				if len(sc.resMax) < ef || d < sc.resMax[0].dist {
 					dn := distNode{id: nb, dist: d}
 					sc.candMin.push(dn)
@@ -156,23 +148,13 @@ func (h *HNSWIndex) Search(query []float64, k, ef int) []VectorHit {
 	sc := hnswScratchPool.Get().(*hnswScratch)
 	defer hnswScratchPool.Put(sc)
 
-	if cap(sc.qBuf) < h.dim {
-		sc.qBuf = make([]float32, h.dim)
-	} else {
-		sc.qBuf = sc.qBuf[:h.dim]
-	}
-	if h.metric == MetricCosine {
-		normalizeVec32Into(sc.qBuf, query)
-	} else {
-		convertVec32Into(sc.qBuf, query)
-	}
-	q := sc.qBuf
+	q := h.prepareQueryScratch(query, sc)
 
 	if len(h.levels) <= 256 {
 		sc.outBuf = sc.outBuf[:0]
 		for id := range h.levels {
 			if !h.deleted[id] {
-				sc.outBuf = append(sc.outBuf, distNode{id: int32(id), dist: h.distPrepared32(q, int32(id))})
+				sc.outBuf = append(sc.outBuf, distNode{id: int32(id), dist: h.distPreparedSc(q, sc, int32(id))})
 			}
 		}
 		sortDistNodesAsc(sc.outBuf)
@@ -180,14 +162,14 @@ func (h *HNSWIndex) Search(query []float64, k, ef int) []VectorHit {
 	}
 
 	curr := h.entryID
-	currDist := h.distPrepared32(q, curr)
+	currDist := h.distPreparedSc(q, sc, curr)
 	for lc := h.maxLevel; lc >= 1; lc-- {
-		curr, currDist = h.greedyStepLocked(q, curr, currDist, lc)
+		curr, currDist = h.greedyStepScratch(q, sc, curr, currDist, lc, false)
 	}
 	if delGap := len(h.levels) - len(h.pkMap); delGap > 0 && ef < k+delGap {
 		ef += min(delGap, k*2)
 	}
-	cands := h.searchLayerLocked(q, curr, ef, 0, sc)
+	cands := h.searchLayerScratch(q, sc, curr, ef, 0, false)
 	return h.collectHits(cands, k)
 }
 

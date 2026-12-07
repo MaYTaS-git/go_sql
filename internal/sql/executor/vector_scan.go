@@ -2,6 +2,7 @@ package executor
 
 import (
 	"fmt"
+	"slices"
 
 	"gosql/internal/catalog"
 	"gosql/internal/sql/parser"
@@ -84,6 +85,9 @@ func (v *VectorIndexScanExecutor) Init() error {
 	}
 
 	searchK := min(h.Len(), need+8)
+	if h.isSQ8 {
+		searchK = min(h.Len(), max(need*4, 32))
+	}
 	ef := max(64, searchK*4)
 	if v.where != nil {
 		searchK = min(h.Len(), max(need*8, 128))
@@ -92,9 +96,14 @@ func (v *VectorIndexScanExecutor) Init() error {
 	hits := h.Search(v.query, searchK, ef)
 
 	slotToOut := v.table.GetSlotToOut()
+	_, vecColIdx, _ := v.table.GetColumn(v.index.Columns[0])
 	var rawBuf [256]byte
 	rowVals := make([]any, len(v.table.Columns))
-	matched := make([][]any, 0, need)
+	type candRow struct {
+		dist float64
+		proj []any
+	}
+	cands := make([]candRow, 0, len(hits))
 
 	for _, hit := range hits {
 		raw, found, err := v.engine.GetRawRowInto(v.table.ID, hit.PK, readTS, rawBuf[:0])
@@ -117,6 +126,19 @@ func (v *VectorIndexScanExecutor) Init() error {
 				continue
 			}
 		}
+		exactDist := hit.Distance
+		if h.isSQ8 && vecColIdx >= 0 {
+			if vec, ok := rowVals[vecColIdx].([]float64); ok {
+				switch v.metric {
+				case MetricL2:
+					exactDist = L2Distance(vec, v.query)
+				case MetricIP:
+					exactDist = -InnerProduct(vec, v.query)
+				default:
+					exactDist = CosineDistance(vec, v.query)
+				}
+			}
+		}
 		proj := make([]any, len(v.schema))
 		for oi, it := range v.items {
 			if it.IsAll {
@@ -134,10 +156,29 @@ func (v *VectorIndexScanExecutor) Init() error {
 			proj[oi] = val
 		}
 		CloneRowStrings(proj)
-		matched = append(matched, proj)
-		if len(matched) >= need {
+		cands = append(cands, candRow{dist: exactDist, proj: proj})
+		if !h.isSQ8 && len(cands) >= need {
 			break
 		}
+	}
+
+	if h.isSQ8 && len(cands) > 1 {
+		slices.SortFunc(cands, func(a, b candRow) int {
+			if a.dist < b.dist {
+				return -1
+			}
+			if a.dist > b.dist {
+				return 1
+			}
+			return 0
+		})
+	}
+	if len(cands) > need {
+		cands = cands[:need]
+	}
+	matched := make([][]any, len(cands))
+	for i := range cands {
+		matched[i] = cands[i].proj
 	}
 
 	// If deleted/invisible/filtered candidates left fewer rows than requested while live rows remain, fallback safely.

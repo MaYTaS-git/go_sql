@@ -7,6 +7,11 @@ import (
 	"gosql/internal/sql/parser"
 )
 
+// ExtractJoinEquiPair extracts left/right equijoin key expressions from an ON predicate.
+func ExtractJoinEquiPair(expr parser.Expression) (parser.Expression, parser.Expression) {
+	return extractJoinEquiPair(expr)
+}
+
 func extractJoinEquiPair(expr parser.Expression) (parser.Expression, parser.Expression) {
 	binOp, ok := expr.(*parser.BinaryOpExpr)
 	if !ok {

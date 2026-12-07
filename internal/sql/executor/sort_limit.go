@@ -130,6 +130,7 @@ type SortExecutor struct {
 	allRows [][]any
 	pos     int
 	chunk   *BatchChunk
+	extSort *externalSortStream
 }
 
 // NewSortExecutor creates a new SortExecutor.
@@ -148,20 +149,31 @@ func (s *SortExecutor) Init() error {
 	}
 	s.allRows = nil
 	s.pos = 0
+	if s.extSort != nil {
+		s.extSort.close()
+		s.extSort = nil
+	}
 	schema := s.child.Schema()
 
 	if handled, err := s.initTypedOrTopK(schema); handled || err != nil {
 		return err
 	}
 
+	budget := QuerySpillBudget()
+	var usedBytes int64
 	type rowWithKeys struct {
 		row  []any
 		keys []any
 	}
 	var items []rowWithKeys
+	var ext *externalSortStream
+
 	for {
 		chunk, err := s.child.Next()
 		if err != nil {
+			if ext != nil {
+				ext.close()
+			}
 			return err
 		}
 		if chunk == nil {
@@ -176,7 +188,45 @@ func (s *SortExecutor) Init() error {
 				keys[oi], _ = EvalRow(ord.Expr, schema, row)
 			}
 			items = append(items, rowWithKeys{row: row, keys: keys})
+			usedBytes += estimateRowMemBytes(row) + int64(len(keys)*24)
+			if s.topK < 0 && usedBytes > budget {
+				if ext == nil {
+					if ext, err = newExternalSortStream(schema, s.orderBy); err != nil {
+						return err
+					}
+				}
+				si := make([]sortItem, len(items))
+				for idx := range items {
+					si[idx] = sortItem{row: items[idx].row, keys: items[idx].keys, seq: uint64(idx)}
+				}
+				sortGenericItems(si, s.orderBy)
+				if err := ext.writeRun(si); err != nil {
+					ext.close()
+					return err
+				}
+				items, usedBytes = items[:0], 0
+			}
 		}
+	}
+
+	if ext != nil {
+		if len(items) > 0 {
+			si := make([]sortItem, len(items))
+			for idx := range items {
+				si[idx] = sortItem{row: items[idx].row, keys: items[idx].keys, seq: uint64(idx)}
+			}
+			sortGenericItems(si, s.orderBy)
+			if err := ext.writeRun(si); err != nil {
+				ext.close()
+				return err
+			}
+		}
+		if err := ext.finishInit(); err != nil {
+			ext.close()
+			return err
+		}
+		s.extSort = ext
+		return nil
 	}
 
 	sort.SliceStable(items, func(i, j int) bool {
@@ -207,6 +257,12 @@ func (s *SortExecutor) Init() error {
 func (s *SortExecutor) Schema() []catalog.Column { return s.child.Schema() }
 
 func (s *SortExecutor) Next() (*BatchChunk, error) {
+	if s.extSort != nil {
+		if s.chunk == nil {
+			s.chunk = AllocChunk(s.child.Schema())
+		}
+		return s.extSort.nextChunk(s.chunk)
+	}
 	if s.pos >= len(s.allRows) {
 		return nil, nil
 	}
@@ -226,6 +282,10 @@ func (s *SortExecutor) Next() (*BatchChunk, error) {
 }
 
 func (s *SortExecutor) Close() error {
+	if s.extSort != nil {
+		s.extSort.close()
+		s.extSort = nil
+	}
 	if s.chunk != nil {
 		FreeChunk(s.chunk)
 		s.chunk = nil

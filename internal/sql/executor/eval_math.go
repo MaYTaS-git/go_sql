@@ -22,6 +22,11 @@ func toFloat64(v any) (float64, bool) {
 	}
 }
 
+// CompareValues compares two SQL runtime values cleanly using numeric and lexical ordering rules.
+func CompareValues(a, b any) int {
+	return compareValues(a, b)
+}
+
 func compareValues(a, b any) int {
 	if a == nil && b == nil {
 		return 0

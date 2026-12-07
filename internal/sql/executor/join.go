@@ -266,6 +266,7 @@ func (h *HashJoinExecutor) Next() (*BatchChunk, error) {
 
 func (h *HashJoinExecutor) Close() error {
 	if h.fast != nil {
+		h.fast.grace.close()
 		freeOwnedChunks(h.fast.buildChunks)
 		freeOwnedChunks(h.fast.probeChunks)
 		h.fast = nil

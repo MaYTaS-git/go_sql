@@ -17,30 +17,34 @@ var nextEngineID atomic.Uint64
 
 // Engine wraps the Pebble LSM storage engine.
 type Engine struct {
-	id             uint64
-	db             *pebble.DB
-	cache          *pebble.Cache
-	isMem          bool
-	syncWAL        atomic.Bool
-	groupCommitUs  atomic.Int64
-	stripes        [1024]sync.Mutex
-	stripeSeq      [1024]atomic.Uint64
-	tableEpoch     [4096]atomic.Uint32
-	tableCommitSeq [4096]atomic.Uint64
-	tableMaxTS     [4096]atomic.Uint64
-	tableIntentSeq [4096]atomic.Uint64
-	colSavedBits   [64]atomic.Uint64
-	colPersistMu   sync.Mutex
-	pkGuards       [4096]atomic.Pointer[pkTableGuard]
-	rowCache       *shardedRowCache
-	cdc            *CDCLog
-	gcMu           sync.Mutex
-	gcActive       bool
-	gcLastBatch    int
-	gcPending      []*gcRequest
-	gcFlushBuf     []*gcRequest
-	mu             sync.RWMutex
-	closed         bool
+	id            uint64
+	db            *pebble.DB
+	cache         *pebble.Cache
+	isMem         bool
+	syncWAL       atomic.Bool
+	groupCommitUs atomic.Int64
+	stripes       [numLockStripes]paddedStripe
+	tblFast       [4096]atomic.Pointer[tableState]
+	tblOverMu     sync.RWMutex
+	tblOver       map[uint32]*tableState
+	hasTblOver    atomic.Bool
+	maxSeenTS     atomic.Uint64
+	colPersistMu  sync.Mutex
+	expMu         sync.Mutex
+	expReads      map[uint64]uint64
+	rowCache        *shardedRowCache
+	cdc             *CDCLog
+	readOnlyReplica atomic.Bool
+	replHook        atomic.Pointer[func(uint32, bool)]
+	tpcMu           sync.Mutex
+	tpcLocks        map[string]string
+	gcMu            sync.Mutex
+	gcActive      bool
+	gcLastBatch   int
+	gcPending     []*gcRequest
+	gcFlushBuf    []*gcRequest
+	mu            sync.RWMutex
+	closed        bool
 }
 
 // OpenEngine initializes a new Pebble storage instance with tuned performance options.
@@ -133,30 +137,6 @@ func newEngineInstance(db *pebble.DB, cache *pebble.Cache, cacheSizeMB int, sync
 	return eng
 }
 
-// ID returns a process-unique monotonic identifier for this Engine instance.
-func (e *Engine) ID() uint64 {
-	return e.id
-}
-
-// SetSyncWAL updates synchronous WAL flushing mode at runtime.
-func (e *Engine) SetSyncWAL(enabled bool) {
-	e.syncWAL.Store(enabled)
-}
-
-// SyncWAL returns the active synchronous WAL flushing setting.
-func (e *Engine) SyncWAL() bool {
-	return e.syncWAL.Load()
-}
-
-// lockStripe locks a deterministic mutex stripe for key concurrency control.
-func (e *Engine) lockStripe(idx uint32) {
-	e.stripes[idx&1023].Lock()
-}
-
-func (e *Engine) unlockStripe(idx uint32) {
-	e.stripes[idx&1023].Unlock()
-}
-
 // Close gracefully flushes and shuts down the storage engine.
 func (e *Engine) Close() error {
 	e.mu.Lock()
@@ -201,7 +181,13 @@ func (e *Engine) Set(key, value []byte) error {
 	if e.syncWAL.Load() {
 		opts = pebble.Sync
 	}
-	return e.db.Set(key, value, opts)
+	if err := e.db.Set(key, value, opts); err != nil {
+		return err
+	}
+	if e.cdc != nil && len(key) > 0 && key[0] == '/' {
+		e.recordCDCEntry(CDCEntry{Op: CDCOpMeta, PKBytes: key, Payload: value})
+	}
+	return nil
 }
 
 // Delete removes a key from Pebble storage.
@@ -238,30 +224,17 @@ func (e *Engine) DeleteRange(start, end []byte) error {
 		tid := uint32(start[1])<<24 | uint32(start[2])<<16 | uint32(start[3])<<8 | uint32(start[4])
 		e.markColSnapDirty(tid)
 		e.resetPKGuard(tid)
-		e.tableEpoch[tid&4095].Add(1)
-		e.tableCommitSeq[tid&4095].Add(1)
+		ts := e.getTableState(tid)
+		ts.epoch.Add(1)
+		ts.commitSeq.Add(1)
 	}
-	return e.db.DeleteRange(start, end, opts)
-}
-
-// CompactAll triggers full LSM compaction across the keyspace.
-func (e *Engine) CompactAll() error {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	if e.closed {
-		return fmt.Errorf("storage engine is closed")
+	if err := e.db.DeleteRange(start, end, opts); err != nil {
+		return err
 	}
-	return e.db.Compact([]byte{0x00}, []byte{0xFF}, true)
-}
-
-// Flush flushes active memtables to SSTables on disk.
-func (e *Engine) Flush() error {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	if e.closed {
-		return fmt.Errorf("storage engine is closed")
+	if e.cdc != nil && len(start) > 0 && (start[0] == 't' || start[0] == 'i') {
+		e.recordCDCEntry(CDCEntry{Op: CDCOpDeleteRange, PKBytes: start, Payload: end})
 	}
-	return e.db.Flush()
+	return nil
 }
 
 // NewIter creates a new range iterator over the Pebble storage.

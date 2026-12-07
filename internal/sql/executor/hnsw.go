@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"bytes"
 	"math"
 	"sync"
 )
@@ -33,7 +32,13 @@ type HNSWIndex struct {
 	levelMult   float64
 	maxLevel    int
 	entryID     int32
+	isSQ8       bool
 	vecs        []float32
+	qVecs       []uint8
+	qMin        []float32
+	qStep       []float32
+	qSum        []float32
+	qNorm       []float32
 	levels      []uint8
 	l0Neighbors []int32
 	l0Counts    []uint8
@@ -41,6 +46,7 @@ type HNSWIndex struct {
 	nodePKs     [][]byte
 	pkMap       map[string]int32
 	deleted     []bool
+	deletedCnt  int
 	nodeMu      []sync.Mutex
 	rng         uint64
 }
@@ -128,7 +134,17 @@ func (h *HNSWIndex) distPrepared32(q []float32, id int32) float32 {
 	}
 }
 
+func (h *HNSWIndex) distPreparedSc(q []float32, sc *hnswScratch, id int32) float32 {
+	if h.isSQ8 {
+		return h.distPreparedSQ8(sc, id)
+	}
+	return h.distPrepared32(q, id)
+}
+
 func (h *HNSWIndex) distNodes32(aID, bID int32) float32 {
+	if h.isSQ8 {
+		return h.distNodesSQ8(aID, bID)
+	}
 	va := h.vecs[int(aID)*h.dim : (int(aID)+1)*h.dim]
 	vb := h.vecs[int(bID)*h.dim : (int(bID)+1)*h.dim]
 	switch h.metric {
@@ -158,42 +174,14 @@ func (h *HNSWIndex) upsertLocked(pk []byte, rawVec []float64) {
 	if len(rawVec) != h.dim {
 		return
 	}
-	if oldID, exists := h.pkMap[string(pk)]; exists {
+	if oldID, exists := h.pkMap[string(pk)]; exists && !h.deleted[oldID] {
 		h.deleted[oldID] = true
+		h.deletedCnt++
 	}
 
-	id := int32(len(h.levels))
 	lvl := h.nextRandLevel()
+	id, q := h.appendNodeLocked(pk, rawVec, lvl)
 
-	off := len(h.vecs)
-	h.vecs = append(h.vecs, make([]float32, h.dim)...)
-	if h.metric == MetricCosine {
-		normalizeVec32Into(h.vecs[off:off+h.dim], rawVec)
-	} else {
-		convertVec32Into(h.vecs[off:off+h.dim], rawVec)
-	}
-	h.levels = append(h.levels, uint8(lvl))
-	h.l0Counts = append(h.l0Counts, 0)
-	base0 := len(h.l0Neighbors)
-	h.l0Neighbors = append(h.l0Neighbors, make([]int32, h.m0Cap)...)
-	for i := 0; i < h.m0Cap; i++ {
-		h.l0Neighbors[base0+i] = -1
-	}
-	var up []map[int]struct{}
-	if lvl > 0 {
-		up = make([]map[int]struct{}, lvl)
-		for l := range lvl {
-			up[l] = make(map[int]struct{}, h.m)
-		}
-	}
-	h.upper = append(h.upper, up)
-	pkClone := bytes.Clone(pk)
-	h.nodePKs = append(h.nodePKs, pkClone)
-	h.deleted = append(h.deleted, false)
-	h.nodeMu = append(h.nodeMu, sync.Mutex{})
-	h.pkMap[string(pkClone)] = id
-
-	q := h.vecs[off : off+h.dim]
 	if h.entryID < 0 {
 		h.entryID = id
 		h.maxLevel = lvl
@@ -202,16 +190,19 @@ func (h *HNSWIndex) upsertLocked(pk []byte, rawVec []float64) {
 
 	sc := hnswScratchPool.Get().(*hnswScratch)
 	sc.ensureNodes(int(id) + 1)
+	if h.isSQ8 {
+		h.prepareNodeScratch(id, sc)
+	}
 	defer hnswScratchPool.Put(sc)
 
 	curr := h.entryID
-	currDist := h.distPrepared32(q, curr)
+	currDist := h.distPreparedSc(q, sc, curr)
 	for lc := h.maxLevel; lc > lvl; lc-- {
-		curr, currDist = h.greedyStepLocked(q, curr, currDist, lc)
+		curr, currDist = h.greedyStepScratch(q, sc, curr, currDist, lc, false)
 	}
 	topConn := min(lvl, h.maxLevel)
 	for lc := topConn; lc >= 0; lc-- {
-		cands := h.searchLayerLocked(q, curr, h.efConst, lc, sc)
+		cands := h.searchLayerScratch(q, sc, curr, h.efConst, lc, false)
 		maxConn := h.m
 		if lc == 0 {
 			maxConn = h.m0
@@ -230,14 +221,23 @@ func (h *HNSWIndex) upsertLocked(pk []byte, rawVec []float64) {
 		h.maxLevel = lvl
 		h.entryID = id
 	}
+	if h.deletedCnt > max(64, len(h.levels)/4) {
+		h.compactDeletedLocked()
+	}
 }
 
 // Delete marks pk removed from future search results while keeping routing links intact.
 func (h *HNSWIndex) Delete(pk []byte) {
 	h.mu.Lock()
 	if id, ok := h.pkMap[string(pk)]; ok {
-		h.deleted[id] = true
+		if !h.deleted[id] {
+			h.deleted[id] = true
+			h.deletedCnt++
+		}
 		delete(h.pkMap, string(pk))
+		if h.deletedCnt > max(64, len(h.levels)/4) {
+			h.compactDeletedLocked()
+		}
 	}
 	h.mu.Unlock()
 }

@@ -89,13 +89,19 @@ func (tx *Txn) Commit() error {
 		return fmt.Errorf("transaction is not active")
 	}
 	tx.isActive = false
+	if tx.explicit && tx.engine != nil {
+		tx.engine.unregisterExplicitRead(tx.ID)
+	}
+	if !tx.isReadOnly && (tx.hasSingle || len(tx.pendingRows) > 0 || len(tx.pendingIdx) > 0) && tx.engine.IsReadOnlyReplica() {
+		return ErrReadOnlyReplica
+	}
 
 	// Fast-Path: Single-row autocommit non-indexed write bypasses map iteration, stripe slice, and NewBatch.
 	if !tx.explicit && tx.hasSingle && len(tx.pendingRows) == 0 && len(tx.pendingIdx) == 0 {
 		r := tx.singleRow
 		s := StripeForKey(r.TableID, r.PKBytes)
 		tx.engine.lockStripe(s)
-		tx.engine.stripeSeq[s].Add(1)
+		tx.engine.stripes[s].seq.Add(1)
 		tx.engine.markColSnapDirty(r.TableID)
 		var singleGuard *pkTableGuard
 		if !r.IsDelete {
@@ -118,7 +124,7 @@ func (tx *Txn) Commit() error {
 			err = tx.engine.commitSingleKey(k, r.Payload)
 		}
 		if err == nil {
-			epoch := tx.engine.tableEpoch[r.TableID&4095].Load()
+			epoch := tx.engine.getTableEpoch(r.TableID)
 			tx.engine.rowCache.Put(r.TableID, r.PKBytes, commitTS, epoch, val, r.IsDelete, false)
 			if singleGuard != nil && !r.IsDelete {
 				singleGuard.observeKey(r.PKBytes)
@@ -126,7 +132,7 @@ func (tx *Txn) Commit() error {
 			tx.engine.noteTableWrite(r.TableID, commitTS)
 			tx.engine.recordCDC(r.TableID, r.PKBytes, val, r.IsDelete, commitTS)
 		}
-		tx.engine.stripeSeq[s].Add(1)
+		tx.engine.stripes[s].seq.Add(1)
 		tx.engine.unlockStripe(s)
 		tx.hasSingle = false
 		return err
@@ -142,11 +148,11 @@ func (tx *Txn) Commit() error {
 	stripes := tx.collectStripesLocked()
 	for _, s := range stripes {
 		tx.engine.lockStripe(s)
-		tx.engine.stripeSeq[s].Add(1)
+		tx.engine.stripes[s].seq.Add(1)
 	}
 	defer func() {
 		for i := len(stripes) - 1; i >= 0; i-- {
-			tx.engine.stripeSeq[stripes[i]].Add(1)
+			tx.engine.stripes[stripes[i]].seq.Add(1)
 			tx.engine.unlockStripe(stripes[i])
 		}
 	}()
@@ -217,7 +223,7 @@ func (tx *Txn) Commit() error {
 	}
 
 	for _, r := range tx.pendingRows {
-		epoch := tx.engine.tableEpoch[r.TableID&4095].Load()
+		epoch := tx.engine.getTableEpoch(r.TableID)
 		tx.engine.rowCache.Put(r.TableID, r.PKBytes, commitTS, epoch, r.Payload, r.IsDelete, false)
 		if !r.IsDelete {
 			if g := guards[r.TableID&7]; g != nil && g.tableID == r.TableID {
@@ -227,8 +233,8 @@ func (tx *Txn) Commit() error {
 			}
 		}
 		tx.engine.noteTableWrite(r.TableID, commitTS)
-		tx.engine.recordCDC(r.TableID, r.PKBytes, r.Payload, r.IsDelete, commitTS)
 	}
+	tx.engine.recordCDCTxnBatch(tx.pendingRows, tx.pendingIdx, commitTS)
 	return nil
 }
 

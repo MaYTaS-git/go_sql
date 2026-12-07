@@ -154,8 +154,10 @@ func (p *Parser) Parse() (Statement, error) {
 			return p.parseShow()
 		case "EXPLAIN":
 			return p.parseExplain()
-		case "DISCARD", "DEALLOCATE":
+		case "DISCARD":
 			return p.parseNoOp()
+		case "DEALLOCATE":
+			return p.parseDeallocate()
 		case "COPY":
 			return p.parseCopy()
 		}

@@ -1,13 +1,12 @@
 package executor
 
 import (
-	"unsafe"
-
 	"gosql/internal/catalog"
 	"gosql/internal/sql/parser"
 )
 
 type fastJoinState struct {
+	grace       *graceHashState
 	flat        *flatIntHash
 	flatNext    int32
 	buildInt    map[int64][]uint64
@@ -54,21 +53,37 @@ func (h *HashJoinExecutor) tryInitFastJoin(leftSchema, rightSchema []catalog.Col
 		isLeftJoin: h.joinType == "LEFT",
 	}
 
+	budget := QuerySpillBudget()
 	if st.isLeftJoin {
-		rChunks, _, err := collectOwnedChunks(h.right)
+		rChunks, _, over, err := collectOwnedChunksBudget(h.right, budget)
 		if err != nil {
+			return true, err
+		}
+		if over {
+			gst, err := h.initGraceSpill(isInt, false, rChunks, h.right, len(rightSchema), rCol, nil, h.left, len(leftSchema), lCol)
+			h.fast = gst
 			return true, err
 		}
 		st.buildChunks, st.probeKeyCol, st.streamLeft = rChunks, lCol, true
 		buildHashFromChunks(st, rChunks, rCol)
 	} else {
-		lChunks, lRows, err := collectOwnedChunks(h.left)
+		lChunks, lRows, lOver, err := collectOwnedChunksBudget(h.left, budget)
 		if err != nil {
 			return true, err
 		}
-		rChunks, rRows, err := collectOwnedChunks(h.right)
+		if lOver {
+			gst, err := h.initGraceSpill(isInt, true, lChunks, h.left, len(leftSchema), lCol, nil, h.right, len(rightSchema), rCol)
+			h.fast = gst
+			return true, err
+		}
+		rChunks, rRows, rOver, err := collectOwnedChunksBudget(h.right, budget)
 		if err != nil {
 			freeOwnedChunks(lChunks)
+			return true, err
+		}
+		if rOver {
+			gst, err := h.initGraceSpill(isInt, false, rChunks, h.right, len(rightSchema), rCol, lChunks, h.left, len(leftSchema), lCol)
+			h.fast = gst
 			return true, err
 		}
 		if lRows <= rRows {
@@ -155,34 +170,11 @@ func collectOwnedChunks(exec Executor) ([]*BatchChunk, int, error) {
 	return out, total, nil
 }
 
-func appendArenaStr(cv *ColumnVector, s string) string {
-	if len(s) == 0 {
-		return ""
-	}
-	if cap(cv.StrArena) == 0 {
-		cv.StrArena = make([]byte, 0, DefaultBatchSize*24)
-	}
-	start := len(cv.StrArena)
-	cv.StrArena = append(cv.StrArena, s...)
-	return unsafe.String(&cv.StrArena[start], len(s))
-}
-
-func materializeColStrings(cv *ColumnVector, n int) {
-	for i := 0; i < n; i++ {
-		if !cv.Nulls[i] && len(cv.Strings[i]) > 0 {
-			cv.Strings[i] = appendArenaStr(cv, cv.Strings[i])
-		}
-	}
-}
-
-func freeOwnedChunks(chunks []*BatchChunk) {
-	for _, ch := range chunks {
-		FreeChunk(ch)
-	}
-}
-
 func (h *HashJoinExecutor) nextFastJoin() (*BatchChunk, error) {
 	st := h.fast
+	if st.grace != nil {
+		return st.grace.nextChunk(h)
+	}
 	if st.flat != nil {
 		return h.nextFlatIntJoin()
 	}
@@ -288,7 +280,7 @@ func copyRowColsToOut(dst *BatchChunk, dstRow int, src *BatchChunk, srcRow, colO
 		case catalog.TypeFloat32, catalog.TypeFloat64:
 			d.Float64s[dstRow] = s.Float64s[srcRow]
 		case catalog.TypeString, catalog.TypeJSON, catalog.TypeUUID, catalog.TypeNumeric:
-			d.Strings[dstRow] = appendArenaStr(d, s.Strings[srcRow])
+			copyArenaStringCell(d, dstRow, s.Strings[srcRow])
 		default:
 			copyCellSlow(d, dstRow, s, srcRow)
 		}

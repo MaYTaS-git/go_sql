@@ -1,14 +1,12 @@
 package executor
 
 import (
-	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"gosql/internal/catalog"
 	"gosql/internal/storage"
 )
-
-const maxCachedTableRowsTotal = 2500000
 
 type cachedColVec struct {
 	Nulls    []bool
@@ -31,24 +29,27 @@ type colCacheKey struct {
 }
 
 type cachedTableSnapshot struct {
-	engineID  uint64
-	tableID   uint32
-	commitSeq uint64
-	maxTS     uint64
-	numCols   int
-	colValid  []bool
-	sealed    []cachedChunk
-	tail      *cachedChunk
-	published []cachedChunk
-	totalRows int
+	engineID    uint64
+	tableID     uint32
+	commitSeq   uint64
+	maxTS       uint64
+	numCols     int
+	colValid    []bool
+	sealed      []cachedChunk
+	tail        *cachedChunk
+	published   []cachedChunk
+	totalRows   int
+	approxBytes int64
+	lastAccess  atomic.Int64
 }
 
 // ColumnCache maintains MVCC-validated columnar snapshots of committed tables for zero-decode analytics.
 type ColumnCache struct {
-	mu        sync.RWMutex
-	tables    map[colCacheKey]*cachedTableSnapshot
-	order     []colCacheKey
-	totalRows int
+	shards     [numColCacheShards]colCacheShard
+	totalBytes atomic.Int64
+	maxBytes   atomic.Int64
+	tick       atomic.Int64
+	evicting   atomic.Bool
 }
 
 // GlobalColumnCache is the engine-wide columnar analytical snapshot cache.
@@ -56,9 +57,12 @@ var GlobalColumnCache = NewColumnCache()
 
 // NewColumnCache initializes an empty bounded snapshot column cache.
 func NewColumnCache() *ColumnCache {
-	return &ColumnCache{
-		tables: make(map[colCacheKey]*cachedTableSnapshot),
+	c := &ColumnCache{}
+	c.maxBytes.Store(defaultColCacheMaxBytes)
+	for i := range c.shards {
+		c.shards[i].tables = make(map[colCacheKey]*cachedTableSnapshot)
 	}
+	return c
 }
 
 // GetChunks returns immutable columnar chunks if all requested columns are cached at commitSeq & readTS >= maxTS.
@@ -67,28 +71,33 @@ func (c *ColumnCache) GetChunks(engineID uint64, tableID uint32, commitSeq, maxT
 		return nil, false
 	}
 	key := colCacheKey{engineID: engineID, tableID: tableID}
-	c.mu.RLock()
-	snap, ok := c.tables[key]
+	sh := c.shardFor(key)
+	sh.mu.RLock()
+	snap, ok := sh.tables[key]
 	if !ok || snap.commitSeq != commitSeq || !colsCovered(snap.colValid, needed) {
-		c.mu.RUnlock()
+		sh.mu.RUnlock()
 		return nil, false
 	}
 	chunks := snap.published
-	c.mu.RUnlock()
+	c.touchSnapshot(snap)
+	sh.mu.RUnlock()
 	if chunks != nil {
 		return chunks, true
 	}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	snap, ok = c.tables[key]
+	sh.mu.Lock()
+	snap, ok = sh.tables[key]
 	if !ok || snap.commitSeq != commitSeq || !colsCovered(snap.colValid, needed) {
+		sh.mu.Unlock()
 		return nil, false
 	}
 	if snap.published == nil {
 		snap.published = buildPublishedChunks(snap)
 	}
-	return snap.published, len(snap.published) > 0
+	chunks = snap.published
+	c.touchSnapshot(snap)
+	sh.mu.Unlock()
+	return chunks, len(chunks) > 0
 }
 
 // GetChunksOrLoad returns RAM-cached chunks or transparently restores persisted columnar blocks from disk.
@@ -131,22 +140,28 @@ func buildPublishedChunks(snap *cachedTableSnapshot) []cachedChunk {
 
 // PutSnapshot stores decoded table chunks when the table version stayed unchanged during scanning.
 func (c *ColumnCache) PutSnapshot(engineID uint64, tableID uint32, commitSeq, maxTS uint64, numCols int, cachedCols []bool, chunks []cachedChunk, rows int) {
-	if c == nil || rows <= 0 || rows > maxCachedTableRowsTotal || len(chunks) == 0 {
+	if c == nil || rows <= 0 || len(chunks) == 0 {
+		return
+	}
+	inBytes := chunksMemBytes(chunks)
+	if inBytes > c.maxBytes.Load() {
 		return
 	}
 	key := colCacheKey{engineID: engineID, tableID: tableID}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	sh := c.shardFor(key)
+	sh.mu.Lock()
 
-	if old, ok := c.tables[key]; ok {
+	if old, ok := sh.tables[key]; ok {
 		if old.commitSeq == commitSeq && old.tail == nil {
 			if len(old.sealed) == len(chunks) {
 				merged := false
+				var addBytes int64
 				for ci := 0; ci < numCols && (cachedCols == nil || ci < len(cachedCols)); ci++ {
 					want := cachedCols == nil || cachedCols[ci]
 					if want && !old.colValid[ci] {
 						for k := range old.sealed {
 							old.sealed[k].Cols[ci] = chunks[k].Cols[ci]
+							addBytes += chunkMemBytes(cachedChunk{Cols: []cachedColVec{chunks[k].Cols[ci]}}) - 64
 						}
 						old.colValid[ci] = true
 						merged = true
@@ -154,7 +169,12 @@ func (c *ColumnCache) PutSnapshot(engineID uint64, tableID uint32, commitSeq, ma
 				}
 				if merged {
 					old.published = old.sealed
+					old.approxBytes += addBytes
+					c.totalBytes.Add(addBytes)
+					c.touchSnapshot(old)
 				}
+				sh.mu.Unlock()
+				c.evictLRUOverBudget(key)
 				return
 			}
 			oldCnt, newCnt := countTrue(old.colValid), countTrue(cachedCols)
@@ -162,14 +182,14 @@ func (c *ColumnCache) PutSnapshot(engineID uint64, tableID uint32, commitSeq, ma
 				newCnt = numCols
 			}
 			if oldCnt >= newCnt {
+				c.touchSnapshot(old)
+				sh.mu.Unlock()
 				return
 			}
 		}
-		c.totalRows -= old.totalRows
-		delete(c.tables, key)
+		c.totalBytes.Add(-old.approxBytes)
+		delete(sh.tables, key)
 	}
-
-	c.evictUntilFitLocked(rows)
 
 	valid := make([]bool, numCols)
 	if cachedCols == nil {
@@ -180,30 +200,23 @@ func (c *ColumnCache) PutSnapshot(engineID uint64, tableID uint32, commitSeq, ma
 		copy(valid, cachedCols)
 	}
 
-	c.tables[key] = &cachedTableSnapshot{
-		engineID:  engineID,
-		tableID:   tableID,
-		commitSeq: commitSeq,
-		maxTS:     maxTS,
-		numCols:   numCols,
-		colValid:  valid,
-		sealed:    chunks,
-		published: chunks,
-		totalRows: rows,
+	snap := &cachedTableSnapshot{
+		engineID:    engineID,
+		tableID:     tableID,
+		commitSeq:   commitSeq,
+		maxTS:       maxTS,
+		numCols:     numCols,
+		colValid:    valid,
+		sealed:      chunks,
+		published:   chunks,
+		totalRows:   rows,
+		approxBytes: inBytes,
 	}
-	c.order = append(c.order, key)
-	c.totalRows += rows
-}
-
-func (c *ColumnCache) evictUntilFitLocked(incomingRows int) {
-	for c.totalRows+incomingRows > maxCachedTableRowsTotal && len(c.order) > 0 {
-		evictKey := c.order[0]
-		c.order = c.order[1:]
-		if old, ok := c.tables[evictKey]; ok {
-			c.totalRows -= old.totalRows
-			delete(c.tables, evictKey)
-		}
-	}
+	snap.lastAccess.Store(c.tick.Add(1))
+	sh.tables[key] = snap
+	c.totalBytes.Add(inBytes)
+	sh.mu.Unlock()
+	c.evictLRUOverBudget(key)
 }
 
 func cloneChunkForCache(chunk *BatchChunk, needed []bool) cachedChunk {

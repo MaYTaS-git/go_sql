@@ -12,9 +12,13 @@ var ErrSerializationConflict = errors.New("could not serialize access due to con
 // ErrDuplicateKey indicates a primary key or unique constraint violation (SQLSTATE 23505).
 var ErrDuplicateKey = errors.New("duplicate key value violates unique constraint")
 
-// Clock generates strictly monotonic MVCC timestamps.
+// ErrReadOnlyReplica indicates a write was attempted on a read-only replica node (SQLSTATE 25006).
+var ErrReadOnlyReplica = errors.New("cannot execute write transaction on a read-only replica")
+
+// Clock generates strictly monotonic MVCC or Hybrid Logical Clock (HLC) timestamps.
 type Clock struct {
-	lastTS atomic.Uint64
+	lastTS  atomic.Uint64
+	hlcMode atomic.Bool
 }
 
 // NewClock creates a new clock initialized with current epoch nanoseconds.
@@ -25,9 +29,12 @@ func NewClock() *Clock {
 	return c
 }
 
-// Now returns the next strictly monotonic timestamp via a single atomic increment.
+// Now returns the next strictly monotonic timestamp via a single atomic increment or HLC pack.
 func (c *Clock) Now() uint64 {
-	return c.lastTS.Add(1)
+	if !c.hlcMode.Load() {
+		return c.lastTS.Add(1)
+	}
+	return c.hlcNow()
 }
 
 // Last returns the latest timestamp observed via an atomic load without contending on the cache line.

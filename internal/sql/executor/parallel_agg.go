@@ -100,14 +100,8 @@ func (p *ParallelScalarAggExecutor) aggFromCachedChunks(meta *AggregateExecutor,
 			var chunk *BatchChunk
 			var rowBuf []any
 			if p.filter != nil || !directOK {
-				chunk = &BatchChunk{
-					Capacity:  DefaultBatchSize,
-					Columns:   make([]ColumnVector, len(p.table.Columns)),
-					SelVector: make([]uint16, DefaultBatchSize),
-				}
-				for i, col := range p.table.Columns {
-					chunk.Columns[i].Type = col.Type
-				}
+				chunk = allocBorrowChunk(p.table.Columns)
+				defer freeBorrowChunk(chunk)
 				if !directOK {
 					rowBuf = make([]any, len(p.table.Columns))
 				}

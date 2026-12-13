@@ -45,6 +45,7 @@ func (c *Catalog) TruncateTableMeta(dbName, tableName string) error {
 	cp.AutoIncr = 0
 	cp.autoSeq.Store(0)
 	db.Tables[lower] = cp
+	c.publishSnapshotLocked()
 	c.epoch.Add(1)
 	return nil
 }
@@ -67,6 +68,7 @@ func (c *Catalog) AlterTableAddColumn(dbName, tableName string, col Column) erro
 		return err
 	}
 	db.Tables[lower] = cp
+	c.publishSnapshotLocked()
 	c.epoch.Add(1)
 	return nil
 }
@@ -89,6 +91,7 @@ func (c *Catalog) AlterTableDropColumn(dbName, tableName, colName string) error 
 		return err
 	}
 	db.Tables[lower] = cp
+	c.publishSnapshotLocked()
 	c.epoch.Add(1)
 	return nil
 }
@@ -107,6 +110,7 @@ func (c *Catalog) DropIndex(dbName, indexName string) (tableID, indexID uint32, 
 				cp := cloneTableMeta(tbl)
 				cp.Indexes = slices.Delete(cp.Indexes, i, i+1)
 				db.Tables[tName] = cp
+				c.publishSnapshotLocked()
 				c.epoch.Add(1)
 				return tbl.ID, idx.ID, idx.Method, true
 			}
@@ -127,6 +131,25 @@ func (c *Catalog) HNSWTableMap(dbName string) map[uint32]*Table {
 	}
 	if dbName == "" {
 		dbName = "postgres"
+	}
+	if snap := c.snap.Load(); snap != nil {
+		db, ok := snap.dbs[toLowerASCIIFast(dbName)]
+		if !ok {
+			return nil
+		}
+		var res map[uint32]*Table
+		for _, tbl := range db.tables {
+			for _, idx := range tbl.Indexes {
+				if idx.Method == "hnsw" {
+					if res == nil {
+						res = make(map[uint32]*Table)
+					}
+					res[tbl.ID] = tbl
+					break
+				}
+			}
+		}
+		return res
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -167,6 +190,7 @@ func (c *Catalog) RemoveIndexByID(dbName, tableName string, idxID uint32) {
 			cp := cloneTableMeta(tbl)
 			cp.Indexes = slices.Delete(cp.Indexes, i, i+1)
 			db.Tables[lower] = cp
+			c.publishSnapshotLocked()
 			c.epoch.Add(1)
 			return
 		}

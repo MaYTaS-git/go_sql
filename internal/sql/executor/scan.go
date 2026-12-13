@@ -2,7 +2,6 @@ package executor
 
 import (
 	"bytes"
-	"sort"
 
 	"github.com/cockroachdb/pebble"
 	"gosql/internal/catalog"
@@ -15,6 +14,9 @@ type ScanExecutor struct {
 	txn         *storage.Txn
 	engine      *storage.Engine
 	iter        *pebble.Iterator
+	ranges      []IndexKeyRange
+	rangePos    int
+	reverse     bool
 	schema      []catalog.Column
 	slotToOut   []int
 	slotNeeded  []bool
@@ -22,6 +24,10 @@ type ScanExecutor struct {
 	chunk       *BatchChunk
 	exhausted   bool
 	lastPK      []byte
+	revPK       []byte
+	revVal      []byte
+	revHasVis   bool
+	revTomb     bool
 	pending     map[string]storage.PendingRow
 	pendingIns  []storage.PendingRow
 	pendingPos  int
@@ -60,20 +66,15 @@ func (s *ScanExecutor) SetNeededCols(needed []bool) {
 }
 
 func (s *ScanExecutor) Init() error {
-	prefix := storage.EncodeTablePrefix(s.table.ID)
-	upper := storage.EncodeTableUpperBound(s.table.ID)
-
-	iter, err := s.engine.NewIter(&pebble.IterOptions{
-		LowerBound: prefix,
-		UpperBound: upper,
-	})
-	if err != nil {
-		return err
+	if s.iter != nil {
+		_ = s.iter.Close()
+		s.iter = nil
 	}
-	s.iter = iter
-	s.iter.First()
 	s.exhausted = false
 	s.lastPK = s.lastPK[:0]
+	s.revPK = s.revPK[:0]
+	s.revVal = s.revVal[:0]
+	s.revHasVis, s.revTomb = false, false
 	s.pending = nil
 	s.pendingIns = nil
 	s.pendingPos = 0
@@ -84,6 +85,31 @@ func (s *ScanExecutor) Init() error {
 		if len(s.pending) > 0 {
 			s.seenPending = make(map[string]struct{}, len(s.pending))
 		}
+	}
+
+	if len(s.ranges) > 0 {
+		if s.reverse {
+			s.rangePos = len(s.ranges) - 1
+		} else {
+			s.rangePos = 0
+		}
+		return s.openNextRange()
+	}
+
+	prefix := storage.EncodeTablePrefix(s.table.ID)
+	upper := storage.EncodeTableUpperBound(s.table.ID)
+	iter, err := s.engine.NewIter(&pebble.IterOptions{
+		LowerBound: prefix,
+		UpperBound: upper,
+	})
+	if err != nil {
+		return err
+	}
+	s.iter = iter
+	if s.reverse {
+		s.iter.Last()
+	} else {
+		s.iter.First()
 	}
 	return nil
 }
@@ -103,7 +129,30 @@ func (s *ScanExecutor) Next() (*BatchChunk, error) {
 	}
 
 	readTS := s.txn.ReadTS
-	for s.iter != nil && s.iter.Valid() && s.chunk.Length < s.chunk.Capacity {
+	if s.reverse {
+		if err := s.nextReverse(readTS); err != nil {
+			return nil, err
+		}
+		if s.chunk.Length == 0 {
+			s.exhausted = true
+			return nil, nil
+		}
+		return s.chunk, nil
+	}
+
+	for s.chunk.Length < s.chunk.Capacity {
+		if s.iter == nil || !s.iter.Valid() {
+			if len(s.ranges) > 0 && s.rangePos+1 < len(s.ranges) {
+				s.rangePos++
+				if err := s.openNextRange(); err != nil {
+					return nil, err
+				}
+				if s.iter != nil && s.iter.Valid() {
+					continue
+				}
+			}
+			break
+		}
 		key := s.iter.Key()
 		if len(key) < 14 {
 			s.iter.Next()
@@ -143,19 +192,12 @@ func (s *ScanExecutor) Next() (*BatchChunk, error) {
 	}
 
 	// Emit uncommitted inserts from active transaction not yet present in Pebble
-	if (s.iter == nil || !s.iter.Valid()) && s.pending != nil && s.pendingIns == nil {
-		for pkStr, r := range s.pending {
-			if _, seen := s.seenPending[pkStr]; !seen && !r.IsDelete {
-				s.pendingIns = append(s.pendingIns, r)
-			}
+	if s.iter == nil || !s.iter.Valid() {
+		s.collectPendingInserts()
+		for s.pendingPos < len(s.pendingIns) && s.chunk.Length < s.chunk.Capacity {
+			decodePayloadMasked(s.pendingIns[s.pendingPos].Payload, s.slotToOut, s.slotNeeded, s.decodeNone, s.chunk)
+			s.pendingPos++
 		}
-		sort.Slice(s.pendingIns, func(i, j int) bool {
-			return bytes.Compare(s.pendingIns[i].PKBytes, s.pendingIns[j].PKBytes) < 0
-		})
-	}
-	for s.pendingPos < len(s.pendingIns) && s.chunk.Length < s.chunk.Capacity {
-		decodePayloadMasked(s.pendingIns[s.pendingPos].Payload, s.slotToOut, s.slotNeeded, s.decodeNone, s.chunk)
-		s.pendingPos++
 	}
 
 	if s.chunk.Length == 0 {

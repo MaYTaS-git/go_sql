@@ -63,7 +63,7 @@ func commitTxnWithSync(tx *storage.Txn, engine *storage.Engine, cat *catalog.Cat
 	}
 	var hnswTbls map[uint32]*catalog.Table
 	var ops []storage.PendingRow
-	if engine != nil && cat.MayHaveHNSW() {
+	if engine != nil && tx.HasPendingWrites() && cat.MayHaveHNSW() {
 		hnswTbls = cat.HNSWTableMap(db)
 		if len(hnswTbls) > 0 {
 			ops = tx.SnapshotPendingRows(func(tid uint32) bool {

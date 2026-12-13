@@ -90,23 +90,16 @@ func (p *Planner) buildSelectPlan(stmt *parser.SelectStmt, dbName string, txn *s
 		if tbl, tblErr := p.catalog.GetTable(dbName, stmt.From); tblErr == nil {
 			baseTable = tbl
 			if whereExpr != nil {
-				if pkBytes := ExtractSinglePKBytes(tbl, whereExpr); pkBytes != nil {
-					current = executor.NewPointGetExecutor(tbl, txn, pkBytes)
-					usedFastPointOrIndex = true
-				} else if spec := ExtractBestIndexPlan(tbl, whereExpr, hasLimit, GlobalStats); spec != nil {
-					ix := executor.NewIndexRangeScanExecutor(tbl, spec.Index, txn, p.engine, spec.Ranges)
-					if needed, allCols := computeNeededCols(tbl, stmt); !allCols {
-						ix.SetNeededCols(needed)
-					}
-					current = ix
-					usedFastPointOrIndex = spec.FullyCovered
-				}
+				current, usedFastPointOrIndex = p.chooseBaseTableAccess(tbl, stmt, whereExpr, hasLimit, txn)
 			}
 			if current == nil && !hasAgg {
 				if vecExec, ok := p.tryBuildVectorIndexPlan(tbl, stmt, whereExpr, dbName, txn); ok {
 					return applyUnionIfAny(p, vecExec, stmt, dbName, txn)
 				}
-				if topExec, ok := tryBuildParallelTopKSort(tbl, stmt, whereExpr, txn, p.engine); ok {
+				if whereExpr == nil && !stmt.Distinct && txn != nil && !txn.HasPendingWrites() && isSinglePKOrderBy(tbl, stmt.FromAlias, stmt.OrderBy) {
+					current = wrapAliasIfSet(executor.NewScanExecutor(tbl, txn, p.engine), stmt.FromAlias)
+					usedFastPointOrIndex = true
+				} else if topExec, ok := tryBuildParallelTopKSort(tbl, stmt, whereExpr, txn, p.engine); ok {
 					return applyUnionIfAny(p, applyLimitOffset(topExec, stmt), stmt, dbName, txn)
 				}
 			}
@@ -164,7 +157,7 @@ func (p *Planner) buildSelectPlan(stmt *parser.SelectStmt, dbName string, txn *s
 			current = executor.NewTypedHashJoinExecutorWithOn(current, rightExec, jType, leftKey, rightKey, residual)
 		}
 	}
-	if scanExec, ok := current.(*executor.ScanExecutor); ok && baseTable != nil {
+	if scanExec, ok := unwrapAliased(current).(*executor.ScanExecutor); ok && baseTable != nil {
 		pushProjectionDown(scanExec, baseTable, stmt)
 	}
 
@@ -202,7 +195,13 @@ func (p *Planner) buildSelectPlan(stmt *parser.SelectStmt, dbName string, txn *s
 	}
 
 	if len(stmt.OrderBy) > 0 {
-		if limitVal >= 0 && offsetVal >= 0 {
+		if elide, rev := canElideOrderBy(current, baseTable, stmt.FromAlias, stmt, hasAgg, txn); elide {
+			if rev {
+				if sc, ok := unwrapAliased(current).(*executor.ScanExecutor); ok {
+					sc.SetReverse(true)
+				}
+			}
+		} else if limitVal >= 0 && offsetVal >= 0 {
 			current = executor.NewTopKSortExecutor(current, stmt.OrderBy, int(limitVal+offsetVal))
 		} else {
 			current = executor.NewSortExecutor(current, stmt.OrderBy)

@@ -2,6 +2,7 @@ package executor
 
 import (
 	"math"
+	"slices"
 	"strings"
 
 	"gosql/internal/catalog"
@@ -68,7 +69,7 @@ func evalConstVec(expr parser.Expression) ([]float64, bool) {
 }
 
 func (s *SortExecutor) initVectorTopK(schema []catalog.Column) (bool, error) {
-	if s.topK <= 0 || len(s.orderBy) != 1 || s.orderBy[0].Desc {
+	if s.topK <= 0 || len(s.orderBy) != 1 {
 		return false, nil
 	}
 	colRef, metric, qVec, ok := ExtractVectorOrderExpr(s.orderBy[0].Expr)
@@ -80,29 +81,54 @@ func (s *SortExecutor) initVectorTopK(schema []catalog.Column) (bool, error) {
 		return false, nil
 	}
 
+	desc := s.orderBy[0].Desc
 	sqrtNormQ := math.Sqrt(InnerProduct(qVec, qVec))
-	items := make([]sortItem, 0, min(s.topK, 1024))
-	better := func(a, b sortItem) bool { return typedBetter(a, b, catalog.TypeFloat64, false) }
+	items := make([]topKFloatItem, 0, min(s.topK, 1024))
+	var owned []*BatchChunk
 	var seq uint64
+	full, hasThresh := false, false
+	var thresh float64
+
+	better := func(a, b topKFloatItem) bool {
+		if a.null != b.null {
+			if desc {
+				return !a.null
+			}
+			return a.null
+		}
+		if !a.null && a.key != b.key {
+			if desc {
+				return a.key > b.key
+			}
+			return a.key < b.key
+		}
+		return a.seq < b.seq
+	}
 
 	for {
 		chunk, err := s.child.Next()
 		if err != nil {
+			freeOwnedChunks(owned)
 			return true, err
 		}
 		if chunk == nil {
 			break
 		}
 		cv := &chunk.Columns[colIdx]
-		for i := 0; i < chunk.Length; i++ {
+		nulls := cv.Nulls
+		vecs := cv.Vectors
+		hasSel := chunk.HasSel
+		selVec := chunk.SelVector
+		n := chunk.Length
+		for i := 0; i < n; i++ {
 			actual := i
-			if chunk.HasSel {
-				actual = int(chunk.SelVector[i])
+			if hasSel {
+				actual = int(selVec[i])
 			}
 			var dist float64
-			isNull := cv.Nulls[actual] || actual >= len(cv.Vectors) || len(cv.Vectors[actual]) == 0
+			isNull := nulls[actual] || actual >= len(vecs) || len(vecs[actual]) == 0
 			if !isNull {
-				v := cv.Vectors[actual]
+				v := vecs[actual]
 				switch metric {
 				case MetricCosine:
 					dist = CosineDistancePreNorm(v, qVec, sqrtNormQ)
@@ -111,46 +137,65 @@ func (s *SortExecutor) initVectorTopK(schema []catalog.Column) (bool, error) {
 				case MetricIP:
 					dist = -InnerProduct(v, qVec)
 				}
-			}
-			cand := sortItem{keyF: dist, isNull: isNull, seq: seq}
-			seq++
-			if len(items) == s.topK && !better(cand, items[0]) {
+				if hasThresh {
+					if desc {
+						if dist <= thresh {
+							seq++
+							continue
+						}
+					} else if dist >= thresh {
+						seq++
+						continue
+					}
+				}
+			} else if full && desc {
+				seq++
 				continue
 			}
-			row := make([]any, len(schema))
-			chunk.GetRow(i, row)
-			CloneRowStrings(row)
-			cand.row = row
+			cand := topKFloatItem{key: dist, seq: seq, null: isNull}
+			seq++
+			if full && !better(cand, items[0]) {
+				continue
+			}
 			if len(items) < s.topK {
+				var slot uint32
+				owned, slot = appendChunkRowSlot(owned, schema, chunk, i, actual)
+				cand.slot = slot
 				items = append(items, cand)
-				siftUpHeap(items, len(items)-1, better)
+				for c := len(items) - 1; c > 0; {
+					p := (c - 1) >> 1
+					if !better(items[p], items[c]) {
+						break
+					}
+					items[p], items[c] = items[c], items[p]
+					c = p
+				}
+				full = len(items) == s.topK
 			} else {
+				slot := items[0].slot
+				copyChunkRowToSlot(owned[slot>>16], int(slot&0xFFFF), chunk, i, actual)
+				cand.slot = slot
 				items[0] = cand
-				siftDownHeap(items, 0, better)
+				siftDownTopK(items, better)
+			}
+			hasThresh = full && !items[0].null
+			if hasThresh {
+				thresh = items[0].key
 			}
 		}
 	}
 
-	sortDist := func(i, j sortItem) int {
-		if c := cmpTypedSortItem(i, j, catalog.TypeFloat64, false); c != 0 {
-			return c
-		}
-		if i.seq < j.seq {
+	slices.SortFunc(items, func(a, b topKFloatItem) int {
+		if better(a, b) {
 			return -1
 		}
 		return 1
-	}
-	// Small K heap output sort.
-	for i := 0; i < len(items); i++ {
-		for j := i + 1; j < len(items); j++ {
-			if sortDist(items[j], items[i]) < 0 {
-				items[i], items[j] = items[j], items[i]
-			}
-		}
-	}
-	s.allRows = make([][]any, len(items))
+	})
+	refs := make([]uint32, len(items))
 	for i := range items {
-		s.allRows[i] = items[i].row
+		refs[i] = items[i].slot
 	}
+	s.ownedChunks = owned
+	s.sortedRefs = refs
 	return true, nil
 }

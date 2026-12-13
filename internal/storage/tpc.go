@@ -17,18 +17,8 @@ func (tx *Txn) ExportPreparedMutations() ([]PendingRow, []PendingIndexOp, error)
 	if tx.hasSingle {
 		tx.promoteSingleLocked()
 	}
-	if tx.explicit {
-		var pBuf [64]byte
-		for _, r := range tx.pendingRows {
-			prefix := EncodeRowPrefixInto(pBuf[:0], r.TableID, r.PKBytes)
-			latestTS, hasVer, err := tx.latestKeyTS(prefix)
-			if err != nil {
-				return nil, nil, err
-			}
-			if hasVer && latestTS > tx.ReadTS {
-				return nil, nil, ErrSerializationConflict
-			}
-		}
+	if err := tx.checkWriteConflictsLocked(); err != nil {
+		return nil, nil, err
 	}
 	rows := make([]PendingRow, 0, len(tx.pendingRows))
 	for _, r := range tx.pendingRows {
@@ -60,26 +50,44 @@ func (e *Engine) Prepare2PC(txnID string, clock *Clock, rows []PendingRow, idxs 
 	if e.IsReadOnlyReplica() {
 		return 0, ErrReadOnlyReplica
 	}
-	e.tpcMu.Lock()
-	if e.tpcLocks == nil {
-		e.tpcLocks = make(map[string]string, 64)
-	}
-	var lockedKeys []string
-	for _, r := range rows {
-		lk := tpcRowLockKey(r.TableID, r.PKBytes)
-		if holder, busy := e.tpcLocks[lk]; busy && holder != txnID {
-			for _, k := range lockedKeys {
-				delete(e.tpcLocks, k)
+	if len(rows) > 0 {
+		var shardStack [8]uint8
+		shards := shardStack[:0]
+		var lkStack [8]string
+		lockKeys := lkStack[:0]
+		for _, r := range rows {
+			shards = append(shards, uint8(StripeForKey(r.TableID, r.PKBytes)&63))
+			lockKeys = append(lockKeys, tpcRowLockKey(r.TableID, r.PKBytes))
+		}
+		slices.Sort(shards)
+		shards = slices.Compact(shards)
+		for _, si := range shards {
+			e.tpcShards[si].mu.Lock()
+			if e.tpcShards[si].m == nil {
+				e.tpcShards[si].m = make(map[string]string, 16)
 			}
-			e.tpcMu.Unlock()
+		}
+		conflict := false
+		for i, r := range rows {
+			si := StripeForKey(r.TableID, r.PKBytes) & 63
+			if holder, busy := e.tpcShards[si].m[lockKeys[i]]; busy && holder != txnID {
+				conflict = true
+				break
+			}
+		}
+		if !conflict {
+			for i, r := range rows {
+				si := StripeForKey(r.TableID, r.PKBytes) & 63
+				e.tpcShards[si].m[lockKeys[i]] = txnID
+			}
+		}
+		for i := len(shards) - 1; i >= 0; i-- {
+			e.tpcShards[shards[i]].mu.Unlock()
+		}
+		if conflict {
 			return 0, ErrSerializationConflict
 		}
-		lockedKeys = append(lockedKeys, lk)
 	}
-	for _, lk := range lockedKeys {
-		e.tpcLocks[lk] = txnID
-	}
-	e.tpcMu.Unlock()
 
 	prepHLC := clock.Now()
 	intentData := marshal2PCIntent(rows, idxs)
@@ -130,17 +138,21 @@ func (e *Engine) Commit2PCTables(txnID string, commitHLC uint64, clock *Clock) (
 		}
 	}()
 
-	batch := e.NewBatch()
+	batch := e.NewBatchWithSize(len(rows)*72 + len(idxs)*64 + 64)
 	if batch == nil {
 		return nil, fmt.Errorf("storage engine is closed")
 	}
 	defer batch.Close()
 
-	var keyBuf [72]byte
+	var keyBuf [96]byte
 	tables := make([]uint32, 0, len(rows))
+	var lastDirtyTID uint32
 	for _, r := range rows {
 		tables = append(tables, r.TableID)
-		e.markColSnapDirtyInBatch(r.TableID, batch)
+		if r.TableID != lastDirtyTID {
+			e.markColSnapDirtyInBatch(r.TableID, batch)
+			lastDirtyTID = r.TableID
+		}
 		k := EncodeTableRowKeyInto(keyBuf[:0], r.TableID, r.PKBytes, commitHLC)
 		if r.IsDelete {
 			_ = batch.Set(k, TombstoneValue, nil)
@@ -149,7 +161,7 @@ func (e *Engine) Commit2PCTables(txnID string, commitHLC uint64, clock *Clock) (
 		}
 	}
 	for _, idx := range idxs {
-		k := EncodeIndexKey(idx.TableID, idx.IndexID, idx.IndexedBytes, idx.PKBytes, commitHLC)
+		k := EncodeIndexKeyInto(keyBuf[:0], idx.TableID, idx.IndexID, idx.IndexedBytes, idx.PKBytes, commitHLC)
 		if idx.IsDelete {
 			_ = batch.Set(k, TombstoneValue, nil)
 		} else {
@@ -174,15 +186,7 @@ func (e *Engine) Commit2PCTables(txnID string, commitHLC uint64, clock *Clock) (
 		e.noteTableWrite(r.TableID, commitHLC)
 	}
 	if e.cdc != nil {
-		rowMap := make(map[string]PendingRow, len(rows))
-		for i, r := range rows {
-			rowMap[string(rune(i))] = r
-		}
-		idxMap := make(map[string]pendingIndexOp, len(idxs))
-		for i, idx := range idxs {
-			idxMap[string(rune(i))] = idx
-		}
-		e.recordCDCTxnBatch(rowMap, idxMap, commitHLC)
+		e.recordCDCSliceBatch(rows, idxs, commitHLC)
 	}
 	e.release2PCLocks(txnID, rows)
 	slices.Sort(tables)
@@ -206,19 +210,27 @@ func (e *Engine) Abort2PC(txnID string) error {
 }
 
 func (e *Engine) release2PCLocks(txnID string, rows []PendingRow) {
-	e.tpcMu.Lock()
-	for _, r := range rows {
-		lk := tpcRowLockKey(r.TableID, r.PKBytes)
-		if e.tpcLocks[lk] == txnID {
-			delete(e.tpcLocks, lk)
-		}
-	}
 	if len(rows) == 0 {
-		for k, h := range e.tpcLocks {
-			if h == txnID {
-				delete(e.tpcLocks, k)
+		for si := range e.tpcShards {
+			s := &e.tpcShards[si]
+			s.mu.Lock()
+			for k, h := range s.m {
+				if h == txnID {
+					delete(s.m, k)
+				}
 			}
+			s.mu.Unlock()
 		}
+		return
 	}
-	e.tpcMu.Unlock()
+	for _, r := range rows {
+		si := StripeForKey(r.TableID, r.PKBytes) & 63
+		lk := tpcRowLockKey(r.TableID, r.PKBytes)
+		s := &e.tpcShards[si]
+		s.mu.Lock()
+		if s.m[lk] == txnID {
+			delete(s.m, lk)
+		}
+		s.mu.Unlock()
+	}
 }

@@ -3,6 +3,7 @@ package cluster
 import (
 	"encoding/binary"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -74,9 +75,13 @@ func (c *Coordinator) routeInsert(db, rawSQL string, s *parser.InsertStmt, txn *
 	}
 
 	perShardIdx := make(map[string][]int, len(c.nodes))
+	vals := make([]any, len(tbl.Columns))
+	spec := make([]bool, len(tbl.Columns))
 	for rowIdx := 0; rowIdx < numRows; rowIdx++ {
-		vals := make([]any, len(tbl.Columns))
-		spec := make([]bool, len(tbl.Columns))
+		if rowIdx > 0 {
+			clear(vals)
+			clear(spec)
+		}
 		if isRaw {
 			rawRow := s.RawTuples[rowIdx]
 			if len(rawRow) != len(colPos) {
@@ -212,7 +217,12 @@ func (c *Coordinator) routeWhereSingleShard(tbl *catalog.Table, where parser.Exp
 func (c *Coordinator) exec2PC(db string, perShard map[string][]string, readHLC uint64) error {
 	c.TwoPCOps.Add(1)
 	seq := c.tpcSeq.Add(1)
-	txnID := fmt.Sprintf("2pc_%d_%d", readHLC, seq)
+	var idBuf [48]byte
+	idBytes := append(idBuf[:0], "2pc_"...)
+	idBytes = strconv.AppendUint(idBytes, readHLC, 10)
+	idBytes = append(idBytes, '_')
+	idBytes = strconv.AppendUint(idBytes, seq, 10)
+	txnID := string(idBytes)
 
 	type prepVote struct {
 		addr string
@@ -226,7 +236,11 @@ func (c *Coordinator) exec2PC(db string, perShard map[string][]string, readHLC u
 	for addr, stmts := range perShard {
 		go func(node string, list []string) {
 			defer wg.Done()
-			var pay []byte
+			need := 12 + len(txnID) + len(db)
+			for _, st := range list {
+				need += 4 + len(st)
+			}
+			pay := make([]byte, 0, need)
 			pay = appendLPString(pay, txnID)
 			pay = appendLPString(pay, db)
 			pay = binary.BigEndian.AppendUint32(pay, uint32(len(list)))
@@ -256,7 +270,7 @@ func (c *Coordinator) exec2PC(db string, perShard map[string][]string, readHLC u
 }
 
 func (c *Coordinator) sendPhase2All(perShard map[string][]string, txnID string, op uint8, hlc uint64) error {
-	var pay []byte
+	pay := make([]byte, 0, 4+len(txnID))
 	pay = appendLPString(pay, txnID)
 	errs := make([]error, 0, len(perShard))
 	var mu sync.Mutex

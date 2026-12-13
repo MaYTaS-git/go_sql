@@ -45,6 +45,7 @@ func (tx *Txn) RollbackTo(name string) error {
 	for i := len(tx.undoLog) - 1; i >= markPos; i-- {
 		u := tx.undoLog[i]
 		if u.isIndex {
+			tx.pendingIdxValDirty = true
 			if u.hadPrev {
 				tx.pendingIdx[u.key] = u.prevIndex
 			} else {
@@ -157,18 +158,8 @@ func (tx *Txn) Commit() error {
 		}
 	}()
 
-	if tx.explicit {
-		var pBuf [64]byte
-		for _, r := range tx.pendingRows {
-			prefix := EncodeRowPrefixInto(pBuf[:0], r.TableID, r.PKBytes)
-			latestTS, hasVer, err := tx.latestKeyTS(prefix)
-			if err != nil {
-				return err
-			}
-			if hasVer && latestTS > tx.ReadTS {
-				return ErrSerializationConflict
-			}
-		}
+	if err := tx.checkWriteConflictsLocked(); err != nil {
+		return err
 	}
 
 	var guards [8]*pkTableGuard
@@ -184,15 +175,41 @@ func (tx *Txn) Commit() error {
 	commitTS := tx.clock.Now()
 	tx.CommitTS = commitTS
 
-	batch := tx.engine.NewBatch()
+	batch := tx.engine.NewBatchWithSize(len(tx.pendingRows)*72 + len(tx.pendingIdx)*64 + 64)
 	if batch == nil {
 		return fmt.Errorf("storage engine is closed")
 	}
 	defer batch.Close()
 
-	var keyBuf [72]byte
+	var keyBuf [96]byte
+	var seenTids [8]uint32
+	nSeen := 0
+	var extraSeen map[uint32]struct{}
+	markSeen := func(tid uint32) bool {
+		for i := 0; i < nSeen; i++ {
+			if seenTids[i] == tid {
+				return false
+			}
+		}
+		if nSeen < len(seenTids) {
+			seenTids[nSeen] = tid
+			nSeen++
+			return true
+		}
+		if extraSeen == nil {
+			extraSeen = make(map[uint32]struct{}, 4)
+		}
+		if _, dup := extraSeen[tid]; dup {
+			return false
+		}
+		extraSeen[tid] = struct{}{}
+		return true
+	}
+
 	for _, r := range tx.pendingRows {
-		tx.engine.markColSnapDirtyInBatch(r.TableID, batch)
+		if markSeen(r.TableID) {
+			tx.engine.markColSnapDirtyInBatch(r.TableID, batch)
+		}
 		k := EncodeTableRowKeyInto(keyBuf[:0], r.TableID, r.PKBytes, commitTS)
 		if r.IsDelete {
 			if err := batch.Set(k, TombstoneValue, nil); err != nil {
@@ -206,7 +223,7 @@ func (tx *Txn) Commit() error {
 	}
 
 	for _, idx := range tx.pendingIdx {
-		k := EncodeIndexKey(idx.TableID, idx.IndexID, idx.IndexedBytes, idx.PKBytes, commitTS)
+		k := EncodeIndexKeyInto(keyBuf[:0], idx.TableID, idx.IndexID, idx.IndexedBytes, idx.PKBytes, commitTS)
 		if idx.IsDelete {
 			if err := batch.Set(k, TombstoneValue, nil); err != nil {
 				return err
@@ -232,7 +249,12 @@ func (tx *Txn) Commit() error {
 				g.observeKey(r.PKBytes)
 			}
 		}
-		tx.engine.noteTableWrite(r.TableID, commitTS)
+	}
+	for i := 0; i < nSeen; i++ {
+		tx.engine.noteTableWrite(seenTids[i], commitTS)
+	}
+	for tid := range extraSeen {
+		tx.engine.noteTableWrite(tid, commitTS)
 	}
 	tx.engine.recordCDCTxnBatch(tx.pendingRows, tx.pendingIdx, commitTS)
 	return nil

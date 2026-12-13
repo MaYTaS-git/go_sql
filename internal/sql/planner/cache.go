@@ -2,20 +2,27 @@ package planner
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"gosql/internal/sql/parser"
 )
 
 const numPlanShards = 32
 
-type planShard struct {
-	mu      sync.RWMutex
-	entries map[string]parser.Statement
-	ring    []string
-	nextIdx int
+type planSlot struct {
+	key  string
+	stmt parser.Statement
+	ref  atomic.Bool
 }
 
-// PlanCache caches parsed SQL AST statements across 32 lock-striped RWMutex shards.
+type planShard struct {
+	mu      sync.RWMutex
+	entries map[string]*planSlot
+	ring    []*planSlot
+	hand    int
+}
+
+// PlanCache caches parsed SQL AST statements across 32 lock-striped CLOCK RWMutex shards.
 type PlanCache struct {
 	shards [numPlanShards]planShard
 	perCap int
@@ -32,8 +39,8 @@ func NewPlanCache(capacity int) *PlanCache {
 	}
 	c := &PlanCache{perCap: perCap}
 	for i := range c.shards {
-		c.shards[i].entries = make(map[string]parser.Statement, perCap)
-		c.shards[i].ring = make([]string, 0, perCap)
+		c.shards[i].entries = make(map[string]*planSlot, perCap)
+		c.shards[i].ring = make([]*planSlot, 0, perCap)
 	}
 	return c
 }
@@ -56,41 +63,74 @@ func hashBytes32(q []byte) uint32 {
 	return h
 }
 
-// Get retrieves a cached AST statement under an RLock without mutating LRU pointers.
+// Get retrieves a cached AST statement under an RLock using second-chance CLOCK ref bits.
 func (c *PlanCache) Get(query string) (parser.Statement, bool) {
 	sh := &c.shards[hashQuery32(query)&(numPlanShards-1)]
 	sh.mu.RLock()
-	stmt, ok := sh.entries[query]
+	slot, ok := sh.entries[query]
+	if ok {
+		if !slot.ref.Load() {
+			slot.ref.Store(true)
+		}
+		stmt := slot.stmt
+		sh.mu.RUnlock()
+		return stmt, true
+	}
 	sh.mu.RUnlock()
-	return stmt, ok
+	return nil, false
 }
 
 // GetBytes retrieves a cached AST statement from a byte slice without allocating a string.
 func (c *PlanCache) GetBytes(query []byte) (parser.Statement, bool) {
 	sh := &c.shards[hashBytes32(query)&(numPlanShards-1)]
 	sh.mu.RLock()
-	stmt, ok := sh.entries[string(query)]
+	slot, ok := sh.entries[string(query)]
+	if ok {
+		if !slot.ref.Load() {
+			slot.ref.Store(true)
+		}
+		stmt := slot.stmt
+		sh.mu.RUnlock()
+		return stmt, true
+	}
 	sh.mu.RUnlock()
-	return stmt, ok
+	return nil, false
 }
 
-// Put stores a parsed statement using bounded per-shard ring eviction.
+// Put stores a parsed statement using per-shard 2-chance CLOCK replacement.
 func (c *PlanCache) Put(query string, stmt parser.Statement) {
 	sh := &c.shards[hashQuery32(query)&(numPlanShards-1)]
 	sh.mu.Lock()
-	if _, exists := sh.entries[query]; exists {
-		sh.entries[query] = stmt
+	if slot, exists := sh.entries[query]; exists {
+		slot.stmt = stmt
+		slot.ref.Store(true)
 		sh.mu.Unlock()
 		return
 	}
 	if len(sh.ring) < c.perCap {
-		sh.ring = append(sh.ring, query)
-	} else {
-		oldKey := sh.ring[sh.nextIdx]
-		delete(sh.entries, oldKey)
-		sh.ring[sh.nextIdx] = query
-		sh.nextIdx = (sh.nextIdx + 1) % c.perCap
+		slot := &planSlot{key: query, stmt: stmt}
+		slot.ref.Store(true)
+		sh.ring = append(sh.ring, slot)
+		sh.entries[query] = slot
+		sh.mu.Unlock()
+		return
 	}
-	sh.entries[query] = stmt
+	for {
+		slot := sh.ring[sh.hand]
+		sh.hand++
+		if sh.hand == len(sh.ring) {
+			sh.hand = 0
+		}
+		if slot.ref.Load() {
+			slot.ref.Store(false)
+			continue
+		}
+		delete(sh.entries, slot.key)
+		slot.key = query
+		slot.stmt = stmt
+		slot.ref.Store(true)
+		sh.entries[query] = slot
+		break
+	}
 	sh.mu.Unlock()
 }

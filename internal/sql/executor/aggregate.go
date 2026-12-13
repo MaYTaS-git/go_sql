@@ -18,6 +18,8 @@ type AggregateExecutor struct {
 	compound *compoundAggPlan
 	rows     [][]any
 	pos      int
+	fastTbl  *fastGroupTable
+	fastPos  int
 	chunk    *BatchChunk
 	spill    *groupAggSpillState
 }
@@ -125,8 +127,7 @@ func (a *AggregateExecutor) Init() error {
 		a.spill.close()
 		a.spill = nil
 	}
-	a.rows = nil
-	a.pos = 0
+	a.rows, a.pos, a.fastTbl, a.fastPos = nil, 0, nil, 0
 	childSchema := a.child.Schema()
 
 	if len(a.groupBy) == 0 {
@@ -175,19 +176,10 @@ func (a *AggregateExecutor) Next() (*BatchChunk, error) {
 			a.pos = 0
 		}
 	}
-	if a.pos >= len(a.rows) {
-		return nil, nil
+	if a.fastTbl != nil {
+		return nextFastGroupChunk(a.fastTbl, &a.fastPos, &a.chunk, a.schema)
 	}
-	if a.chunk == nil {
-		a.chunk = AllocChunk(a.schema)
-	} else {
-		a.chunk.Reset()
-	}
-	for a.pos < len(a.rows) && a.chunk.Length < a.chunk.Capacity {
-		a.chunk.AppendRow(a.rows[a.pos])
-		a.pos++
-	}
-	return a.chunk, nil
+	return nextRowsChunk(a.rows, &a.pos, &a.chunk, a.schema)
 }
 
 func (a *AggregateExecutor) Close() error {
@@ -195,6 +187,7 @@ func (a *AggregateExecutor) Close() error {
 		a.spill.close()
 		a.spill = nil
 	}
+	a.fastTbl = nil
 	if a.chunk != nil {
 		FreeChunk(a.chunk)
 		a.chunk = nil

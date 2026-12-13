@@ -11,7 +11,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"strconv"
 	"strings"
 
 	"gosql/internal/config"
@@ -235,19 +234,24 @@ func hmacSHA256(key, data []byte) []byte {
 }
 
 func pbkdf2SHA256(password, salt []byte, iter int) []byte {
-	prf := func(d []byte) []byte { return hmacSHA256(password, d) }
-	u := make([]byte, len(salt)+4)
-	copy(u, salt)
-	binary.BigEndian.PutUint32(u[len(salt):], 1)
-	uPrev := prf(u)
-	dk := make([]byte, len(uPrev))
-	copy(dk, uPrev)
+	mac := hmac.New(sha256.New, password)
+	var u [32]byte
+	var dk [32]byte
+	var block [4]byte
+	binary.BigEndian.PutUint32(block[:], 1)
+	mac.Write(salt)
+	mac.Write(block[:])
+	sum := mac.Sum(u[:0])
+	copy(dk[:], sum)
 	for i := 2; i <= iter; i++ {
-		uPrev = prf(uPrev)
+		mac.Reset()
+		mac.Write(u[:])
+		_ = mac.Sum(u[:0])
 		for j := range dk {
-			dk[j] ^= uPrev[j]
+			dk[j] ^= u[j]
 		}
 	}
-	_ = strconv.Itoa
-	return dk
+	res := make([]byte, 32)
+	copy(res, dk[:])
+	return res
 }

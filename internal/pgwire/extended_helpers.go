@@ -3,62 +3,10 @@ package pgwire
 import (
 	"fmt"
 	"io"
-	"strings"
 
-	"gosql/internal/catalog"
 	"gosql/internal/sql/parser"
 	"gosql/internal/sql/planner"
-	"gosql/internal/storage"
 )
-
-func previewResultCols(query string, ast parser.Statement, session *Session) []catalog.Column {
-	_ = query
-	if ast == nil {
-		return nil
-	}
-	switch s := ast.(type) {
-	case *parser.ShowStmt:
-		name := strings.ToLower(strings.TrimSpace(s.Target))
-		if strings.Contains(name, "isolation") {
-			name = "transaction_isolation"
-		}
-		return []catalog.Column{{ID: 1, Name: name, Type: catalog.TypeString}}
-	case *parser.ExplainStmt:
-		return []catalog.Column{{ID: 1, Name: "QUERY PLAN", Type: catalog.TypeString}}
-	case *parser.InsertStmt:
-		return returningSchema(session.Catalog, session.Database, s.TableName, s.Returning)
-	case *parser.UpdateStmt:
-		return returningSchema(session.Catalog, session.Database, s.TableName, s.Returning)
-	case *parser.DeleteStmt:
-		return returningSchema(session.Catalog, session.Database, s.TableName, s.Returning)
-	case *parser.SelectStmt:
-		if cols, ok := previewSimpleSelectCols(s, session); ok {
-			return cols
-		}
-		maxP := planner.MaxParamIndex(s)
-		boundStmt := parser.Statement(s)
-		if maxP > 0 {
-			dummy := make([]any, maxP)
-			for i := range dummy {
-				dummy[i] = int64(0)
-			}
-			if b, err := planner.BindStatementParams(s, dummy); err == nil {
-				boundStmt = b
-			}
-		}
-		txn := storage.NewTxn(session.Engine, session.Clock, true)
-		defer txn.Rollback()
-		plan, err := planner.NewPlanner(session.Catalog, session.Engine).BuildPhysicalPlan(boundStmt, session.Database, txn)
-		if err != nil {
-			return nil
-		}
-		defer plan.Close()
-		cols := make([]catalog.Column, len(plan.Schema()))
-		copy(cols, plan.Schema())
-		return cols
-	}
-	return nil
-}
 
 func executePortal(w io.Writer, portal *Portal, maxRows int, session *Session) error {
 	if portal.Stmt.AST == nil {
@@ -198,7 +146,7 @@ func executePortal(w io.Writer, portal *Portal, maxRows int, session *Session) e
 				if portal.IsImplicitTxn && portal.ActiveTxn != nil {
 					_ = commitTxnWithSync(portal.ActiveTxn, session.Engine, session.Catalog, session.Database)
 				}
-				_ = WriteCommandComplete(w, fmt.Sprintf("SELECT %d", portal.RowsSent))
+				_ = WriteCommandCompleteCount(w, "SELECT", portal.RowsSent)
 				return nil
 			}
 			portal.PendingChunk = chunk
@@ -206,7 +154,12 @@ func executePortal(w io.Writer, portal *Portal, maxRows int, session *Session) e
 		}
 
 		for portal.PendingRow < portal.PendingChunk.Length {
-			if err := WriteDataRowFromChunk(w, portal.PendingChunk, portal.PendingRow, portal.Schema, portal.ResultFormats, &session.RowScratch); err != nil {
+			avail := portal.PendingChunk.Length - portal.PendingRow
+			if maxRows > 0 && sentThisCall+avail > maxRows {
+				avail = maxRows - sentThisCall
+			}
+			endRow := portal.PendingRow + avail
+			if err := WriteDataChunkRange(w, portal.PendingChunk, portal.PendingRow, endRow, portal.Schema, portal.ResultFormats, &session.RowScratch); err != nil {
 				_ = portal.ActivePlan.Close()
 				portal.ActivePlan = nil
 				if portal.IsImplicitTxn && portal.ActiveTxn != nil {
@@ -214,79 +167,13 @@ func executePortal(w io.Writer, portal *Portal, maxRows int, session *Session) e
 				}
 				return err
 			}
-			portal.PendingRow++
-			portal.RowsSent++
-			sentThisCall++
+			portal.PendingRow = endRow
+			portal.RowsSent += avail
+			sentThisCall += avail
 			if maxRows > 0 && sentThisCall >= maxRows {
 				_ = WritePortalSuspended(w)
 				return nil
 			}
 		}
 	}
-}
-
-func previewSimpleSelectCols(s *parser.SelectStmt, session *Session) ([]catalog.Column, bool) {
-	if s.From == "" || s.FromSubquery != nil || len(s.CTEs) > 0 || len(s.Joins) > 0 ||
-		len(s.GroupBy) > 0 || s.Having != nil || s.Union != nil {
-		return nil, false
-	}
-	if s.FromSchema != "" && !strings.EqualFold(s.FromSchema, "public") {
-		return nil, false
-	}
-	tbl, err := session.Catalog.GetTable(session.Database, s.From)
-	if err != nil {
-		return nil, false
-	}
-	outCols, _, ok := resolveSimpleProjection(tbl, s.Items)
-	if !ok {
-		return nil, false
-	}
-	return outCols, true
-}
-
-func buildSlotToOut(table *catalog.Table) []int {
-	return table.GetSlotToOut()
-}
-
-func resolveSimpleProjection(tbl *catalog.Table, items []parser.SelectItem) ([]catalog.Column, []int, bool) {
-	return resolveSimpleProjectionInto(tbl, items, nil, nil)
-}
-
-func resolveSimpleProjectionInto(tbl *catalog.Table, items []parser.SelectItem, outCols []catalog.Column, colIdx []int) ([]catalog.Column, []int, bool) {
-	if len(items) == 1 && items[0].IsAll {
-		return tbl.Columns, nil, true
-	}
-	outCols = outCols[:0]
-	colIdx = colIdx[:0]
-	for _, it := range items {
-		if it.IsAll {
-			for i, c := range tbl.Columns {
-				outCols = append(outCols, c)
-				colIdx = append(colIdx, i)
-			}
-			continue
-		}
-		cr, ok := it.Expr.(*parser.ColumnRefExpr)
-		if !ok {
-			return nil, nil, false
-		}
-		if cr.Name == "*" {
-			for i, c := range tbl.Columns {
-				outCols = append(outCols, c)
-				colIdx = append(colIdx, i)
-			}
-			continue
-		}
-		col, idx, found := tbl.GetColumn(cr.Name)
-		if !found {
-			return nil, nil, false
-		}
-		outC := *col
-		if it.Alias != "" {
-			outC.Name = it.Alias
-		}
-		outCols = append(outCols, outC)
-		colIdx = append(colIdx, idx)
-	}
-	return outCols, colIdx, true
 }

@@ -19,13 +19,20 @@ func tryExecutePointSelectPrepared(w io.Writer, s *parser.SelectStmt, params []a
 	var tbl *catalog.Table
 	var outCols []catalog.Column
 	var colIdx []int
+	var cachedDesc []byte
 	var colStack [32]catalog.Column
 	var idxStack [32]int
 
-	if prep != nil && prep.FastEligible && prep.FastEpoch == session.Catalog.Epoch() && prep.FastTable != nil {
+	curEpoch := session.Catalog.Epoch()
+	if prep != nil && prep.FastEligible && prep.FastEpoch == curEpoch && prep.FastTable != nil {
 		tbl = prep.FastTable
 		outCols = prep.FastOutCols
 		colIdx = prep.FastColIdx
+	} else if cached, ok := lookupSessionPoint(session, s, curEpoch); ok {
+		tbl = cached.tbl
+		outCols = cached.outCols
+		colIdx = cached.colIdx
+		cachedDesc = cached.rowDesc
 	} else {
 		if s.From == "" || s.FromSubquery != nil || len(s.CTEs) > 0 || len(s.Joins) > 0 ||
 			len(s.GroupBy) > 0 || s.Having != nil || len(s.OrderBy) > 0 || s.Union != nil ||
@@ -47,6 +54,11 @@ func tryExecutePointSelectPrepared(w io.Writer, s *parser.SelectStmt, params []a
 			outCols, colIdx, ok = resolveSimpleProjectionInto(tbl, s.Items, colStack[:0], idxStack[:0])
 			if !ok {
 				return false, nil
+			}
+			if prep == nil {
+				if e := storeSessionPoint(session, s, curEpoch, tbl, outCols, colIdx); e != nil {
+					cachedDesc = e.rowDesc
+				}
 			}
 		}
 	}
@@ -77,7 +89,7 @@ func tryExecutePointSelectPrepared(w io.Writer, s *parser.SelectStmt, params []a
 			session.RowRawBuf = raw
 		}
 	} else {
-		raw, found, err = session.ActiveTxn.GetRawRow(tbl.ID, pkBytes)
+		raw, found, err = session.ActiveTxn.GetRawRowInto(tbl.ID, pkBytes, session.RowRawBuf[:0])
 	}
 	if err != nil {
 		_ = WriteErrorResponse(w, "ERROR", "XX000", err.Error())
@@ -85,7 +97,11 @@ func tryExecutePointSelectPrepared(w io.Writer, s *parser.SelectStmt, params []a
 	}
 
 	if sendDesc {
-		if err := session.WritePointRowDesc(w, tbl, outCols, colIdx, formats, prep); err != nil {
+		if len(cachedDesc) > 0 && allZeroFormats(formats) {
+			if _, werr := w.Write(cachedDesc); werr != nil {
+				return true, werr
+			}
+		} else if err := session.WritePointRowDesc(w, tbl, outCols, colIdx, formats, prep); err != nil {
 			return true, err
 		}
 	}
@@ -117,7 +133,12 @@ func tryExecutePointSelectPrepared(w io.Writer, s *parser.SelectStmt, params []a
 	if len(outCols) == len(tbl.Columns) && colIdx == nil {
 		projVals = session.RowBuf
 	} else {
-		projVals = make([]any, len(outCols))
+		if cap(session.ProjBuf) < len(outCols) {
+			session.ProjBuf = make([]any, len(outCols))
+		} else {
+			session.ProjBuf = session.ProjBuf[:len(outCols)]
+		}
+		projVals = session.ProjBuf
 		for i, src := range colIdx {
 			projVals[i] = session.RowBuf[src]
 		}
@@ -225,65 +246,4 @@ func handleSetStmt(w io.Writer, stmt *parser.SetStmt, session *Session) error {
 		session.Database = strings.ToLower(stmt.Value)
 	}
 	return WriteCommandComplete(w, "SET")
-}
-
-func handleShowStmt(w io.Writer, stmt *parser.ShowStmt, formats []int16, sendDesc bool, session *Session) error {
-	target := strings.ToLower(strings.TrimSpace(stmt.Target))
-	if target == "tables" {
-		tables, err := session.Catalog.ListTables(session.Database)
-		if err != nil {
-			_ = WriteErrorResponse(w, "ERROR", "3D000", err.Error())
-			return err
-		}
-		cols := []catalog.Column{{ID: 1, Name: "table_name", Type: catalog.TypeString}}
-		if sendDesc {
-			if err := WriteRowDescriptionFormats(w, cols, formats); err != nil {
-				return err
-			}
-		}
-		for _, t := range tables {
-			if err := WriteDataRowFormats(w, []any{t}, cols, formats, &session.RowScratch); err != nil {
-				return err
-			}
-		}
-		return WriteCommandComplete(w, fmt.Sprintf("SELECT %d", len(tables)))
-	}
-
-	val := ""
-	colName := target
-	switch {
-	case target == "server_version":
-		val = "16.0"
-	case target == "server_version_num":
-		val = "160000"
-	case target == "standard_conforming_strings":
-		val = "on"
-	case target == "client_encoding" || target == "server_encoding":
-		val = "UTF8"
-	case strings.Contains(target, "isolation"):
-		colName = "transaction_isolation"
-		val = "repeatable read"
-	case target == "timezone":
-		val = "UTC"
-	case target == "integer_datetimes":
-		val = "on"
-	case target == "is_superuser":
-		val = "on"
-	case target == "search_path":
-		val = "\"$user\", public"
-	case target == "max_identifier_length":
-		val = "63"
-	}
-	return sendSingleStringRow(w, colName, val, formats, sendDesc, "SHOW", &session.RowScratch)
-}
-
-func handleExplainStmt(w io.Writer, stmt *parser.ExplainStmt, formats []int16, sendDesc bool, session *Session) error {
-	var desc string
-	switch inner := stmt.Inner.(type) {
-	case *parser.SelectStmt:
-		desc = fmt.Sprintf("Vectorized Plan (table=%q, joins=%d, order=%d)", inner.From, len(inner.Joins), len(inner.OrderBy))
-	default:
-		desc = fmt.Sprintf("Execution Plan (%T)", stmt.Inner)
-	}
-	return sendSingleStringRow(w, "QUERY PLAN", desc, formats, sendDesc, "SELECT 1", &session.RowScratch)
 }

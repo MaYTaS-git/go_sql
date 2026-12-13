@@ -2,10 +2,46 @@ package executor
 
 import (
 	"bytes"
+	"sync"
 
 	"github.com/cockroachdb/pebble"
+	"gosql/internal/catalog"
 	"gosql/internal/storage"
 )
+
+var borrowShellPool = sync.Pool{
+	New: func() any {
+		return &BatchChunk{
+			Capacity:  DefaultBatchSize,
+			SelVector: make([]uint16, DefaultBatchSize),
+		}
+	},
+}
+
+func allocBorrowChunk(cols []catalog.Column) *BatchChunk {
+	c := borrowShellPool.Get().(*BatchChunk)
+	if cap(c.Columns) < len(cols) {
+		c.Columns = make([]ColumnVector, len(cols))
+	} else {
+		c.Columns = c.Columns[:len(cols)]
+	}
+	for i, col := range cols {
+		c.Columns[i].Type = col.Type
+	}
+	c.Length, c.RawLen, c.HasSel = 0, 0, false
+	return c
+}
+
+func freeBorrowChunk(c *BatchChunk) {
+	if c == nil {
+		return
+	}
+	for i := range c.Columns {
+		c.Columns[i].clearBorrowed()
+	}
+	c.Length, c.RawLen, c.HasSel = 0, 0, false
+	borrowShellPool.Put(c)
+}
 
 func (p *ParallelScanExecutor) runMorselWorker(id int, lo, hi []byte, cacheOK, skipTS bool, capOut *[]cachedChunk, capRows *int) error {
 	_ = id

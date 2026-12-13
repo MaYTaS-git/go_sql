@@ -24,6 +24,8 @@ type ParallelGroupAggExecutor struct {
 	spec    *fastGroupSpec
 	rows    [][]any
 	pos     int
+	fastTbl *fastGroupTable
+	fastPos int
 	chunk   *BatchChunk
 }
 
@@ -63,13 +65,12 @@ func NewParallelGroupAggExecutor(
 }
 
 func (p *ParallelGroupAggExecutor) Init() error {
-	p.rows = nil
-	p.pos = 0
+	p.rows, p.pos, p.fastTbl, p.fastPos = nil, 0, nil, 0
 	workers := parallelWorkerCount(0)
 
 	seq, maxTS := p.engine.TableVersion(p.table.ID)
 	if chunks, ok := GlobalColumnCache.GetChunksOrLoad(p.engine, p.table, seq, maxTS, p.txn.ReadTS, p.needed); ok && len(chunks) > 0 {
-		p.rows = p.aggCachedGroups(chunks, workers)
+		p.finishFastTable(p.aggCachedGroups(chunks, workers))
 		return nil
 	}
 
@@ -77,7 +78,7 @@ func (p *ParallelGroupAggExecutor) Init() error {
 	upper := storage.EncodeTableUpperBound(p.table.ID)
 	splits := p.engine.FindTableSplitKeys(prefix, upper, workers)
 	if len(splits) > 0 && p.txn != nil && !p.txn.HasPendingWrites() {
-		p.rows = p.aggMorselGroups(prefix, upper, splits, seq, maxTS)
+		p.finishFastTable(p.aggMorselGroups(prefix, upper, splits, seq, maxTS))
 		return nil
 	}
 
@@ -105,11 +106,19 @@ func (p *ParallelGroupAggExecutor) Init() error {
 		}
 		tbl.accumulateChunk(ch)
 	}
-	p.rows = tbl.materialize(p.having)
+	p.finishFastTable(tbl)
 	return nil
 }
 
-func (p *ParallelGroupAggExecutor) aggCachedGroups(chunks []cachedChunk, workers int) [][]any {
+func (p *ParallelGroupAggExecutor) finishFastTable(tbl *fastGroupTable) {
+	if p.having != nil {
+		p.rows = tbl.materialize(p.having)
+		return
+	}
+	p.fastTbl = tbl
+}
+
+func (p *ParallelGroupAggExecutor) aggCachedGroups(chunks []cachedChunk, workers int) *fastGroupTable {
 	workers = effectiveChunkWorkers(len(chunks), workers)
 	partials := make([]*fastGroupTable, workers)
 	var wg sync.WaitGroup
@@ -120,14 +129,7 @@ func (p *ParallelGroupAggExecutor) aggCachedGroups(chunks []cachedChunk, workers
 		go func(wid, sIdx, eIdx int) {
 			defer wg.Done()
 			tbl := newFastGroupTable(p.spec)
-			chunk := &BatchChunk{
-				Capacity:  DefaultBatchSize,
-				Columns:   make([]ColumnVector, len(p.table.Columns)),
-				SelVector: make([]uint16, DefaultBatchSize),
-			}
-			for i, col := range p.table.Columns {
-				chunk.Columns[i].Type = col.Type
-			}
+			chunk := allocBorrowChunk(p.table.Columns)
 			for idx := sIdx; idx < eIdx; idx++ {
 				borrowCachedChunkInto(chunks[idx], p.needed, chunk)
 				if p.filter != nil {
@@ -140,19 +142,23 @@ func (p *ParallelGroupAggExecutor) aggCachedGroups(chunks []cachedChunk, workers
 				}
 				tbl.accumulateChunk(chunk)
 			}
+			freeBorrowChunk(chunk)
 			partials[wid] = tbl
 		}(w, lo, hi)
 	}
 	wg.Wait()
 
+	if len(partials) == 0 {
+		return newFastGroupTable(p.spec)
+	}
 	merged := partials[0]
 	for i := 1; i < len(partials); i++ {
 		merged.mergeFrom(partials[i])
 	}
-	return merged.materialize(p.having)
+	return merged
 }
 
-func (p *ParallelGroupAggExecutor) aggMorselGroups(prefix, upper []byte, splits [][]byte, seq, maxTS uint64) [][]any {
+func (p *ParallelGroupAggExecutor) aggMorselGroups(prefix, upper []byte, splits [][]byte, seq, maxTS uint64) *fastGroupTable {
 	type kr struct{ lo, hi []byte }
 	morsels := make([]kr, 0, len(splits)+1)
 	prev := prefix
@@ -193,11 +199,14 @@ func (p *ParallelGroupAggExecutor) aggMorselGroups(prefix, upper []byte, splits 
 			}
 		}
 	}
+	if len(partials) == 0 {
+		return newFastGroupTable(p.spec)
+	}
 	merged := partials[0]
 	for i := 1; i < len(partials); i++ {
 		merged.mergeFrom(partials[i])
 	}
-	return merged.materialize(p.having)
+	return merged
 }
 func (p *ParallelGroupAggExecutor) aggOneGroupMorsel(
 	lo, hi []byte,
@@ -267,22 +276,14 @@ func (p *ParallelGroupAggExecutor) aggOneGroupMorsel(
 func (p *ParallelGroupAggExecutor) Schema() []catalog.Column { return p.schema }
 
 func (p *ParallelGroupAggExecutor) Next() (*BatchChunk, error) {
-	if p.pos >= len(p.rows) {
-		return nil, nil
+	if p.fastTbl != nil {
+		return nextFastGroupChunk(p.fastTbl, &p.fastPos, &p.chunk, p.schema)
 	}
-	if p.chunk == nil {
-		p.chunk = AllocChunk(p.schema)
-	} else {
-		p.chunk.Reset()
-	}
-	for p.pos < len(p.rows) && p.chunk.Length < p.chunk.Capacity {
-		p.chunk.AppendRow(p.rows[p.pos])
-		p.pos++
-	}
-	return p.chunk, nil
+	return nextRowsChunk(p.rows, &p.pos, &p.chunk, p.schema)
 }
 
 func (p *ParallelGroupAggExecutor) Close() error {
+	p.fastTbl = nil
 	if p.chunk != nil {
 		FreeChunk(p.chunk)
 		p.chunk = nil

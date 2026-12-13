@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"sync"
+	"sync/atomic"
 )
 
 type cacheSlot struct {
@@ -12,9 +13,10 @@ type cacheSlot struct {
 	ts      uint64
 	tableID uint32
 	epoch   uint32
-	tick    uint32
+	tick    atomic.Uint32
 	pkLen   uint16
 	valLen  uint16
+	capLen  uint16
 	deleted bool
 	valid   bool
 	pk      [32]byte
@@ -30,7 +32,8 @@ type rowCacheShard struct {
 	mask     uint64
 	slab     []byte
 	ringHead uint64
-	clock    uint32
+	clock    atomic.Uint32
+	_        [32]byte
 }
 
 // shardedRowCache is a 256-shard 4-way set-associative MVCC-safe row cache backed by GC-free slab rings.
@@ -115,6 +118,16 @@ func (c *shardedRowCache) Get(tableID uint32, pk []byte, readTS uint64, epoch ui
 	return c.lookup(tableID, pk, readTS, epoch, dst, true)
 }
 
+func matchSlotPK(sl *cacheSlot, h uint64, tableID uint32, pk []byte) bool {
+	if !sl.valid || sl.hash != h || sl.tableID != tableID || int(sl.pkLen) != len(pk) {
+		return false
+	}
+	if len(pk) == 8 {
+		return binary.LittleEndian.Uint64(sl.pk[:8]) == binary.LittleEndian.Uint64(pk)
+	}
+	return bytes.Equal(sl.pk[:sl.pkLen], pk)
+}
+
 func (c *shardedRowCache) lookup(tableID uint32, pk []byte, readTS uint64, epoch uint32, dst []byte, copyVal bool) (out []byte, found bool, hit bool) {
 	if c == nil || len(pk) > 32 {
 		return nil, false, false
@@ -126,8 +139,11 @@ func (c *shardedRowCache) lookup(tableID uint32, pk []byte, readTS uint64, epoch
 	slabCap := uint64(len(sh.slab))
 	for i := range b.ways {
 		sl := &b.ways[i]
-		if sl.valid && sl.hash == h && sl.tableID == tableID && sl.epoch == epoch &&
-			int(sl.pkLen) == len(pk) && sl.ts <= readTS && bytes.Equal(sl.pk[:sl.pkLen], pk) {
+		if sl.epoch == epoch && sl.ts <= readTS && matchSlotPK(sl, h, tableID, pk) {
+			curClock := sh.clock.Load()
+			if sl.tick.Load() != curClock {
+				sl.tick.Store(curClock)
+			}
 			if sl.deleted {
 				sh.mu.RUnlock()
 				return nil, false, true
@@ -158,26 +174,31 @@ func (c *shardedRowCache) Put(tableID uint32, pk []byte, ts uint64, epoch uint32
 	h := hashRowKey64(tableID, pk)
 	sh := &c.shards[h&(rowCacheShards-1)]
 	sh.mu.Lock()
-	sh.clock++
-	b := &sh.buckets[(h>>8)&sh.mask]
+	nowTick := sh.clock.Add(1)
+	putSlotLocked(sh, h, tableID, ts, epoch, pk, payload, deleted, ifNewerOnly, nowTick)
+	sh.mu.Unlock()
+}
 
+func putSlotLocked(sh *rowCacheShard, h uint64, tableID uint32, ts uint64, epoch uint32, pk, payload []byte, deleted, ifNewerOnly bool, nowTick uint32) {
+	b := &sh.buckets[(h>>8)&sh.mask]
 	targetIdx := -1
 	victimIdx := 0
 	minTick := ^uint32(0)
+	sameSlot := false
 	for i := range b.ways {
 		sl := &b.ways[i]
-		if sl.valid && sl.hash == h && sl.tableID == tableID && int(sl.pkLen) == len(pk) && bytes.Equal(sl.pk[:sl.pkLen], pk) {
+		if matchSlotPK(sl, h, tableID, pk) {
 			if ifNewerOnly && sl.epoch == epoch && sl.ts >= ts {
-				sh.mu.Unlock()
 				return
 			}
 			targetIdx = i
+			sameSlot = true
 			break
 		}
 		if !sl.valid && targetIdx < 0 {
 			targetIdx = i
-		} else if sl.tick < minTick {
-			minTick = sl.tick
+		} else if t := sl.tick.Load(); t < minTick {
+			minTick = t
 			victimIdx = i
 		}
 	}
@@ -189,13 +210,22 @@ func (c *shardedRowCache) Put(tableID uint32, pk []byte, ts uint64, epoch uint32
 	sl.tableID = tableID
 	sl.epoch = epoch
 	sl.ts = ts
-	sl.tick = sh.clock
+	sl.tick.Store(nowTick)
 	sl.pkLen = uint16(len(pk))
+	wasDeleted := sl.deleted
 	sl.deleted = deleted
 	sl.valid = true
 	copy(sl.pk[:], pk)
 	if !deleted && len(payload) > 0 {
 		slabCap := uint64(len(sh.slab))
+		if sameSlot && !wasDeleted && int(sl.capLen) >= len(payload) && sh.ringHead-sl.ringPos <= slabCap {
+			off := int(sl.ringPos % slabCap)
+			if off+len(payload) <= len(sh.slab) {
+				copy(sh.slab[off:off+len(payload)], payload)
+				sl.valLen = uint16(len(payload))
+				return
+			}
+		}
 		rem := slabCap - (sh.ringHead % slabCap)
 		if uint64(len(payload)) > rem {
 			sh.ringHead += rem
@@ -206,23 +236,28 @@ func (c *shardedRowCache) Put(tableID uint32, pk []byte, ts uint64, epoch uint32
 		sh.ringHead = pos + uint64(len(payload))
 		sl.ringPos = pos
 		sl.valLen = uint16(len(payload))
+		sl.capLen = uint16(len(payload))
 	} else {
 		sl.ringPos = sh.ringHead
 		sl.valLen = 0
+		sl.capLen = 0
 	}
-	sh.mu.Unlock()
+}
+
+func invalidateLocked(sh *rowCacheShard, h uint64, tableID uint32, pk []byte) {
+	b := &sh.buckets[(h>>8)&sh.mask]
+	for i := range b.ways {
+		sl := &b.ways[i]
+		if matchSlotPK(sl, h, tableID, pk) {
+			sl.valid = false
+		}
+	}
 }
 
 func (c *shardedRowCache) invalidate(tableID uint32, pk []byte) {
 	h := hashRowKey64(tableID, pk)
 	sh := &c.shards[h&(rowCacheShards-1)]
 	sh.mu.Lock()
-	b := &sh.buckets[(h>>8)&sh.mask]
-	for i := range b.ways {
-		sl := &b.ways[i]
-		if sl.valid && sl.hash == h && sl.tableID == tableID && int(sl.pkLen) == len(pk) && bytes.Equal(sl.pk[:sl.pkLen], pk) {
-			sl.valid = false
-		}
-	}
+	invalidateLocked(sh, h, tableID, pk)
 	sh.mu.Unlock()
 }

@@ -143,6 +143,7 @@ func handleCopyStmt(w io.Writer, stmt *parser.CopyStmt, session *Session) error 
 	}
 
 	hasTimeout := session.Conn != nil && session.Config != nil && session.Config.ConnectionTimeout > 0
+	var nextRDeadline time.Time
 	for {
 		if session.isCanceled() {
 			rollbackIfImp()
@@ -151,7 +152,11 @@ func handleCopyStmt(w io.Writer, stmt *parser.CopyStmt, session *Session) error 
 			return err
 		}
 		if hasTimeout && session.Reader.Buffered() == 0 {
-			_ = session.Conn.SetReadDeadline(time.Now().Add(session.Config.ConnectionTimeout))
+			now := time.Now()
+			if now.After(nextRDeadline) {
+				_ = session.Conn.SetReadDeadline(now.Add(session.Config.ConnectionTimeout))
+				nextRDeadline = now.Add(session.Config.ConnectionTimeout / 4)
+			}
 		}
 		msgType, payload, err := ReadMessageBuffered(session.Reader, &copyBuf)
 		if err != nil {

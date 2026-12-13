@@ -226,22 +226,5 @@ func collectMatchingRows(tbl *catalog.Table, where parser.Expression, slotToOut 
 		return []scannedRow{{pkBytes: pkBytes, vals: vals}}, nil
 	}
 
-	allRows, err := scanLiveTableRows(tbl, tx, engine)
-	if err != nil {
-		return nil, err
-	}
-	if where == nil {
-		return allRows, nil
-	}
-	var out []scannedRow
-	for _, r := range allRows {
-		match, err := executor.EvalRow(where, tbl.Columns, r.vals)
-		if err != nil {
-			return nil, err
-		}
-		if b, ok := match.(bool); ok && b {
-			out = append(out, r)
-		}
-	}
-	return out, nil
+	return scanMatchingTableRows(tbl, where, tx, engine)
 }

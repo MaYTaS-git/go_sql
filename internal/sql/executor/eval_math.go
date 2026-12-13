@@ -38,6 +38,45 @@ func compareValues(a, b any) int {
 		return 1
 	}
 
+	if ia, ok := a.(int64); ok {
+		if ib, ok := b.(int64); ok {
+			if ia < ib {
+				return -1
+			}
+			if ia > ib {
+				return 1
+			}
+			return 0
+		}
+	}
+	if sa, ok := a.(string); ok {
+		if sb, ok := b.(string); ok {
+			return strings.Compare(sa, sb)
+		}
+	}
+	if fa, ok := a.(float64); ok {
+		if fb, ok := b.(float64); ok {
+			if fa < fb {
+				return -1
+			}
+			if fa > fb {
+				return 1
+			}
+			return 0
+		}
+	}
+	if ba, ok := a.(bool); ok {
+		if bb, ok := b.(bool); ok {
+			if ba == bb {
+				return 0
+			}
+			if !ba {
+				return -1
+			}
+			return 1
+		}
+	}
+
 	fa, okA := toFloat64(a)
 	fb, okB := toFloat64(b)
 	if okA && okB {
@@ -49,9 +88,7 @@ func compareValues(a, b any) int {
 		return 0
 	}
 
-	sa := fmt.Sprintf("%v", a)
-	sb := fmt.Sprintf("%v", b)
-	return strings.Compare(sa, sb)
+	return strings.Compare(valueToString(a), valueToString(b))
 }
 
 func addValues(a, b any) (any, error) {

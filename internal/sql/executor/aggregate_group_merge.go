@@ -11,46 +11,45 @@ func (t *fastGroupTable) mergeFrom(other *fastGroupTable) {
 	if other == nil {
 		return
 	}
-	numItems := len(t.spec.fnKinds)
+	ni := t.numItems
 	if other.hasNull {
 		if !t.hasNull {
-			t.hasNull = true
-			t.nullAcc = other.nullAcc
-		} else {
-			mergeGroupAccSlices(t.spec, t.nullAcc, other.nullAcc)
+			t.ensureNullAcc()
 		}
+		mergeGroupAccSlices(t.spec, t.nullAcc, other.nullAcc, &t.slab)
 	}
-	for i := range other.slots {
-		os := &other.slots[i]
-		var dstAcc []fastGroupAcc
+	for i := 0; i < other.numSlots; i++ {
+		srcAcc := other.accFlat[i*ni : (i+1)*ni]
+		var gi int32
+		var existed bool
 		if t.spec.isIntKey {
-			if gi, ok := t.intMap[os.keyI]; ok {
-				dstAcc = t.slots[gi].accs
-			} else {
-				gi = int32(len(t.slots))
-				t.intMap[os.keyI] = gi
-				cp := make([]fastGroupAcc, numItems)
-				copy(cp, os.accs)
-				t.slots = append(t.slots, fastGroupSlot{keyI: os.keyI, accs: cp})
-				continue
-			}
+			gi, existed = t.getOrInsertIntFlag(other.keysI[i])
 		} else {
-			if gi, ok := t.strMap[os.keyS]; ok {
-				dstAcc = t.slots[gi].accs
-			} else {
-				gi = int32(len(t.slots))
-				t.strMap[os.keyS] = gi
-				cp := make([]fastGroupAcc, numItems)
-				copy(cp, os.accs)
-				t.slots = append(t.slots, fastGroupSlot{keyS: os.keyS, accs: cp})
-				continue
-			}
+			gi, existed = t.getOrInsertStrFlag(other.keysS[i])
 		}
-		mergeGroupAccSlices(t.spec, dstAcc, os.accs)
+		dstAcc := t.accFlat[int(gi)*ni : (int(gi)+1)*ni]
+		if !existed {
+			copy(dstAcc, srcAcc)
+			t.internAccStrings(dstAcc)
+			continue
+		}
+		mergeGroupAccSlices(t.spec, dstAcc, srcAcc, &t.slab)
 	}
 }
 
-func mergeGroupAccSlices(spec *fastGroupSpec, dst, src []fastGroupAcc) {
+func (t *fastGroupTable) internAccStrings(accs []fastGroupAcc) {
+	for i, fn := range t.spec.fnKinds {
+		if (fn == aggFnMin || fn == aggFnMax) && accs[i].hasMM && isStrCol(t.spec.argTypes[i]) {
+			if fn == aggFnMin {
+				accs[i].minS = t.slab.intern(accs[i].minS)
+			} else {
+				accs[i].maxS = t.slab.intern(accs[i].maxS)
+			}
+		}
+	}
+}
+
+func mergeGroupAccSlices(spec *fastGroupSpec, dst, src []fastGroupAcc, slab *strSlab) {
 	for i, fn := range spec.fnKinds {
 		if fn == aggFnGroupKey {
 			continue
@@ -67,7 +66,10 @@ func mergeGroupAccSlices(spec *fastGroupSpec, dst, src []fastGroupAcc) {
 				d.hasMM = true
 				d.minI, d.maxI = s.minI, s.maxI
 				d.minF, d.maxF = s.minF, s.maxF
-				d.minS, d.maxS = s.minS, s.maxS
+				if isStrCol(dt) {
+					d.minS = slab.intern(s.minS)
+					d.maxS = slab.intern(s.maxS)
+				}
 			} else if isIntType(dt) {
 				if s.minI < d.minI {
 					d.minI = s.minI
@@ -84,10 +86,10 @@ func mergeGroupAccSlices(spec *fastGroupSpec, dst, src []fastGroupAcc) {
 				}
 			} else {
 				if s.minS < d.minS {
-					d.minS = s.minS
+					d.minS = slab.intern(s.minS)
 				}
 				if s.maxS > d.maxS {
-					d.maxS = s.maxS
+					d.maxS = slab.intern(s.maxS)
 				}
 			}
 		}
@@ -95,7 +97,7 @@ func mergeGroupAccSlices(spec *fastGroupSpec, dst, src []fastGroupAcc) {
 }
 
 func (t *fastGroupTable) materialize(having parser.Expression) [][]any {
-	var rows [][]any
+	rows := make([][]any, 0, t.rowCount())
 	emit := func(isNull bool, keyI int64, keyS string, accs []fastGroupAcc) {
 		out := buildFastGroupRow(t.spec, isNull, keyI, keyS, accs)
 		if having != nil {
@@ -110,9 +112,16 @@ func (t *fastGroupTable) materialize(having parser.Expression) [][]any {
 		}
 		rows = append(rows, out)
 	}
-	for i := range t.slots {
-		sl := &t.slots[i]
-		emit(false, sl.keyI, sl.keyS, sl.accs)
+	ni := t.numItems
+	for i := 0; i < t.numSlots; i++ {
+		var keyI int64
+		var keyS string
+		if t.spec.isIntKey {
+			keyI = t.keysI[i]
+		} else {
+			keyS = t.keysS[i]
+		}
+		emit(false, keyI, keyS, t.accFlat[i*ni:(i+1)*ni])
 	}
 	if t.hasNull {
 		emit(true, 0, "", t.nullAcc)

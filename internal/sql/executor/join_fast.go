@@ -8,6 +8,7 @@ import (
 type fastJoinState struct {
 	grace       *graceHashState
 	flat        *flatIntHash
+	flatStr     *flatStrHash
 	flatNext    int32
 	buildInt    map[int64][]uint64
 	buildStr    map[string][]uint64
@@ -124,6 +125,10 @@ func buildHashFromChunks(st *fastJoinState, chunks []*BatchChunk, keyCol int) {
 		st.buildInt = m
 		return
 	}
+	if fs := buildFlatStrHash(chunks, keyCol); fs != nil {
+		st.flatStr = fs
+		return
+	}
 	m := make(map[string][]uint64, total)
 	for ci, ch := range chunks {
 		cv := &ch.Columns[keyCol]
@@ -177,6 +182,9 @@ func (h *HashJoinExecutor) nextFastJoin() (*BatchChunk, error) {
 	}
 	if st.flat != nil {
 		return h.nextFlatIntJoin()
+	}
+	if st.flatStr != nil {
+		return h.nextFlatStrJoin()
 	}
 	if h.outChunk == nil {
 		h.outChunk = AllocChunk(h.schema)

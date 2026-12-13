@@ -73,65 +73,69 @@ func (e *Engine) CommitDirectBatch(tableID uint32, rows []BatchRow, checkAbsent 
 		}
 	}
 
-	guard := e.getPKGuard(tableID)
+	ts := e.getTableState(tableID)
+	guard := e.getPKGuardState(ts)
 	if checkAbsent {
-		if err := e.checkBatchAbsentLocked(tableID, rows, clock.Last(), guard); err != nil {
+		if err := e.checkBatchAbsentLocked(ts, rows, clock.Last(), guard); err != nil {
 			unlockAll()
 			return 0, 0, 0, err
 		}
 	}
 
 	commitTS := clock.Now()
-	batch := e.NewBatch()
+	estSz := 32
+	for i := range rows {
+		vLen := len(TombstoneValue)
+		if !rows[i].IsDelete {
+			vLen = len(rows[i].Payload)
+		}
+		estSz += 18 + len(rows[i].PKBytes) + vLen
+	}
+	batch := e.NewBatchWithSize(estSz)
 	if batch == nil {
 		unlockAll()
 		return 0, 0, 0, fmt.Errorf("storage engine is closed")
 	}
 	defer batch.Close()
 
-	var keyBuf [72]byte
 	for i := range rows {
 		r := &rows[i]
-		k := EncodeTableRowKeyInto(keyBuf[:0], tableID, r.PKBytes, commitTS)
 		val := r.Payload
 		if r.IsDelete {
 			val = TombstoneValue
 		}
-		if err := batch.Set(k, val, nil); err != nil {
+		op := batch.SetDeferred(14+len(r.PKBytes), len(val))
+		EncodeTableRowKeyInto(op.Key[:0], tableID, r.PKBytes, commitTS)
+		copy(op.Value, val)
+		if err := op.Finish(); err != nil {
 			unlockAll()
 			return 0, 0, 0, err
 		}
 	}
-	e.markColSnapDirtyInBatch(tableID, batch)
+	e.markColSnapDirtyInBatchState(ts, batch)
 
 	if err := e.ApplyBatch(batch); err != nil {
 		unlockAll()
 		return 0, 0, 0, err
 	}
 
-	epoch := e.getTableEpoch(tableID)
-	for i := range rows {
-		r := &rows[i]
-		val := r.Payload
-		if r.IsDelete {
-			val = TombstoneValue
-		}
-		e.rowCache.Put(tableID, r.PKBytes, commitTS, epoch, val, r.IsDelete, false)
-		if guard != nil {
-			guard.observeKey(r.PKBytes)
-		}
+	epoch := ts.epoch.Load()
+	e.rowCache.PutBatch(tableID, commitTS, epoch, rows)
+	if guard != nil {
+		guard.observeBatch(rows)
 	}
 	e.recordCDCRowBatch(tableID, rows, commitTS)
-	newSeq := e.noteTableWrite(tableID, commitTS)
+	newSeq := ts.noteWrite(commitTS)
 	unlockAll()
 	return newSeq - 1, newSeq, commitTS, nil
 }
 
-func (e *Engine) checkBatchAbsentLocked(tableID uint32, rows []BatchRow, readTS uint64, guard *pkTableGuard) error {
+func (e *Engine) checkBatchAbsentLocked(ts *tableState, rows []BatchRow, readTS uint64, guard *pkTableGuard) error {
 	if guard != nil && guard.all8BatchStrictAscAbsent(rows) {
 		return nil
 	}
-	epoch := e.getTableEpoch(tableID)
+	tableID := ts.id
+	epoch := ts.epoch.Load()
 	var missStack [64]int
 	missIdx := missStack[:0]
 	for i := range rows {
@@ -149,7 +153,6 @@ func (e *Engine) checkBatchAbsentLocked(tableID uint32, rows []BatchRow, readTS 
 		missIdx = append(missIdx, i)
 	}
 	if len(missIdx) == 0 {
-		// Verify intra-batch uniqueness when all keys bypassed Pebble via guard.
 		if len(rows) > 1 && guard != nil && guard.tracked.Load() {
 			if err := checkBatchUniqueOnly(rows); err != nil {
 				return err
@@ -157,38 +160,76 @@ func (e *Engine) checkBatchAbsentLocked(tableID uint32, rows []BatchRow, readTS 
 		}
 		return nil
 	}
+	if len(missIdx) < len(rows) && len(rows) > 1 {
+		if err := checkBatchUniqueOnly(rows); err != nil {
+			return err
+		}
+	}
 	if len(missIdx) > 1 {
-		slices.SortFunc(missIdx, func(a, b int) int {
-			return bytes.Compare(rows[a].PKBytes, rows[b].PKBytes)
-		})
+		sorted := true
 		for k := 1; k < len(missIdx); k++ {
-			if bytes.Equal(rows[missIdx[k-1]].PKBytes, rows[missIdx[k]].PKBytes) {
+			c := bytes.Compare(rows[missIdx[k-1]].PKBytes, rows[missIdx[k]].PKBytes)
+			if c == 0 {
 				return ErrDuplicateKey
+			}
+			if c > 0 {
+				sorted = false
+				break
+			}
+		}
+		if !sorted {
+			slices.SortFunc(missIdx, func(a, b int) int {
+				return bytes.Compare(rows[a].PKBytes, rows[b].PKBytes)
+			})
+			for k := 1; k < len(missIdx); k++ {
+				if bytes.Equal(rows[missIdx[k-1]].PKBytes, rows[missIdx[k]].PKBytes) {
+					return ErrDuplicateKey
+				}
 			}
 		}
 	}
 
-	var prefBuf [6]byte
-	var upBuf [6]byte
-	prefBuf[0] = 't'
-	binary.BigEndian.PutUint32(prefBuf[1:5], tableID)
-	upBuf[0] = 't'
-	binary.BigEndian.PutUint32(upBuf[1:5], tableID)
-	upBuf[5] = 1
-	iter, err := e.NewIter(&pebble.IterOptions{LowerBound: prefBuf[:5], UpperBound: upBuf[:6]})
+	minPK := rows[missIdx[0]].PKBytes
+	maxPK := rows[missIdx[len(missIdx)-1]].PKBytes
+	sc := iterScratchPool.Get().(*iterScratch)
+	var lo, hi []byte
+	if 6+len(minPK) <= len(sc.loBuf) {
+		lo = EncodeRowPrefixInto(sc.loBuf[:0], tableID, minPK)
+	} else {
+		lo = EncodeRowPrefix(tableID, minPK)
+	}
+	if 6+len(maxPK) <= len(sc.hiBuf) {
+		hiPref := EncodeRowPrefixInto(sc.hiBuf[:0], tableID, maxPK)
+		hi = PrefixUpperBoundInto(sc.hiBuf[len(hiPref):len(hiPref)], hiPref)
+		if hi == nil {
+			hi = EncodeTableUpperBound(tableID)
+		}
+	} else {
+		hi = PrefixUpperBound(EncodeRowPrefix(tableID, maxPK))
+		if hi == nil {
+			hi = EncodeTableUpperBound(tableID)
+		}
+	}
+	sc.opts.LowerBound = lo
+	sc.opts.UpperBound = hi
+	iter, err := e.NewIter(&sc.opts)
 	if err != nil {
+		sc.release()
 		return err
 	}
-	defer iter.Close()
+	defer func() {
+		_ = iter.Close()
+		sc.release()
+	}()
 
-	if !iter.First() {
-		return nil
-	}
-
-	var seekBuf [72]byte
 	for _, idx := range missIdx {
 		pk := rows[idx].PKBytes
-		seekKey := EncodeRowPrefixInto(seekBuf[:0], tableID, pk)
+		var seekKey []byte
+		if 6+len(pk) <= len(sc.seekBuf) {
+			seekKey = EncodeRowPrefixInto(sc.seekBuf[:0], tableID, pk)
+		} else {
+			seekKey = EncodeRowPrefix(tableID, pk)
+		}
 		if !iter.SeekGE(seekKey) {
 			return nil
 		}
@@ -202,8 +243,8 @@ func (e *Engine) checkBatchAbsentLocked(tableID uint32, rows []BatchRow, readTS 
 			if !bytes.Equal(kpk, pk) {
 				break
 			}
-			ts, tsErr := ExtractTimestampFromKey(key)
-			if tsErr != nil || !IsVisible(ts, readTS) {
+			tsVal, tsErr := ExtractTimestampFromKey(key)
+			if tsErr != nil || !IsVisible(tsVal, readTS) {
 				iter.Next()
 				continue
 			}
@@ -224,25 +265,31 @@ func encodeColDirtyKey(dst []byte, tableID uint32) []byte {
 }
 
 func (e *Engine) markColSnapDirtyInBatch(tableID uint32, b *pebble.Batch) {
-	ts := e.getTableState(tableID)
+	e.markColSnapDirtyInBatchState(e.getTableState(tableID), b)
+}
+
+func (e *Engine) markColSnapDirtyInBatchState(ts *tableState, b *pebble.Batch) {
 	ts.intentSeq.Add(1)
 	if e.isMem || b == nil {
 		return
 	}
-	if ts.colSaved.Swap(false) {
+	if ts.colSaved.Load() && ts.colSaved.Swap(false) {
 		var dk [8]byte
-		_ = b.Set(encodeColDirtyKey(dk[:0], tableID), []byte{1}, nil)
+		_ = b.Set(encodeColDirtyKey(dk[:0], ts.id), []byte{1}, nil)
 	}
 }
 
 func (e *Engine) markColSnapDirty(tableID uint32) {
-	ts := e.getTableState(tableID)
+	e.markColSnapDirtyState(e.getTableState(tableID))
+}
+
+func (e *Engine) markColSnapDirtyState(ts *tableState) {
 	ts.intentSeq.Add(1)
 	if e.isMem {
 		return
 	}
-	if ts.colSaved.Swap(false) {
+	if ts.colSaved.Load() && ts.colSaved.Swap(false) {
 		var dk [8]byte
-		_ = e.Set(encodeColDirtyKey(dk[:0], tableID), []byte{1})
+		_ = e.Set(encodeColDirtyKey(dk[:0], ts.id), []byte{1})
 	}
 }

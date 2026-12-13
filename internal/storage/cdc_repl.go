@@ -246,39 +246,47 @@ func (e *Engine) recordCDCEntry(entry CDCEntry) {
 	e.recordCDCEntries([]CDCEntry{entry})
 }
 
+func appendPendingRowCDC(dst []CDCEntry, r PendingRow, commitTS uint64) []CDCEntry {
+	var pl []byte
+	if !r.IsDelete {
+		pl = r.Payload
+	}
+	return append(dst, CDCEntry{TableID: r.TableID, PKBytes: r.PKBytes, Payload: pl, IsDelete: r.IsDelete, CommitTS: commitTS, Op: CDCOpRow})
+}
+
+func appendPendingIdxCDC(dst []CDCEntry, idx PendingIndexOp, commitTS uint64) []CDCEntry {
+	k := EncodeIndexKey(idx.TableID, idx.IndexID, idx.IndexedBytes, idx.PKBytes, commitTS)
+	var val []byte
+	if idx.IsDelete {
+		val = TombstoneValue
+	}
+	return append(dst, CDCEntry{TableID: idx.TableID, PKBytes: k, Payload: val, IsDelete: idx.IsDelete, CommitTS: commitTS, Op: CDCOpIndex})
+}
+
 func (e *Engine) recordCDCTxnBatch(rows map[string]PendingRow, idxs map[string]pendingIndexOp, commitTS uint64) {
 	if e.cdc == nil || (len(rows) == 0 && len(idxs) == 0) {
 		return
 	}
 	entries := make([]CDCEntry, 0, len(rows)+len(idxs))
 	for _, r := range rows {
-		var pl []byte
-		if !r.IsDelete {
-			pl = r.Payload
-		}
-		entries = append(entries, CDCEntry{
-			TableID:  r.TableID,
-			PKBytes:  r.PKBytes,
-			Payload:  pl,
-			IsDelete: r.IsDelete,
-			CommitTS: commitTS,
-			Op:       CDCOpRow,
-		})
+		entries = appendPendingRowCDC(entries, r, commitTS)
 	}
 	for _, idx := range idxs {
-		k := EncodeIndexKey(idx.TableID, idx.IndexID, idx.IndexedBytes, idx.PKBytes, commitTS)
-		var val []byte
-		if idx.IsDelete {
-			val = TombstoneValue
-		}
-		entries = append(entries, CDCEntry{
-			TableID:  idx.TableID,
-			PKBytes:  k,
-			Payload:  val,
-			IsDelete: idx.IsDelete,
-			CommitTS: commitTS,
-			Op:       CDCOpIndex,
-		})
+		entries = appendPendingIdxCDC(entries, idx, commitTS)
+	}
+	e.recordCDCEntries(entries)
+}
+
+func (e *Engine) recordCDCSliceBatch(rows []PendingRow, idxs []PendingIndexOp, commitTS uint64) {
+	if e.cdc == nil || (len(rows) == 0 && len(idxs) == 0) {
+		return
+	}
+	entries := make([]CDCEntry, 0, len(rows)+len(idxs))
+	for _, r := range rows {
+		entries = appendPendingRowCDC(entries, r, commitTS)
+	}
+	for _, idx := range idxs {
+		entries = appendPendingIdxCDC(entries, idx, commitTS)
 	}
 	e.recordCDCEntries(entries)
 }

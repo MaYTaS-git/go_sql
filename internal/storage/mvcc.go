@@ -31,10 +31,10 @@ func NewClock() *Clock {
 
 // Now returns the next strictly monotonic timestamp via a single atomic increment or HLC pack.
 func (c *Clock) Now() uint64 {
-	if !c.hlcMode.Load() {
-		return c.lastTS.Add(1)
+	if c.hlcMode.Load() {
+		return c.hlcNow()
 	}
-	return c.hlcNow()
+	return c.lastTS.Add(1)
 }
 
 // Last returns the latest timestamp observed via an atomic load without contending on the cache line.

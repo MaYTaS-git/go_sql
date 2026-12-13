@@ -19,15 +19,15 @@ const (
 )
 
 type fastGroupSpec struct {
-	grpCol    int
-	grpType   catalog.DataType
-	isIntKey  bool
-	isStrKey  bool
-	fnKinds   []uint8
-	argCols   []int
-	argTypes  []catalog.DataType
-	schema    []catalog.Column
-	items     []parser.SelectItem
+	grpCol   int
+	grpType  catalog.DataType
+	isIntKey bool
+	isStrKey bool
+	fnKinds  []uint8
+	argCols  []int
+	argTypes []catalog.DataType
+	schema   []catalog.Column
+	items    []parser.SelectItem
 }
 
 type fastGroupAcc struct {
@@ -43,19 +43,18 @@ type fastGroupAcc struct {
 	hasMM  bool
 }
 
-type fastGroupSlot struct {
-	keyI int64
-	keyS string
-	accs []fastGroupAcc
-}
-
 type fastGroupTable struct {
-	spec    *fastGroupSpec
-	intMap  map[int64]int32
-	strMap  map[string]int32
-	slots   []fastGroupSlot
-	hasNull bool
-	nullAcc []fastGroupAcc
+	spec     *fastGroupSpec
+	numItems int
+	numSlots int
+	intTbl   fastIntMap
+	strTbl   fastStrMap
+	keysI    []int64
+	keysS    []string
+	accFlat  []fastGroupAcc
+	slab     strSlab
+	hasNull  bool
+	nullAcc  []fastGroupAcc
 }
 
 func compileFastGroupSpec(groupBy []parser.Expression, items []parser.SelectItem, childSchema, outSchema []catalog.Column) (*fastGroupSpec, bool) {
@@ -152,134 +151,35 @@ func compileFastGroupSpec(groupBy []parser.Expression, items []parser.SelectItem
 }
 
 func newFastGroupTable(spec *fastGroupSpec) *fastGroupTable {
-	t := &fastGroupTable{spec: spec}
+	t := &fastGroupTable{spec: spec, numItems: len(spec.fnKinds)}
 	if spec.isIntKey {
-		t.intMap = make(map[int64]int32, 64)
+		t.intTbl.init(64)
 	} else {
-		t.strMap = make(map[string]int32, 64)
+		t.strTbl.init(64)
 	}
 	return t
 }
 
-func (t *fastGroupTable) accumulateChunk(chunk *BatchChunk) {
-	n := chunk.Length
-	if n == 0 {
-		return
+func (t *fastGroupTable) rowCount() int {
+	n := t.numSlots
+	if t.hasNull {
+		n++
 	}
-	spec := t.spec
-	gVec := &chunk.Columns[spec.grpCol]
-	gNulls := gVec.Nulls
-	numItems := len(spec.fnKinds)
-
-	for rowIdx := 0; rowIdx < n; rowIdx++ {
-		actual := rowIdx
-		if chunk.HasSel {
-			actual = int(chunk.SelVector[rowIdx])
-		}
-		var accs []fastGroupAcc
-		if gNulls[actual] {
-			if !t.hasNull {
-				t.hasNull = true
-				t.nullAcc = make([]fastGroupAcc, numItems)
-			}
-			accs = t.nullAcc
-		} else if spec.isIntKey {
-			var k int64
-			if spec.grpType == catalog.TypeBool {
-				if gVec.Bools[actual] {
-					k = 1
-				}
-			} else {
-				k = gVec.Int64s[actual]
-			}
-			gIdx, ok := t.intMap[k]
-			if !ok {
-				gIdx = int32(len(t.slots))
-				t.intMap[k] = gIdx
-				t.slots = append(t.slots, fastGroupSlot{keyI: k, accs: make([]fastGroupAcc, numItems)})
-			}
-			accs = t.slots[gIdx].accs
-		} else {
-			k := gVec.Strings[actual]
-			gIdx, ok := t.strMap[k]
-			if !ok {
-				kc := strings.Clone(k)
-				gIdx = int32(len(t.slots))
-				t.strMap[kc] = gIdx
-				t.slots = append(t.slots, fastGroupSlot{keyS: kc, accs: make([]fastGroupAcc, numItems)})
-			}
-			accs = t.slots[gIdx].accs
-		}
-
-		for si := 0; si < numItems; si++ {
-			fn := spec.fnKinds[si]
-			if fn == aggFnGroupKey {
-				continue
-			}
-			acc := &accs[si]
-			if fn == aggFnCountStar {
-				acc.count++
-				continue
-			}
-			cv := &chunk.Columns[spec.argCols[si]]
-			if cv.Nulls[actual] {
-				continue
-			}
-			dt := spec.argTypes[si]
-			switch fn {
-			case aggFnCountCol:
-				acc.count++
-			case aggFnSum, aggFnAvg:
-				if isFloatType(dt) {
-					acc.sum += cv.Float64s[actual]
-				} else {
-					acc.sum += float64(cv.Int64s[actual])
-				}
-				acc.count++
-				acc.hasSum = true
-			case aggFnMin:
-				accMin(acc, cv, actual, dt)
-			case aggFnMax:
-				accMax(acc, cv, actual, dt)
-			}
-		}
-	}
+	return n
 }
 
-func accMin(acc *fastGroupAcc, cv *ColumnVector, row int, dt catalog.DataType) {
-	if isIntType(dt) {
-		v := cv.Int64s[row]
-		if !acc.hasMM || v < acc.minI {
-			acc.minI, acc.hasMM = v, true
-		}
-	} else if isFloatType(dt) {
-		v := cv.Float64s[row]
-		if !acc.hasMM || v < acc.minF {
-			acc.minF, acc.hasMM = v, true
-		}
-	} else {
-		v := cv.Strings[row]
-		if !acc.hasMM || v < acc.minS {
-			acc.minS, acc.hasMM = strings.Clone(v), true
-		}
-	}
+func (t *fastGroupTable) resetForSpill() {
+	t.keysI, t.keysS, t.accFlat = nil, nil, nil
+	t.intTbl.entries, t.strTbl.entries = nil, nil
+	t.slab = strSlab{}
+	t.nullAcc = nil
+	t.numSlots = 0
+	t.hasNull = false
 }
 
-func accMax(acc *fastGroupAcc, cv *ColumnVector, row int, dt catalog.DataType) {
-	if isIntType(dt) {
-		v := cv.Int64s[row]
-		if !acc.hasMM || v > acc.maxI {
-			acc.maxI, acc.hasMM = v, true
-		}
-	} else if isFloatType(dt) {
-		v := cv.Float64s[row]
-		if !acc.hasMM || v > acc.maxF {
-			acc.maxF, acc.hasMM = v, true
-		}
-	} else {
-		v := cv.Strings[row]
-		if !acc.hasMM || v > acc.maxS {
-			acc.maxS, acc.hasMM = strings.Clone(v), true
-		}
+func (t *fastGroupTable) ensureNullAcc() {
+	if !t.hasNull {
+		t.hasNull = true
+		t.nullAcc = make([]fastGroupAcc, t.numItems)
 	}
 }

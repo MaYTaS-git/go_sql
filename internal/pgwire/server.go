@@ -37,6 +37,7 @@ type Server struct {
 	nextPID  atomic.Int32
 	coord    *cluster.Coordinator
 	mu       sync.Mutex
+	cancelMu sync.Mutex
 	closed   bool
 }
 
@@ -60,21 +61,21 @@ func NewServer(cfg *config.Config, cat *catalog.Catalog, engine *storage.Engine,
 }
 
 func (s *Server) registerSessionCancel(pid, secret int32, cancel context.CancelFunc) {
-	s.mu.Lock()
+	s.cancelMu.Lock()
 	s.cancels[pid] = cancelTarget{secret: secret, cancel: cancel}
-	s.mu.Unlock()
+	s.cancelMu.Unlock()
 }
 
 func (s *Server) unregisterSessionCancel(pid int32) {
-	s.mu.Lock()
+	s.cancelMu.Lock()
 	delete(s.cancels, pid)
-	s.mu.Unlock()
+	s.cancelMu.Unlock()
 }
 
 func (s *Server) triggerCancel(pid, secret int32) {
-	s.mu.Lock()
+	s.cancelMu.Lock()
 	tgt, ok := s.cancels[pid]
-	s.mu.Unlock()
+	s.cancelMu.Unlock()
 	if ok && tgt.secret == secret && tgt.cancel != nil {
 		tgt.cancel()
 	}

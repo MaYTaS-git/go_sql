@@ -15,9 +15,23 @@ func WriteDataChunk(w io.Writer, chunk *executor.BatchChunk, cols []catalog.Colu
 	if chunk == nil || chunk.Length == 0 {
 		return nil
 	}
+	return WriteDataChunkRange(w, chunk, 0, chunk.Length, cols, formats, scratch)
+}
+
+// WriteDataChunkRange serializes rows [startRow, endRow) of chunk into batched PG DataRow ('D') frames.
+func WriteDataChunkRange(w io.Writer, chunk *executor.BatchChunk, startRow, endRow int, cols []catalog.Column, formats []int16, scratch *[]byte) error {
+	if chunk == nil || startRow >= endRow || startRow >= chunk.Length {
+		return nil
+	}
+	if startRow < 0 {
+		startRow = 0
+	}
+	if endRow > chunk.Length {
+		endRow = chunk.Length
+	}
 	numCols := len(chunk.Columns)
 	if numCols > 32 {
-		for i := 0; i < chunk.Length; i++ {
+		for i := startRow; i < endRow; i++ {
 			if err := WriteDataRowFromChunk(w, chunk, i, cols, formats, scratch); err != nil {
 				return err
 			}
@@ -35,7 +49,7 @@ func WriteDataChunk(w io.Writer, chunk *executor.BatchChunk, cols []catalog.Colu
 
 	buf := (*scratch)[:0]
 	var tmp [64]byte
-	for rowIdx := 0; rowIdx < chunk.Length; rowIdx++ {
+	for rowIdx := startRow; rowIdx < endRow; rowIdx++ {
 		actual := rowIdx
 		if chunk.HasSel {
 			actual = int(chunk.SelVector[rowIdx])
@@ -152,9 +166,7 @@ func appendChunkCellWire(buf []byte, chunk *executor.BatchChunk, cv *executor.Co
 		buf = binary.BigEndian.AppendUint32(buf, uint32(len(raw)))
 		return append(buf, raw...)
 	case catalog.TypeVector:
-		vecStr := formatVectorText(cv.Vectors[actual])
-		buf = binary.BigEndian.AppendUint32(buf, uint32(len(vecStr)))
-		return append(buf, vecStr...)
+		return appendVectorTextWire(buf, cv.Vectors[actual])
 	default:
 		v := chunk.GetValue(colIdx, rowIdx)
 		if fmtCode == 1 {

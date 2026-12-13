@@ -2,7 +2,6 @@ package pgwire
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"io"
 	"net"
@@ -76,6 +75,7 @@ type Session struct {
 	RowScratch       []byte
 	RowRawBuf        []byte
 	RowBuf           []any
+	ProjBuf          []any
 	Reader           *bufio.Reader
 	Conn             net.Conn
 	FlushFn          func() error
@@ -86,6 +86,8 @@ type Session struct {
 	stmtOrder        []string
 	rowDescSlots     [4]rowDescEntry
 	rowDescNext      int
+	pointSlots       [8]sessionPointEntry
+	pointNext        int
 }
 
 const (
@@ -94,9 +96,11 @@ const (
 )
 
 type rowDescEntry struct {
-	tableID uint32
-	epoch   uint64
-	frame   []byte
+	tableID  uint32
+	epoch    uint64
+	projHash uint64
+	colCount uint16
+	frame    []byte
 }
 
 func allZeroFormats(formats []int16) bool {
@@ -119,22 +123,21 @@ func (s *Session) WritePointRowDesc(w io.Writer, tbl *catalog.Table, outCols []c
 			_, err := w.Write(prep.FastRowDesc)
 			return err
 		}
-		if tbl != nil && colIdx == nil && len(outCols) == len(tbl.Columns) {
+		if tbl != nil {
+			h := hashColIdx(tbl.ID, colIdx)
+			cc := uint16(len(outCols))
 			for i := range s.rowDescSlots {
 				e := &s.rowDescSlots[i]
-				if e.tableID == tbl.ID && e.epoch == epoch && len(e.frame) > 0 {
+				if e.tableID == tbl.ID && e.epoch == epoch && e.projHash == h && e.colCount == cc && len(e.frame) > 0 {
 					_, err := w.Write(e.frame)
 					return err
 				}
 			}
-			var buf bytes.Buffer
-			if err := WriteRowDescriptionFormats(&buf, outCols, nil); err == nil {
-				frame := buf.Bytes()
-				s.rowDescSlots[s.rowDescNext&3] = rowDescEntry{tableID: tbl.ID, epoch: epoch, frame: frame}
-				s.rowDescNext++
-				_, err = w.Write(frame)
-				return err
-			}
+			frame := appendRowDescriptionFormats(nil, outCols, nil)
+			s.rowDescSlots[s.rowDescNext&3] = rowDescEntry{tableID: tbl.ID, epoch: epoch, projHash: h, colCount: cc, frame: frame}
+			s.rowDescNext++
+			_, err := w.Write(frame)
+			return err
 		}
 	}
 	return WriteRowDescriptionFormats(w, outCols, formats)
@@ -199,7 +202,16 @@ func (s *Session) deallocateStmt(name string, all bool) {
 		s.stmtOrder = s.stmtOrder[:0]
 		return
 	}
+	if _, ok := s.Statements[name]; !ok {
+		return
+	}
 	delete(s.Statements, name)
+	for i := len(s.stmtOrder) - 1; i >= 0; i-- {
+		if s.stmtOrder[i] == name {
+			s.stmtOrder = append(s.stmtOrder[:i], s.stmtOrder[i+1:]...)
+			break
+		}
+	}
 }
 
 func (s *Session) putPortal(name string, p *Portal) bool {

@@ -23,9 +23,14 @@ func handleParse(w io.Writer, payload []byte, session *Session) {
 
 	numParams := int(binary.BigEndian.Uint16(payload[off : off+2]))
 	off += 2
+	var explicitStack [16]uint32
 	var explicitOIDs []uint32
 	if numParams > 0 {
-		explicitOIDs = make([]uint32, numParams)
+		if numParams <= len(explicitStack) {
+			explicitOIDs = explicitStack[:numParams]
+		} else {
+			explicitOIDs = make([]uint32, numParams)
+		}
 		for i := range numParams {
 			if off+4 > len(payload) {
 				break
@@ -33,8 +38,6 @@ func handleParse(w io.Writer, payload []byte, session *Session) {
 			explicitOIDs[i] = binary.BigEndian.Uint32(payload[off : off+4])
 			off += 4
 		}
-	} else {
-		off += 0
 	}
 
 	trimmed := strings.TrimSpace(query)
@@ -60,10 +63,28 @@ func handleParse(w io.Writer, payload []byte, session *Session) {
 		}
 	}
 
+	var targetTable string
+	switch s := ast.(type) {
+	case *parser.SelectStmt:
+		targetTable = s.From
+	case *parser.InsertStmt:
+		targetTable = s.TableName
+	case *parser.UpdateStmt:
+		targetTable = s.TableName
+	case *parser.DeleteStmt:
+		targetTable = s.TableName
+	}
+	var resolvedTbl *catalog.Table
+	if targetTable != "" && session.Catalog != nil {
+		if t, tErr := session.Catalog.GetTable(session.Database, targetTable); tErr == nil {
+			resolvedTbl = t
+		}
+	}
+
 	maxParam := planner.MaxParamIndex(ast)
 	paramCount := max(numParams, maxParam)
-	inferredOIDs := inferParamOIDs(ast, session.Database, session.Catalog, paramCount, explicitOIDs)
-	resCols := previewResultCols(trimmed, ast, session)
+	inferredOIDs := inferParamOIDsWithTable(ast, resolvedTbl, session.Database, session.Catalog, paramCount, explicitOIDs)
+	resCols := previewResultColsWithTable(trimmed, ast, resolvedTbl, session)
 
 	prep := &PreparedStmt{
 		Name:       stmtName,
@@ -73,14 +94,8 @@ func handleParse(w io.Writer, payload []byte, session *Session) {
 		ParamOIDs:  inferredOIDs,
 		ResultCols: resCols,
 	}
-	if sel, ok := ast.(*parser.SelectStmt); ok && sel.From != "" {
-		_, _ = ensureFastTable(prep, sel.From, session.Database, session)
-	} else if ins, ok := ast.(*parser.InsertStmt); ok && ins.TableName != "" {
-		_, _ = ensureFastTable(prep, ins.TableName, session.Database, session)
-	} else if upd, ok := ast.(*parser.UpdateStmt); ok && upd.TableName != "" {
-		_, _ = ensureFastTable(prep, upd.TableName, session.Database, session)
-	} else if del, ok := ast.(*parser.DeleteStmt); ok && del.TableName != "" {
-		_, _ = ensureFastTable(prep, del.TableName, session.Database, session)
+	if resolvedTbl != nil && session.Catalog != nil {
+		precompilePreparedTable(prep, resolvedTbl, session.Catalog.Epoch())
 	}
 	session.putStatement(stmtName, prep)
 	_ = WriteParseComplete(w)

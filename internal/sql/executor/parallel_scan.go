@@ -188,16 +188,7 @@ func (p *ParallelScanExecutor) Next() (*BatchChunk, error) {
 	}
 	if p.useCache {
 		if p.cacheChunk == nil {
-			cols := p.table.Columns
-			c := &BatchChunk{
-				Capacity:  DefaultBatchSize,
-				Columns:   make([]ColumnVector, len(cols)),
-				SelVector: make([]uint16, DefaultBatchSize),
-			}
-			for i, col := range cols {
-				c.Columns[i].Type = col.Type
-			}
-			p.cacheChunk = c
+			p.cacheChunk = allocBorrowChunk(p.table.Columns)
 		}
 		for p.cachedPos < len(p.cached) {
 			src := p.cached[p.cachedPos]
@@ -291,6 +282,7 @@ func (p *ParallelScanExecutor) Close() error {
 	}
 	p.closed = true
 	p.cleanupState()
+	freeBorrowChunk(p.cacheChunk)
 	p.cacheChunk = nil
 	return nil
 }

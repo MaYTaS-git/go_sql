@@ -1,9 +1,9 @@
 package executor
 
 import (
-	"bytes"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 )
 
 // BuildBulk constructs the HNSW graph over many vectors concurrently using fine-grained per-node mutexes
@@ -79,6 +79,12 @@ func (h *HNSWIndex) buildBulkLocked(pks [][]byte, rawVecs [][]float64) {
 	h.pkMap = make(map[string]int32, n)
 	h.nodeMu = make([]sync.Mutex, n)
 
+	pkBytes := 0
+	for _, srcIdx := range keep {
+		pkBytes += len(pks[srcIdx])
+	}
+	pkArena := make([]byte, pkBytes)
+	pkOff := 0
 	for id, srcIdx := range keep {
 		lvl := h.nextRandLevel()
 		h.levels[id] = uint8(lvl)
@@ -89,9 +95,17 @@ func (h *HNSWIndex) buildBulkLocked(pks [][]byte, rawVecs [][]float64) {
 			}
 			h.upper[id] = up
 		}
-		pkClone := bytes.Clone(pks[srcIdx])
-		h.nodePKs[id] = pkClone
-		h.pkMap[string(pkClone)] = int32(id)
+		rawPK := pks[srcIdx]
+		if len(rawPK) > 0 {
+			pkSlice := pkArena[pkOff : pkOff+len(rawPK) : pkOff+len(rawPK)]
+			copy(pkSlice, rawPK)
+			pkOff += len(rawPK)
+			h.nodePKs[id] = pkSlice
+			h.pkMap[unsafe.String(&pkSlice[0], len(pkSlice))] = int32(id)
+		} else {
+			h.nodePKs[id] = []byte{}
+			h.pkMap[""] = int32(id)
+		}
 	}
 
 	// Parallelize float64 -> normalized float32 copy & conversion.

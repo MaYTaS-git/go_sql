@@ -42,8 +42,17 @@ func (e *Engine) restoreColSnapsOnOpen() {
 
 	for iter.First(); iter.Valid(); {
 		k := iter.Key()
+		if len(k) >= 5 && k[0] == 'c' && (len(k) != 6 || k[5] != 0) {
+			// Skip orphaned chunks/dirty markers straight to next table header.
+			tid := binary.BigEndian.Uint32(k[1:5])
+			var nextHdr [6]byte
+			nextHdr[0] = 'c'
+			binary.BigEndian.PutUint32(nextHdr[1:5], tid+1)
+			nextHdr[5] = 0
+			iter.SeekGE(nextHdr[:])
+			continue
+		}
 		if len(k) != 6 || k[0] != 'c' || k[5] != 0 {
-			// Skip chunks and dirty markers directly to next table header when possible.
 			iter.Next()
 			continue
 		}
@@ -58,12 +67,6 @@ func (e *Engine) restoreColSnapsOnOpen() {
 				ts.commitSeq.Store(seq)
 				ts.maxTS.Store(maxTS)
 				ts.colSaved.Store(true)
-				for {
-					cur := e.maxSeenTS.Load()
-					if cur >= maxTS || e.maxSeenTS.CompareAndSwap(cur, maxTS) {
-						break
-					}
-				}
 			} else if derr == nil && cl != nil {
 				_ = cl.Close()
 			}
@@ -196,10 +199,26 @@ func (e *Engine) ReadColSnapshot(tableID uint32) ([]byte, [][]byte, bool) {
 	return hdr, chunks, true
 }
 
-// NewClockAt creates a clock guaranteed to advance beyond persisted timestamps after restart.
+// NewClockFromEngine creates a clock guaranteed to advance beyond persisted timestamps after restart.
 func NewClockFromEngine(eng *Engine) *Clock {
 	c := NewClock()
 	maxSeen := eng.maxSeenTS.Load()
+	for i := range eng.tblFast {
+		if ts := eng.tblFast[i].Load(); ts != nil {
+			if m := ts.maxTS.Load(); m > maxSeen {
+				maxSeen = m
+			}
+		}
+	}
+	if eng.hasTblOver.Load() {
+		eng.tblOverMu.RLock()
+		for _, ts := range eng.tblOver {
+			if m := ts.maxTS.Load(); m > maxSeen {
+				maxSeen = m
+			}
+		}
+		eng.tblOverMu.RUnlock()
+	}
 	now := uint64(time.Now().UnixNano())
 	if maxSeen >= now {
 		c.AdvanceTo(maxSeen)

@@ -50,10 +50,12 @@ type Txn struct {
 	singleRow    PendingRow
 	singlePKBuf  [64]byte
 	singleValBuf [256]byte
-	slabPage     []byte
-	pendingRows  map[string]PendingRow
-	pendingIdx   map[string]pendingIndexOp
-	undoLog      []undoEntry
+	slabPage           []byte
+	pendingRows        map[string]PendingRow
+	pendingIdx         map[string]pendingIndexOp
+	pendingIdxVal      map[string]map[string]bool
+	pendingIdxValDirty bool
+	undoLog            []undoEntry
 	savepoints   []savepointMark
 	mu           sync.Mutex
 }
@@ -168,9 +170,10 @@ func (tx *Txn) promoteSingleLocked() {
 	if tx.pendingRows == nil {
 		tx.pendingRows = make(map[string]PendingRow, 4)
 	}
-	pkCopy := bytes.Clone(tx.singleRow.PKBytes)
-	plCopy := bytes.Clone(tx.singleRow.Payload)
-	mapKey := string(EncodeRowPrefix(tx.singleRow.TableID, pkCopy))
+	pkCopy := tx.cloneIntoSlab(tx.singleRow.PKBytes)
+	plCopy := tx.cloneIntoSlab(tx.singleRow.Payload)
+	var keyBuf [64]byte
+	mapKey := string(EncodeRowPrefixInto(keyBuf[:0], tx.singleRow.TableID, pkCopy))
 	tx.pendingRows[mapKey] = PendingRow{
 		TableID:  tx.singleRow.TableID,
 		PKBytes:  pkCopy,
@@ -194,6 +197,8 @@ func (tx *Txn) Rollback() error {
 	tx.pendingRows = nil
 	tx.slabPage = nil
 	tx.pendingIdx = nil
+	tx.pendingIdxVal = nil
+	tx.pendingIdxValDirty = false
 	tx.undoLog = nil
 	tx.savepoints = nil
 	wasExp := tx.explicit

@@ -166,11 +166,10 @@ func (db *DB) Query(ctx context.Context, query string, args ...any) (*Rows, erro
 	}
 	cols := plan.Schema()
 	return &Rows{
-		plan:    plan,
-		txn:     txn,
-		cols:    cols,
-		rowBuf:  make([]any, len(cols)),
-		rowIdx:  -1,
+		plan:   plan,
+		txn:    txn,
+		cols:   cols,
+		rowIdx: -1,
 	}, nil
 }
 

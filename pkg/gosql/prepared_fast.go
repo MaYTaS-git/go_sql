@@ -2,6 +2,7 @@ package gosql
 
 import (
 	"encoding/binary"
+	"strings"
 
 	"gosql/internal/catalog"
 	"gosql/internal/sql/executor"
@@ -9,6 +10,61 @@ import (
 	"gosql/internal/sql/planner"
 	"gosql/internal/storage"
 )
+
+func (s *Stmt) compilePKWhere(tbl *catalog.Table, where parser.Expression) bool {
+	if tbl == nil || where == nil || len(tbl.PrimaryKey) != 1 {
+		return false
+	}
+	pkIdx := tbl.PKColIndex()
+	if pkIdx < 0 {
+		return false
+	}
+	binOp, ok := where.(*parser.BinaryOpExpr)
+	if !ok || (binOp.Op != "=" && binOp.Op != "==") {
+		return false
+	}
+	var cr *parser.ColumnRefExpr
+	var valEx parser.Expression
+	if c, ok := binOp.Left.(*parser.ColumnRefExpr); ok {
+		cr, valEx = c, binOp.Right
+	} else if c, ok := binOp.Right.(*parser.ColumnRefExpr); ok {
+		cr, valEx = c, binOp.Left
+	} else {
+		return false
+	}
+	pkCol := &tbl.Columns[pkIdx]
+	if !strings.EqualFold(cr.Name, pkCol.Name) {
+		return false
+	}
+	s.pkColIdx = pkIdx
+	s.pkColType = pkCol.Type
+	switch e := valEx.(type) {
+	case *parser.ParamExpr:
+		if e.Index >= 1 {
+			s.pointPKParam = e.Index - 1
+			s.pointCompiled = true
+			return true
+		}
+	case *parser.LiteralExpr:
+		if b := encodeKeyTypedInto(nil, pkCol.Type, e.Value); len(b) > 0 {
+			s.pointPKLit = b
+			s.pointPKParam = -1
+			s.pointCompiled = true
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Stmt) resolveCompiledPK(dst []byte, args []any) []byte {
+	if s.pointPKParam >= 0 {
+		if s.pointPKParam >= len(args) {
+			return nil
+		}
+		return encodeKeyTypedInto(dst, s.pkColType, args[s.pointPKParam])
+	}
+	return s.pointPKLit
+}
 
 func (s *Stmt) compileFastInsert(tbl *catalog.Table, ins *parser.InsertStmt, posLen int) {
 	s.fastCompile = false

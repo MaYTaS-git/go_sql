@@ -27,19 +27,23 @@ type Stmt struct {
 	isFastIns  bool
 	insPos     [32]int
 	insPosLen  int
-	hasPKCol    bool
-	hasHNSW     bool
-	pkColIdx    int
-	pkSlot      int
-	pkColType   catalog.DataType
-	slotCount   int
-	fastCompile bool
-	slotMode    [32]uint8 // 0=null, 1=lit, 2=param, 3=serial
-	slotParam   [32]int
-	slotLit     [32]any
-	slotNullable [32]bool
-	slotSerial   [32]bool
-	argParam    [32]int
+	hasPKCol      bool
+	hasHNSW       bool
+	pkColIdx      int
+	pkSlot        int
+	pkColType     catalog.DataType
+	slotCount     int
+	fastCompile   bool
+	pointCompiled bool
+	isPointDel    bool
+	pointPKParam  int
+	pointPKLit    []byte
+	slotMode      [32]uint8 // 0=null, 1=lit, 2=param, 3=serial
+	slotParam     [32]int
+	slotLit       [32]any
+	slotNullable  [32]bool
+	slotSerial    [32]bool
+	argParam      [32]int
 }
 
 // Prepare compiles and caches metadata for query so repeated Exec/Query calls avoid parsing and catalog lookups.
@@ -58,108 +62,15 @@ func (db *DB) Prepare(ctx context.Context, query string) (*Stmt, error) {
 	return s, nil
 }
 
-func (s *Stmt) refreshMetadata() {
-	curEpoch := s.db.cat.Epoch()
-	if s.tbl != nil && s.epoch == curEpoch {
-		return
-	}
-	s.epoch = curEpoch
-	s.tbl = nil
-	s.isPointSel = false
-	s.isFastIns = false
-
-	switch st := s.ast.(type) {
-	case *parser.SelectStmt:
-		if st.From == "" || st.FromSubquery != nil || len(st.CTEs) > 0 || len(st.Joins) > 0 ||
-			len(st.GroupBy) > 0 || st.Having != nil || len(st.OrderBy) > 0 || st.Union != nil ||
-			sHasSelectDisqualifiers(st) || st.Where == nil {
-			return
-		}
-		tbl, err := s.db.cat.GetTable("postgres", st.From)
-		if err != nil || len(tbl.Columns) > 32 {
-			return
-		}
-		outCols, colIdx, ok := resolveProjInto(tbl, st.Items, nil, nil)
-		if !ok {
-			return
-		}
-		s.tbl = tbl
-		s.outCols = outCols
-		s.colIdx = colIdx
-		s.isPointSel = true
-	case *parser.InsertStmt:
-		if st.OnConflict != nil || len(st.Returning) > 0 || len(st.Values) != 1 {
-			return
-		}
-		tbl, err := s.db.cat.GetTable("postgres", st.TableName)
-		if err != nil || hasNonHNSWIndexes(tbl) || len(tbl.Columns) > 32 || len(tbl.PrimaryKey) != 1 {
-			return
-		}
-		pkIdx := tbl.PKColIndex()
-		if pkIdx < 0 {
-			return
-		}
-		posLen := 0
-		if len(st.Columns) > 0 {
-			if len(st.Columns) != len(st.Values[0]) {
-				return
-			}
-			for _, cname := range st.Columns {
-				_, idx, found := tbl.GetColumn(cname)
-				if !found {
-					return
-				}
-				s.insPos[posLen] = idx
-				posLen++
-			}
-		} else {
-			posLen = len(tbl.Columns)
-			if len(st.Values[0]) != posLen {
-				return
-			}
-			for i := 0; i < posLen; i++ {
-				s.insPos[i] = i
-			}
-		}
-		s.tbl = tbl
-		s.insPosLen = posLen
-		s.hasPKCol = true
-		s.hasHNSW = hasOnlyHNSWIndex(tbl)
-		s.pkColIdx = pkIdx
-		s.pkSlot = tbl.GetSlot(pkIdx)
-		s.pkColType = tbl.Columns[pkIdx].Type
-		s.slotCount = tbl.SlotCount()
-		s.compileFastInsert(tbl, st, posLen)
-		s.isFastIns = true
-	}
-}
-
-func (s *Stmt) ensureFresh() (*catalog.Table, []catalog.Column, []int, bool, bool) {
-	cur := s.db.cat.Epoch()
-	s.mu.RLock()
-	if s.tbl != nil && s.epoch == cur {
-		tbl, cols, idx, pt, fi := s.tbl, s.outCols, s.colIdx, s.isPointSel, s.isFastIns
-		s.mu.RUnlock()
-		return tbl, cols, idx, pt, fi
-	}
-	s.mu.RUnlock()
-
-	s.mu.Lock()
-	if s.tbl == nil || s.epoch != cur {
-		s.refreshMetadata()
-	}
-	tbl, cols, idx, pt, fi := s.tbl, s.outCols, s.colIdx, s.isPointSel, s.isFastIns
-	s.mu.Unlock()
-	return tbl, cols, idx, pt, fi
-}
-
 // QueryRowScan executes a prepared single-row PK lookup and scans directly into dest with zero heap allocations.
 func (s *Stmt) QueryRowScan(args []any, dest ...any) (bool, error) {
-	tbl, outCols, colIdx, isPoint, _ := s.ensureFresh()
+	var pkBuf [64]byte
+	tbl, outCols, colIdx, isPoint, pk := s.ensureFreshSelect(pkBuf[:0], args)
 	if isPoint {
-		sel := s.ast.(*parser.SelectStmt)
-		var pkBuf [64]byte
-		pk := planner.ExtractSinglePKBytesParamsInto(pkBuf[:0], tbl, sel.Where, args)
+		if pk == nil {
+			sel := s.ast.(*parser.SelectStmt)
+			pk = planner.ExtractSinglePKBytesParamsInto(pkBuf[:0], tbl, sel.Where, args)
+		}
 		if pk != nil {
 			var rawBuf [128]byte
 			raw, found, err := s.db.engine.GetRawRowInto(tbl.ID, pk, s.db.clock.Last(), rawBuf[:0])
@@ -183,12 +94,16 @@ func (s *Stmt) QueryRowScan(args []any, dest ...any) (bool, error) {
 // Query executes the prepared SELECT statement.
 func (s *Stmt) Query(ctx context.Context, args ...any) (*Rows, error) {
 	_ = ctx
-	tbl, _, _, isPoint, _ := s.ensureFresh()
 	sel, ok := s.ast.(*parser.SelectStmt)
 	if !ok {
 		return nil, fmt.Errorf("Query requires a SELECT statement")
 	}
+	var pkBuf [64]byte
+	tbl, outCols, colIdx, isPoint, pk := s.ensureFreshSelect(pkBuf[:0], args)
 	if isPoint {
+		if pk != nil {
+			return s.db.execPointQueryCompiled(tbl, outCols, colIdx, sel.Items, pk)
+		}
 		if r, handled, err := s.db.execPointQueryTable(tbl, sel.Items, sel.Where, args); handled {
 			return r, err
 		}
@@ -226,6 +141,18 @@ func (s *Stmt) Exec(ctx context.Context, args ...any) (int64, error) {
 		if ok {
 			return affected, err
 		}
+	}
+	var delPKBuf [64]byte
+	if delTbl, pk := s.ensureFreshDeletePK(delPKBuf[:0], args); delTbl != nil && pk != nil {
+		deleted, dErr := s.db.engine.DeleteCommittedRowIfExists(delTbl.ID, pk, s.db.clock)
+		if dErr != nil {
+			return 0, dErr
+		}
+		if !deleted {
+			return 0, nil
+		}
+		planner.GlobalStats.AdjustRowDelta(delTbl.ID, -1)
+		return 1, nil
 	}
 	stmt := s.ast
 	if len(args) > 0 {

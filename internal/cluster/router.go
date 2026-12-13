@@ -1,9 +1,11 @@
 package cluster
 
 import (
-	"fmt"
+	"slices"
 	"sort"
+	"strconv"
 	"sync"
+	"sync/atomic"
 )
 
 // ShardPlacement identifies the leader and replica node addresses owning a shard.
@@ -18,13 +20,19 @@ type ringEntry struct {
 	node string
 }
 
+type routerSnap struct {
+	nodes []string
+	ring  []ringEntry
+}
+
 // ShardRouter implements consistent hashing and table+PK key routing across cluster nodes.
 type ShardRouter struct {
-	mu        sync.RWMutex
+	mu        sync.Mutex
 	numShards int
 	vnodes    int
 	nodes     []string
 	ring      []ringEntry
+	snap      atomic.Pointer[routerSnap]
 }
 
 // NewShardRouter initializes a consistent-hash shard router with numShards virtual partitions.
@@ -35,27 +43,46 @@ func NewShardRouter(numShards, vnodes int) *ShardRouter {
 	if vnodes <= 0 {
 		vnodes = 32
 	}
-	return &ShardRouter{
+	r := &ShardRouter{
 		numShards: numShards,
 		vnodes:    vnodes,
 	}
+	r.snap.Store(&routerSnap{})
+	return r
+}
+
+func (r *ShardRouter) publishSnapLocked() {
+	r.snap.Store(&routerSnap{
+		nodes: append([]string(nil), r.nodes...),
+		ring:  append([]ringEntry(nil), r.ring...),
+	})
 }
 
 // AddNode registers a cluster node onto the consistent hash ring.
 func (r *ShardRouter) AddNode(addr string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, n := range r.nodes {
-		if n == addr {
-			return
-		}
+	if slices.Contains(r.nodes, addr) {
+		return
 	}
 	r.nodes = append(r.nodes, addr)
+	var keyBuf [96]byte
 	for v := 0; v < r.vnodes; v++ {
-		key := fmt.Sprintf("%s#%d", addr, v)
-		r.ring = append(r.ring, ringEntry{hash: fnv64([]byte(key)), node: addr})
+		kb := append(keyBuf[:0], addr...)
+		kb = append(kb, '#')
+		kb = strconv.AppendInt(kb, int64(v), 10)
+		r.ring = append(r.ring, ringEntry{hash: fnv64(kb), node: addr})
 	}
-	sort.Slice(r.ring, func(i, j int) bool { return r.ring[i].hash < r.ring[j].hash })
+	slices.SortFunc(r.ring, func(a, b ringEntry) int {
+		if a.hash < b.hash {
+			return -1
+		}
+		if a.hash > b.hash {
+			return 1
+		}
+		return 0
+	})
+	r.publishSnapLocked()
 }
 
 // RemoveNode removes a node from the consistent hash ring.
@@ -76,14 +103,13 @@ func (r *ShardRouter) RemoveNode(addr string) {
 		}
 	}
 	r.ring = filteredRing
+	r.publishSnapLocked()
 }
 
 // Nodes returns a snapshot copy of all registered cluster node addresses.
 func (r *ShardRouter) Nodes() []string {
-	r.mu.RLock()
-	out := append([]string(nil), r.nodes...)
-	r.mu.RUnlock()
-	return out
+	s := r.snap.Load()
+	return append([]string(nil), s.nodes...)
 }
 
 // RouteKey deterministically maps (tableID, pkBytes) to a shard ID and replica node placement.
@@ -91,32 +117,47 @@ func (r *ShardRouter) RouteKey(tableID uint32, pkBytes []byte, repFactor int) Sh
 	h := fnv64TableKey(tableID, pkBytes)
 	shardID := int(h % uint64(r.numShards))
 
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if len(r.ring) == 0 || len(r.nodes) == 0 {
+	s := r.snap.Load()
+	if len(s.ring) == 0 || len(s.nodes) == 0 {
 		return ShardPlacement{ShardID: shardID}
 	}
 	if repFactor <= 0 {
 		repFactor = 1
-	}
-	if repFactor > len(r.nodes) {
-		repFactor = len(r.nodes)
+	} else if repFactor > len(s.nodes) {
+		repFactor = len(s.nodes)
 	}
 
-	idx := sort.Search(len(r.ring), func(i int) bool { return r.ring[i].hash >= h })
-	if idx == len(r.ring) {
+	idx := sort.Search(len(s.ring), func(i int) bool { return s.ring[i].hash >= h })
+	if idx == len(s.ring) {
 		idx = 0
 	}
 
-	leader := r.ring[idx].node
-	seen := map[string]struct{}{leader: {}}
-	var replicas []string
-	for off := 1; off < len(r.ring) && len(seen) < repFactor; off++ {
-		cand := r.ring[(idx+off)%len(r.ring)].node
-		if _, exists := seen[cand]; !exists {
-			seen[cand] = struct{}{}
-			replicas = append(replicas, cand)
+	leader := s.ring[idx].node
+	if repFactor == 1 {
+		return ShardPlacement{ShardID: shardID, Leader: leader}
+	}
+	var seenBuf [8]string
+	seenSlice := append(seenBuf[:0], leader)
+	var seenMap map[string]struct{}
+	if repFactor > len(seenBuf) {
+		seenMap = make(map[string]struct{}, repFactor)
+		seenMap[leader] = struct{}{}
+	}
+	replicas := make([]string, 0, repFactor-1)
+	for off := 1; off < len(s.ring) && len(replicas)+1 < repFactor; off++ {
+		cand := s.ring[(idx+off)%len(s.ring)].node
+		if seenMap != nil {
+			if _, exists := seenMap[cand]; exists {
+				continue
+			}
+			seenMap[cand] = struct{}{}
+		} else {
+			if slices.Contains(seenSlice, cand) {
+				continue
+			}
+			seenSlice = append(seenSlice, cand)
 		}
+		replicas = append(replicas, cand)
 	}
 	return ShardPlacement{
 		ShardID:  shardID,

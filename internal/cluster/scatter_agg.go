@@ -3,6 +3,7 @@ package cluster
 import (
 	"fmt"
 	"strings"
+	"unsafe"
 
 	"gosql/internal/catalog"
 	"gosql/internal/sql/executor"
@@ -128,22 +129,18 @@ func (c *Coordinator) execDistributedAgg(db string, sel *parser.SelectStmt, read
 	groups := make(map[string]*groupState)
 	var orderKeys []string
 
+	kb := make([]byte, 0, 64)
 	mergeInto := func(row []any) {
-		var kb strings.Builder
-		grp := make([]any, nGrp)
-		for i := 0; i < nGrp; i++ {
-			grp[i] = row[i]
-			if i > 0 {
-				kb.WriteByte(0x1F)
-			}
-			kb.WriteString(fmt.Sprint(row[i]))
-		}
-		k := kb.String()
-		gs := groups[k]
+		kb = appendClusterKey(kb[:0], row[:nGrp])
+		kv := unsafe.String(unsafe.SliceData(kb), len(kb))
+		gs := groups[kv]
 		if gs == nil {
+			grp := make([]any, nGrp)
+			copy(grp, row[:nGrp])
+			ko := string(kb)
 			gs = &groupState{grpVals: grp, aggs: make([]any, len(specs)), cnts: make([]int64, len(specs))}
-			groups[k] = gs
-			orderKeys = append(orderKeys, k)
+			groups[ko] = gs
+			orderKeys = append(orderKeys, ko)
 		}
 		for i, sp := range specs {
 			v := row[sp.pIdxA]

@@ -82,7 +82,7 @@ func (c *Coordinator) callShard(addr string, op uint8, hlc uint64, pay []byte) (
 }
 
 func (c *Coordinator) execSQLShard(addr, db, sqlStr string, readHLC uint64) (ShardResult, error) {
-	var pay []byte
+	pay := make([]byte, 0, 8+len(db)+len(sqlStr))
 	pay = appendLPString(pay, db)
 	pay = appendLPString(pay, sqlStr)
 	return c.callShard(addr, shardOpExecSQL, readHLC, pay)
@@ -90,6 +90,10 @@ func (c *Coordinator) execSQLShard(addr, db, sqlStr string, readHLC uint64) (Sha
 
 func (c *Coordinator) execSQLAllShards(db, sqlStr string, readHLC uint64) ([]ShardResult, error) {
 	n := len(c.nodes)
+	if n == 1 {
+		res, err := c.execSQLShard(c.nodes[0], db, sqlStr, readHLC)
+		return []ShardResult{res}, err
+	}
 	results := make([]ShardResult, n)
 	errs := make([]error, n)
 	var wg sync.WaitGroup

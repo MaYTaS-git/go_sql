@@ -115,10 +115,9 @@ func WriteRowDescription(w io.Writer, cols []catalog.Column) error {
 	return WriteRowDescriptionFormats(w, cols, nil)
 }
 
-// WriteRowDescriptionFormats writes RowDescription ('T') with optional per-column format codes.
-func WriteRowDescriptionFormats(w io.Writer, cols []catalog.Column, formats []int16) error {
-	var stack [512]byte
-	buf := stack[:0]
+// appendRowDescriptionFormats appends RowDescription ('T') frame bytes to dst.
+func appendRowDescriptionFormats(buf []byte, cols []catalog.Column, formats []int16) []byte {
+	start := len(buf)
 	buf = append(buf, TypeRowDescription, 0, 0, 0, 0)
 	buf = binary.BigEndian.AppendUint16(buf, uint16(len(cols)))
 
@@ -143,7 +142,14 @@ func WriteRowDescriptionFormats(w io.Writer, cols []catalog.Column, formats []in
 		buf = append(buf, fieldBuf[:]...)
 	}
 
-	binary.BigEndian.PutUint32(buf[1:5], uint32(len(buf)-1))
+	binary.BigEndian.PutUint32(buf[start+1:start+5], uint32(len(buf)-start-1))
+	return buf
+}
+
+// WriteRowDescriptionFormats writes RowDescription ('T') with optional per-column format codes.
+func WriteRowDescriptionFormats(w io.Writer, cols []catalog.Column, formats []int16) error {
+	var stack [512]byte
+	buf := appendRowDescriptionFormats(stack[:0], cols, formats)
 	_, err := w.Write(buf)
 	return err
 }
@@ -165,6 +171,39 @@ func buildCmdCompleteFrame(tag string) []byte {
 	binary.BigEndian.PutUint32(buf[1:5], uint32(4+len(tag)+1))
 	copy(buf[5:], tag)
 	return buf
+}
+
+// WriteCommandCompleteCount writes CommandComplete ('C', "<prefix> <count>\0") without string allocation.
+func WriteCommandCompleteCount(w io.Writer, prefix string, count int) error {
+	if count == 1 {
+		switch prefix {
+		case "SELECT":
+			_, err := w.Write(frameCmdSelect1)
+			return err
+		case "INSERT 0":
+			_, err := w.Write(frameCmdInsert1)
+			return err
+		case "UPDATE":
+			_, err := w.Write(frameCmdUpdate1)
+			return err
+		case "DELETE":
+			_, err := w.Write(frameCmdDelete1)
+			return err
+		}
+	} else if count == 0 && prefix == "SELECT" {
+		_, err := w.Write(frameCmdSelect0)
+		return err
+	}
+	var stack [64]byte
+	buf := stack[:0]
+	buf = append(buf, TypeCommandComplete, 0, 0, 0, 0)
+	buf = append(buf, prefix...)
+	buf = append(buf, ' ')
+	buf = strconv.AppendInt(buf, int64(count), 10)
+	buf = append(buf, 0)
+	binary.BigEndian.PutUint32(buf[1:5], uint32(len(buf)-1))
+	_, err := w.Write(buf)
+	return err
 }
 
 // WriteCommandComplete writes CommandComplete ('C', tag\0).

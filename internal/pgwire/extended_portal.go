@@ -93,7 +93,7 @@ func handleClose(w io.Writer, payload []byte, session *Session) {
 	off := 1
 	name, _ := readCString(payload, &off)
 	if kind == 'S' {
-		delete(session.Statements, name)
+		session.deallocateStmt(name, false)
 	} else if kind == 'P' {
 		session.closePortal(name)
 	}

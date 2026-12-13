@@ -1,8 +1,10 @@
 package backup
 
 import (
+	"bufio"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,11 +14,12 @@ import (
 )
 
 // DumpDatabase streams complete SQL DDL and DML for all tables in a database to out.
-func DumpDatabase(cat *catalog.Catalog, engine *storage.Engine, dbName string, out io.Writer) error {
+func DumpDatabase(cat *catalog.Catalog, engine *storage.Engine, dbName string, rawOut io.Writer) error {
 	tables, err := cat.ListTables(dbName)
 	if err != nil {
 		return err
 	}
+	out := bufio.NewWriterSize(rawOut, 64*1024)
 
 	fmt.Fprintf(out, "-- ====================================================================\n")
 	fmt.Fprintf(out, "-- GoSQL Database Dump\n")
@@ -75,7 +78,8 @@ func DumpDatabase(cat *catalog.Catalog, engine *storage.Engine, dbName string, o
 		}
 
 		rowBuf := make([]any, len(tbl.Columns))
-		var insertBatch []string
+		var batchBuf []byte
+		batchRows := 0
 
 		for {
 			chunk, err := scan.Next()
@@ -84,61 +88,88 @@ func DumpDatabase(cat *catalog.Catalog, engine *storage.Engine, dbName string, o
 			}
 			for r := 0; r < chunk.Length; r++ {
 				chunk.GetRow(r, rowBuf)
-				valStrs := make([]string, len(rowBuf))
-				for c, v := range rowBuf {
-					valStrs[c] = formatSQLValue(v)
+				if batchRows == 0 {
+					batchBuf = append(batchBuf[:0], "INSERT INTO "...)
+					batchBuf = append(batchBuf, tbl.Name...)
+					batchBuf = append(batchBuf, " VALUES\n  ("...)
+				} else {
+					batchBuf = append(batchBuf, ",\n  ("...)
 				}
-				insertBatch = append(insertBatch, "("+strings.Join(valStrs, ", ")+")")
+				for c, v := range rowBuf {
+					if c > 0 {
+						batchBuf = append(batchBuf, ", "...)
+					}
+					batchBuf = appendSQLValue(batchBuf, v)
+				}
+				batchBuf = append(batchBuf, ')')
+				batchRows++
 
-				if len(insertBatch) >= 100 {
-					fmt.Fprintf(out, "INSERT INTO %s VALUES\n  %s;\n", tbl.Name, strings.Join(insertBatch, ",\n  "))
-					insertBatch = insertBatch[:0]
+				if batchRows >= 100 {
+					batchBuf = append(batchBuf, ";\n"...)
+					_, _ = out.Write(batchBuf)
+					batchRows = 0
 				}
 			}
 		}
 
-		if len(insertBatch) > 0 {
-			fmt.Fprintf(out, "INSERT INTO %s VALUES\n  %s;\n", tbl.Name, strings.Join(insertBatch, ",\n  "))
+		if batchRows > 0 {
+			batchBuf = append(batchBuf, ";\n"...)
+			_, _ = out.Write(batchBuf)
 		}
 
 		_ = scan.Close()
 		_ = txn.Rollback()
-		fmt.Fprintf(out, "\n")
+		_, _ = out.WriteString("\n")
 	}
 
-	fmt.Fprintf(out, "-- Dump complete.\n")
-	return nil
+	_, _ = out.WriteString("-- Dump complete.\n")
+	return out.Flush()
 }
 
-func formatSQLValue(v any) string {
+func appendSQLValue(dst []byte, v any) []byte {
 	if v == nil {
-		return "NULL"
+		return append(dst, "NULL"...)
 	}
 	switch val := v.(type) {
 	case string:
-		escaped := strings.ReplaceAll(val, "'", "''")
-		return fmt.Sprintf("'%s'", escaped)
+		dst = append(dst, '\'')
+		if strings.IndexByte(val, '\'') < 0 {
+			dst = append(dst, val...)
+		} else {
+			for i := 0; i < len(val); i++ {
+				if val[i] == '\'' {
+					dst = append(dst, '\'', '\'')
+				} else {
+					dst = append(dst, val[i])
+				}
+			}
+		}
+		return append(dst, '\'')
 	case bool:
 		if val {
-			return "true"
+			return append(dst, "true"...)
 		}
-		return "false"
-	case int, int32, int64:
-		return fmt.Sprintf("%d", val)
-	case float32, float64:
-		return fmt.Sprintf("%v", val)
+		return append(dst, "false"...)
+	case int:
+		return strconv.AppendInt(dst, int64(val), 10)
+	case int32:
+		return strconv.AppendInt(dst, int64(val), 10)
+	case int64:
+		return strconv.AppendInt(dst, val, 10)
+	case float32:
+		return strconv.AppendFloat(dst, float64(val), 'g', -1, 32)
+	case float64:
+		return strconv.AppendFloat(dst, val, 'g', -1, 64)
 	case []float64:
-		var sb strings.Builder
-		sb.WriteString("'[")
+		dst = append(dst, "'["...)
 		for i, f := range val {
 			if i > 0 {
-				sb.WriteString(", ")
+				dst = append(dst, ", "...)
 			}
-			sb.WriteString(fmt.Sprintf("%v", f))
+			dst = strconv.AppendFloat(dst, f, 'g', -1, 64)
 		}
-		sb.WriteString("]'")
-		return sb.String()
+		return append(dst, "]'"...)
 	default:
-		return fmt.Sprintf("'%v'", val)
+		return fmt.Appendf(dst, "'%v'", val)
 	}
 }

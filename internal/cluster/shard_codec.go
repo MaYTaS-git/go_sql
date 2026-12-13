@@ -111,7 +111,10 @@ func readLPBytes(b []byte, pos *int) ([]byte, bool) {
 }
 
 func encodeShardResult(res ShardResult) []byte {
-	var b []byte
+	return encodeShardResultInto(make([]byte, 0, 128), res)
+}
+
+func encodeShardResultInto(b []byte, res ShardResult) []byte {
 	b = appendLPString(b, res.ErrStr)
 	b = appendLPString(b, res.SQLState)
 	b = appendLPString(b, res.Tag)

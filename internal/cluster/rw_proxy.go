@@ -163,8 +163,9 @@ func (p *RWProxy) pickReplica() (int, string) {
 }
 
 func isDDLSQL(sql string) bool {
-	tok := strings.ToUpper(firstSQLToken(trimLeadingComments(sql)))
-	return tok == "CREATE" || tok == "ALTER" || tok == "DROP" || tok == "TRUNCATE"
+	tok := firstSQLToken(trimLeadingComments(sql))
+	return strings.EqualFold(tok, "CREATE") || strings.EqualFold(tok, "ALTER") ||
+		strings.EqualFold(tok, "DROP") || strings.EqualFold(tok, "TRUNCATE")
 }
 
 func isReadOnlySelectSQL(sql string) bool {
@@ -176,9 +177,8 @@ func isReadOnlySelectSQL(sql string) bool {
 	if !strings.EqualFold(first, "SELECT") && !strings.EqualFold(first, "WITH") {
 		return false
 	}
-	// Reject multi-statement batches and SELECT ... FOR UPDATE / mutating DML inside CTEs.
+	// Reject multi-statement batches and SELECT ... FOR UPDATE / mutating DML inside CTEs in one zero-alloc pass.
 	inSingle := false
-	hasStmtSemi := false
 	for i := 0; i < len(s); i++ {
 		ch := s[i]
 		if ch == '\'' {
@@ -192,18 +192,49 @@ func isReadOnlySelectSQL(sql string) bool {
 			if strings.TrimSpace(s[i+1:]) != "" {
 				return false
 			}
-			hasStmtSemi = true
 			break
 		}
-	}
-	_ = hasStmtSemi
-	upper := strings.ToUpper(s)
-	for _, kw := range []string{"INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "TRUNCATE", "COPY", "FOR "} {
-		if containsWordOutsideQuotes(upper, kw) {
-			return false
+		if (i == 0 || !isIdentCharFold(s[i-1])) && isIdentStartFold(ch) {
+			j := i + 1
+			for j < len(s) && isIdentCharFold(s[j]) {
+				j++
+			}
+			word := s[i:j]
+			switch len(word) {
+			case 3:
+				if strings.EqualFold(word, "FOR") && j < len(s) && s[j] == ' ' {
+					return false
+				}
+			case 4:
+				if strings.EqualFold(word, "DROP") || strings.EqualFold(word, "COPY") {
+					return false
+				}
+			case 5:
+				if strings.EqualFold(word, "ALTER") {
+					return false
+				}
+			case 6:
+				if strings.EqualFold(word, "INSERT") || strings.EqualFold(word, "UPDATE") ||
+					strings.EqualFold(word, "DELETE") || strings.EqualFold(word, "CREATE") {
+					return false
+				}
+			case 8:
+				if strings.EqualFold(word, "TRUNCATE") {
+					return false
+				}
+			}
+			i = j - 1
 		}
 	}
 	return true
+}
+
+func isIdentStartFold(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+func isIdentCharFold(b byte) bool {
+	return isIdentStartFold(b) || (b >= '0' && b <= '9')
 }
 
 func trimLeadingComments(s string) string {
@@ -229,34 +260,8 @@ func trimLeadingComments(s string) string {
 
 func firstSQLToken(s string) string {
 	i := 0
-	for i < len(s) && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') || s[i] == '_') {
+	for i < len(s) && isIdentStartFold(s[i]) {
 		i++
 	}
 	return s[:i]
-}
-
-func containsWordOutsideQuotes(upper, kw string) bool {
-	inSingle := false
-	for i := 0; i <= len(upper)-len(kw); i++ {
-		if upper[i] == '\'' {
-			inSingle = !inSingle
-			continue
-		}
-		if inSingle {
-			continue
-		}
-		if strings.HasPrefix(upper[i:], kw) {
-			leftOK := i == 0 || !isIdentChar(upper[i-1])
-			rightIdx := i + len(kw)
-			rightOK := kw[len(kw)-1] == ' ' || rightIdx >= len(upper) || !isIdentChar(upper[rightIdx])
-			if leftOK && rightOK {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func isIdentChar(b byte) bool {
-	return (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }

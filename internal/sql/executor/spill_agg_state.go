@@ -1,14 +1,13 @@
 package executor
 
 import (
-	"fmt"
-	"strings"
+	"unsafe"
 
 	"gosql/internal/catalog"
 )
 
 func (gs *groupAggSpillState) writeSavedGroup(key string, grp *aggGroup) error {
-	p := hashKeyBucket([]byte(key))
+	p := hashKeyString(key)
 	rec := make([]any, 0, 4+len(grp.firstRow)+len(grp.states)*7)
 	rec = append(rec, "__GSTATE__", key, int64(len(grp.firstRow)))
 	rec = append(rec, grp.firstRow...)
@@ -59,10 +58,13 @@ func convertFastGroupAccs(spec *fastGroupSpec, accs []fastGroupAcc, baseStates [
 func spillFastGroupTable(gs *groupAggSpillState, tbl *fastGroupTable, a *AggregateExecutor, childSchema []catalog.Column) error {
 	spec := tbl.spec
 	baseStates := a.initGroupStates(childSchema)
+	var keyBuf [64]byte
+	var keyTmp [1]any
 	flushOne := func(keyVal any, accs []fastGroupAcc) error {
 		row := make([]any, len(childSchema))
 		row[spec.grpCol] = keyVal
-		key := fmt.Sprintf("%v|", keyVal)
+		keyTmp[0] = keyVal
+		key := string(appendDistinctKey(keyBuf[:0], keyTmp[:]))
 		return gs.writeSavedGroup(key, &aggGroup{
 			firstRow: row,
 			states:   convertFastGroupAccs(spec, accs, baseStates),
@@ -73,23 +75,24 @@ func spillFastGroupTable(gs *groupAggSpillState, tbl *fastGroupTable, a *Aggrega
 			return err
 		}
 	}
-	for i := range tbl.slots {
-		sl := &tbl.slots[i]
+	ni := tbl.numItems
+	for i := 0; i < tbl.numSlots; i++ {
+		accs := tbl.accFlat[i*ni : (i+1)*ni]
 		var kv any
 		if spec.isIntKey {
 			if spec.grpType == catalog.TypeBool {
-				kv = sl.keyI != 0
+				kv = tbl.keysI[i] != 0
 			} else {
-				kv = sl.keyI
+				kv = tbl.keysI[i]
 			}
 		} else {
-			kv = sl.keyS
+			kv = tbl.keysS[i]
 		}
-		if err := flushOne(kv, sl.accs); err != nil {
+		if err := flushOne(kv, accs); err != nil {
 			return err
 		}
 	}
-	tbl.slots, tbl.intMap, tbl.strMap = nil, nil, nil
+	tbl.resetForSpill()
 	return nil
 }
 
@@ -97,6 +100,8 @@ func (a *AggregateExecutor) runFastGroupBudget(spec *fastGroupSpec, childSchema 
 	tbl := newFastGroupTable(spec)
 	var gs *groupAggSpillState
 	rowBuf := make([]any, len(childSchema))
+	keyBytes := make([]byte, 0, 64)
+	var keyTmp [1]any
 	for {
 		chunk, err := a.child.Next()
 		if err != nil {
@@ -109,7 +114,9 @@ func (a *AggregateExecutor) runFastGroupBudget(spec *fastGroupSpec, childSchema 
 		if gs != nil {
 			for r := 0; r < chunk.Length; r++ {
 				chunk.GetRow(r, rowBuf)
-				if err := gs.writeRawRow(fmt.Sprintf("%v|", rowBuf[spec.grpCol]), rowBuf); err != nil {
+				keyTmp[0] = rowBuf[spec.grpCol]
+				keyBytes = appendDistinctKey(keyBytes[:0], keyTmp[:])
+				if err := gs.writeRawRow(string(keyBytes), rowBuf); err != nil {
 					gs.close()
 					return err
 				}
@@ -117,7 +124,7 @@ func (a *AggregateExecutor) runFastGroupBudget(spec *fastGroupSpec, childSchema 
 			continue
 		}
 		tbl.accumulateChunk(chunk)
-		if int64(len(tbl.slots))*96 > budget {
+		if int64(tbl.numSlots)*96 > budget {
 			if gs, err = newGroupAggSpill(len(childSchema)); err != nil {
 				return err
 			}
@@ -133,7 +140,12 @@ func (a *AggregateExecutor) runFastGroupBudget(spec *fastGroupSpec, childSchema 
 		a.spill = gs
 		return nil
 	}
-	a.rows = tbl.materialize(a.having)
+	if a.having != nil {
+		a.rows = tbl.materialize(a.having)
+		return nil
+	}
+	a.fastTbl = tbl
+	a.fastPos = 0
 	return nil
 }
 
@@ -141,7 +153,8 @@ func (a *AggregateExecutor) runGenericGroupBudget(childSchema []catalog.Column, 
 	groups := make(map[string]*aggGroup)
 	groupOrder := make([]string, 0, 64)
 	rowBuf := make([]any, len(childSchema))
-	var keyBuf strings.Builder
+	keyVals := make([]any, len(a.groupBy))
+	keyBytes := make([]byte, 0, 64)
 	var gs *groupAggSpillState
 
 	for {
@@ -155,27 +168,27 @@ func (a *AggregateExecutor) runGenericGroupBudget(childSchema []catalog.Column, 
 		}
 		for r := 0; r < chunk.Length; r++ {
 			chunk.GetRow(r, rowBuf)
-			keyBuf.Reset()
-			for _, gExpr := range a.groupBy {
-				v, _ := EvalRow(gExpr, childSchema, rowBuf)
-				keyBuf.WriteString(fmt.Sprintf("%v|", v))
+			for gi, gExpr := range a.groupBy {
+				keyVals[gi], _ = EvalRow(gExpr, childSchema, rowBuf)
 			}
-			key := keyBuf.String()
+			keyBytes = appendDistinctKey(keyBytes[:0], keyVals)
+			keyView := unsafe.String(unsafe.SliceData(keyBytes), len(keyBytes))
 			if gs != nil {
-				if err := gs.writeRawRow(key, rowBuf); err != nil {
+				if err := gs.writeRawRow(string(keyBytes), rowBuf); err != nil {
 					gs.close()
 					return err
 				}
 				continue
 			}
-			grp, ok := groups[key]
+			grp, ok := groups[keyView]
 			if !ok {
+				keyOwned := string(keyBytes)
 				rowCopy := make([]any, len(rowBuf))
 				copy(rowCopy, rowBuf)
 				CloneRowStrings(rowCopy)
 				grp = &aggGroup{firstRow: rowCopy, states: a.initGroupStates(childSchema)}
-				groups[key] = grp
-				groupOrder = append(groupOrder, key)
+				groups[keyOwned] = grp
+				groupOrder = append(groupOrder, keyOwned)
 				if int64(len(groups))*160 > budget {
 					if gs, err = newGroupAggSpill(len(childSchema)); err != nil {
 						return err

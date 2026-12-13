@@ -130,9 +130,13 @@ func (tx *Txn) putRawLocked(tableID uint32, pkBytes, payload []byte, isDel, owne
 		}
 	}
 	var keyBuf [64]byte
-	mapKey := string(EncodeRowPrefixInto(keyBuf[:0], tableID, pkCopy))
+	prefix := EncodeRowPrefixInto(keyBuf[:0], tableID, pkCopy)
 
-	prev, hadPrev := tx.pendingRows[mapKey]
+	prev, hadPrev := tx.pendingRows[string(prefix)]
+	var mapKey string
+	if tx.explicit || !hadPrev {
+		mapKey = string(prefix)
+	}
 	if tx.explicit {
 		tx.undoLog = append(tx.undoLog, undoEntry{
 			key:     mapKey,
@@ -141,11 +145,16 @@ func (tx *Txn) putRawLocked(tableID uint32, pkBytes, payload []byte, isDel, owne
 		})
 	}
 
-	tx.pendingRows[mapKey] = PendingRow{
+	entry := PendingRow{
 		TableID:  tableID,
 		PKBytes:  pkCopy,
 		Payload:  plCopy,
 		IsDelete: isDel,
+	}
+	if hadPrev {
+		tx.pendingRows[string(prefix)] = entry
+	} else {
+		tx.pendingRows[mapKey] = entry
 	}
 	return nil
 }
@@ -174,9 +183,13 @@ func (tx *Txn) recordIndexOp(tableID, indexID uint32, indexedBytes, pkBytes []by
 		tx.pendingIdx = make(map[string]pendingIndexOp, 4)
 	}
 
-	idxKey := EncodeIndexKey(tableID, indexID, indexedBytes, pkBytes, 0)
-	mapKey := string(idxKey[:len(idxKey)-8])
-	prev, hadPrev := tx.pendingIdx[mapKey]
+	var idxBuf [96]byte
+	prefix := EncodeIndexEntryPrefixInto(idxBuf[:0], tableID, indexID, indexedBytes, pkBytes)
+	prev, hadPrev := tx.pendingIdx[string(prefix)]
+	var mapKey string
+	if tx.explicit || !hadPrev {
+		mapKey = string(prefix)
+	}
 	if tx.explicit {
 		tx.undoLog = append(tx.undoLog, undoEntry{
 			isIndex:   true,
@@ -186,18 +199,33 @@ func (tx *Txn) recordIndexOp(tableID, indexID uint32, indexedBytes, pkBytes []by
 		})
 	}
 
-	tx.pendingIdx[mapKey] = pendingIndexOp{
+	idxSlab := tx.cloneIntoSlab(indexedBytes)
+	pkSlab := tx.cloneIntoSlab(pkBytes)
+	entry := pendingIndexOp{
 		TableID:      tableID,
 		IndexID:      indexID,
-		IndexedBytes: bytes.Clone(indexedBytes),
-		PKBytes:      bytes.Clone(pkBytes),
+		IndexedBytes: idxSlab,
+		PKBytes:      pkSlab,
 		IsDelete:     isDel,
+	}
+	if hadPrev {
+		tx.pendingIdx[string(prefix)] = entry
+	} else {
+		tx.pendingIdx[mapKey] = entry
+	}
+	if !tx.pendingIdxValDirty {
+		tx.recordPendingIdxValLocked(tableID, indexID, idxSlab, pkSlab, isDel)
 	}
 	return nil
 }
 
 // GetRawRow retrieves the raw visible row payload for a primary key without decoding into []any.
 func (tx *Txn) GetRawRow(tableID uint32, pkBytes []byte) ([]byte, bool, error) {
+	return tx.GetRawRowInto(tableID, pkBytes, nil)
+}
+
+// GetRawRowInto retrieves the raw visible row payload into dst when reading committed storage.
+func (tx *Txn) GetRawRowInto(tableID uint32, pkBytes, dst []byte) ([]byte, bool, error) {
 	tx.mu.Lock()
 	if !tx.isActive {
 		tx.mu.Unlock()
@@ -228,7 +256,7 @@ func (tx *Txn) GetRawRow(tableID uint32, pkBytes []byte) ([]byte, bool, error) {
 	readTS := tx.ReadTS
 	tx.mu.Unlock()
 
-	return tx.engine.GetRawRowInto(tableID, pkBytes, readTS, nil)
+	return tx.engine.GetRawRowInto(tableID, pkBytes, readTS, dst)
 }
 
 // GetRow retrieves the visible row version for a specific primary key.

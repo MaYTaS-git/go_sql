@@ -49,7 +49,8 @@ func (e *Engine) vacuumPrefixMVCC(lower, upper []byte, isIndex bool, safeTS uint
 	if err != nil {
 		return 0, err
 	}
-	var toDelete [][]byte
+	var delArena []byte
+	var delLens []int
 	var curKey []byte
 	var sawKeptAtSafe bool
 
@@ -76,38 +77,43 @@ func (e *Engine) vacuumPrefixMVCC(lower, upper []byte, isIndex bool, safeTS uint
 			val := iter.Value()
 			if len(val) == 1 && val[0] == TagTombstone {
 				sawKeptAtSafe = false
-				toDelete = append(toDelete, bytes.Clone(ik))
+				delArena = append(delArena, ik...)
+				delLens = append(delLens, len(ik))
 			} else {
 				sawKeptAtSafe = true
 				continue
 			}
 		} else if !sawKeptAtSafe {
 			// Prior visible version at safeTS was a tombstone: remove older versions too.
-			toDelete = append(toDelete, bytes.Clone(ik))
+			delArena = append(delArena, ik...)
+			delLens = append(delLens, len(ik))
 		} else {
 			// Strictly older superseded version below an already-retained <= safeTS version.
-			toDelete = append(toDelete, bytes.Clone(ik))
+			delArena = append(delArena, ik...)
+			delLens = append(delLens, len(ik))
 		}
-		if len(toDelete) >= batchCap {
+		if len(delLens) >= batchCap {
 			break
 		}
 	}
 	_ = iter.Close()
-	if len(toDelete) == 0 {
+	if len(delLens) == 0 {
 		return 0, nil
 	}
-	b := e.NewBatch()
+	b := e.NewBatchWithSize(len(delArena) + len(delLens)*8)
 	if b == nil {
 		return 0, nil
 	}
 	defer b.Close()
-	for _, k := range toDelete {
-		if err := b.Delete(k, nil); err != nil {
+	off := 0
+	for _, kl := range delLens {
+		if err := b.Delete(delArena[off:off+kl], nil); err != nil {
 			return 0, err
 		}
+		off += kl
 	}
 	if err := e.ApplyBatch(b); err != nil {
 		return 0, err
 	}
-	return len(toDelete), nil
+	return len(delLens), nil
 }

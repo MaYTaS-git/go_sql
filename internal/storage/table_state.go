@@ -18,13 +18,28 @@ type paddedStripe struct {
 }
 
 type tableState struct {
-	id        uint32
-	epoch     atomic.Uint32
+	id      uint32
+	epoch   atomic.Uint32
+	pkGuard atomic.Pointer[pkTableGuard]
+	_       [48]byte // isolate read-mostly metadata from write-hot sequence/timestamp counters
+
 	commitSeq atomic.Uint64
 	maxTS     atomic.Uint64
 	intentSeq atomic.Uint64
 	colSaved  atomic.Bool
-	pkGuard   atomic.Pointer[pkTableGuard]
+	_         [39]byte
+}
+
+func (ts *tableState) noteWrite(commitTS uint64) uint64 {
+	if commitTS > 0 {
+		for {
+			cur := ts.maxTS.Load()
+			if cur >= commitTS || ts.maxTS.CompareAndSwap(cur, commitTS) {
+				break
+			}
+		}
+	}
+	return ts.commitSeq.Add(1)
 }
 
 func (e *Engine) getTableState(tableID uint32) *tableState {

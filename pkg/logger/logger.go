@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -52,9 +53,16 @@ func ParseLevel(lvlStr string) Level {
 
 // Logger provides structured, leveled, and colorized logging.
 type Logger struct {
-	mu     sync.RWMutex
-	level  Level
+	mu     sync.Mutex
+	level  atomic.Int32
 	writer io.Writer
+}
+
+var logBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 256)
+		return &b
+	},
 }
 
 // Global logger instance.
@@ -62,44 +70,47 @@ var DefaultLogger = New(os.Stdout, LevelInfo)
 
 // New creates a new Logger.
 func New(w io.Writer, level Level) *Logger {
-	return &Logger{
-		writer: w,
-		level:  level,
-	}
+	l := &Logger{writer: w}
+	l.level.Store(int32(level))
+	return l
 }
 
 // SetLevel dynamically updates the logging level at runtime.
 func (l *Logger) SetLevel(level Level) {
-	l.mu.Lock()
-	l.level = level
-	l.mu.Unlock()
+	l.level.Store(int32(level))
 }
 
 // GetLevel returns the current active log level.
 func (l *Logger) GetLevel() Level {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	return l.level
+	return Level(l.level.Load())
 }
 
 func (l *Logger) log(level Level, tag, color, format string, args ...any) {
-	l.mu.RLock()
-	if level < l.level {
-		l.mu.RUnlock()
+	if int32(level) < l.level.Load() {
 		return
 	}
-	w := l.writer
-	l.mu.RUnlock()
-
-	ts := time.Now().Format("2006/01/02 15:04:05")
-	msg := fmt.Sprintf(format, args...)
-
-	// ANSI color codes: Reset=\033[0m
-	output := fmt.Sprintf("%s \033[%sm[%s]\033[0m %s\n", ts, color, tag, msg)
+	bp := logBufPool.Get().(*[]byte)
+	buf := time.Now().AppendFormat((*bp)[:0], "2006/01/02 15:04:05")
+	buf = append(buf, " \033["...)
+	buf = append(buf, color...)
+	buf = append(buf, "m["...)
+	buf = append(buf, tag...)
+	buf = append(buf, "]\033[0m "...)
+	if len(args) == 0 {
+		buf = append(buf, format...)
+	} else {
+		buf = fmt.Appendf(buf, format, args...)
+	}
+	buf = append(buf, '\n')
 
 	l.mu.Lock()
-	_, _ = fmt.Fprint(w, output)
+	_, _ = l.writer.Write(buf)
 	l.mu.Unlock()
+
+	if cap(buf) <= 8192 {
+		*bp = buf[:0]
+		logBufPool.Put(bp)
+	}
 }
 
 // Debug logs debug messages (Cyan).

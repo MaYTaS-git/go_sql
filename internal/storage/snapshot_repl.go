@@ -104,6 +104,8 @@ func (e *Engine) ApplySnapshotChunk(pairs [][2][]byte, clock *Clock) error {
 	}
 	b := e.db.NewBatch()
 	var maxTS uint64
+	var lastTID uint32
+	var lastMaxTS uint64
 	for _, kv := range pairs {
 		k := kv[0]
 		_ = b.Set(k, kv[1], nil)
@@ -113,8 +115,21 @@ func (e *Engine) ApplySnapshotChunk(pairs [][2][]byte, clock *Clock) error {
 				maxTS = ts
 			}
 			tid := binary.BigEndian.Uint32(k[1:5])
-			e.noteTableWrite(tid, ts)
+			if tid == lastTID {
+				if ts > lastMaxTS {
+					lastMaxTS = ts
+				}
+			} else {
+				if lastTID != 0 {
+					e.noteTableWrite(lastTID, lastMaxTS)
+				}
+				lastTID = tid
+				lastMaxTS = ts
+			}
 		}
+	}
+	if lastTID != 0 {
+		e.noteTableWrite(lastTID, lastMaxTS)
 	}
 	err := b.Commit(pebble.NoSync)
 	_ = b.Close()

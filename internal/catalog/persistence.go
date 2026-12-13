@@ -15,17 +15,38 @@ type StorageKV interface {
 	Set(key, value []byte) error
 }
 
-// Serialize serializes the catalog databases and tables to JSON.
+// Serialize serializes the catalog databases and tables to JSON without holding Catalog.mu during encoding.
 func (c *Catalog) Serialize() ([]byte, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	for _, db := range c.Databases {
-		for _, tbl := range db.Tables {
-			tbl.AutoIncr = tbl.autoSeq.Load()
+	dbs := make(map[string]*Database, len(c.Databases))
+	for dbName, db := range c.Databases {
+		tbls := make(map[string]*Table, len(db.Tables))
+		for tName, tbl := range db.Tables {
+			tbls[tName] = &Table{
+				ID:           tbl.ID,
+				Name:         tbl.Name,
+				Columns:      tbl.Columns,
+				PrimaryKey:   tbl.PrimaryKey,
+				ShardKey:     tbl.ShardKey,
+				Indexes:      tbl.Indexes,
+				NextColumnID: tbl.NextColumnID,
+				NextIndexID:  tbl.NextIndexID,
+				NumSlots:     tbl.NumSlots,
+				AutoIncr:     tbl.autoSeq.Load(),
+			}
+		}
+		dbs[dbName] = &Database{
+			Name:        db.Name,
+			Tables:      tbls,
+			NextTableID: db.NextTableID,
 		}
 	}
-	return json.Marshal(c)
+	snap := Catalog{
+		NextGlobalTableID: c.NextGlobalTableID,
+		Databases:         dbs,
+	}
+	c.mu.Unlock()
+	return json.Marshal(&snap)
 }
 
 // RestoreFromBytes restores databases and tables from serialized bytes.
@@ -74,6 +95,7 @@ func (c *Catalog) RestoreFromBytes(data []byte) error {
 		}
 		c.NextGlobalTableID = maxID
 		c.epoch.Add(1)
+		c.publishSnapshotLocked()
 	}
 	return nil
 }

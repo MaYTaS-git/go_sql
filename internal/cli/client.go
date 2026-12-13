@@ -23,9 +23,10 @@ type QueryResult struct {
 
 // Client connects to GoSQL over PostgreSQL wire protocol v3.
 type Client struct {
-	conn   net.Conn
-	reader *bufio.Reader
-	writer *bufio.Writer
+	conn    net.Conn
+	reader  *bufio.Reader
+	writer  *bufio.Writer
+	recvBuf []byte
 }
 
 // Connect establishes a connection to GoSQL server.
@@ -35,11 +36,15 @@ func Connect(host string, port int, user, database, password string) (*Client, e
 	if err != nil {
 		return nil, fmt.Errorf("could not connect to GoSQL server at %s: %w", addr, err)
 	}
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
 
 	c := &Client{
-		conn:   conn,
-		reader: bufio.NewReader(conn),
-		writer: bufio.NewWriter(conn),
+		conn:    conn,
+		reader:  bufio.NewReaderSize(conn, 64*1024),
+		writer:  bufio.NewWriterSize(conn, 64*1024),
+		recvBuf: make([]byte, 0, 4096),
 	}
 
 	if err := c.handshake(user, database, password); err != nil {
@@ -129,7 +134,8 @@ func (c *Client) ExecuteQuery(query string) *QueryResult {
 	var lenBuf [4]byte
 	binary.BigEndian.PutUint32(lenBuf[:], uint32(4+len(query)+1))
 	c.writer.Write(lenBuf[:])
-	c.writer.WriteString(query + "\x00")
+	c.writer.WriteString(query)
+	c.writer.WriteByte(0)
 	if err := c.writer.Flush(); err != nil {
 		res.Error = err
 		return res
@@ -148,8 +154,13 @@ func (c *Client) ExecuteQuery(query string) *QueryResult {
 			res.Error = err
 			return res
 		}
-		length := binary.BigEndian.Uint32(lBuf[:])
-		body := make([]byte, length-4)
+		need := int(binary.BigEndian.Uint32(lBuf[:])) - 4
+		if cap(c.recvBuf) < need {
+			c.recvBuf = make([]byte, need)
+		} else {
+			c.recvBuf = c.recvBuf[:need]
+		}
+		body := c.recvBuf
 		if _, err := io.ReadFull(c.reader, body); err != nil {
 			res.Error = err
 			return res

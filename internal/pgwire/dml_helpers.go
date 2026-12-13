@@ -18,72 +18,6 @@ type scannedRow struct {
 	vals    []any
 }
 
-func scanLiveTableRows(tbl *catalog.Table, tx *storage.Txn, engine *storage.Engine) ([]scannedRow, error) {
-	prefix := storage.EncodeTablePrefix(tbl.ID)
-	upper := storage.EncodeTableUpperBound(tbl.ID)
-	iter, err := engine.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: upper})
-	if err != nil {
-		return nil, err
-	}
-	defer iter.Close()
-
-	pending := tx.PendingTableRows(tbl.ID)
-	seen := make(map[string]struct{}, len(pending))
-	slotToOut := tbl.GetSlotToOut()
-	readTS := tx.ReadTS
-
-	var rows []scannedRow
-	var lastPK []byte
-
-	for iter.First(); iter.Valid(); iter.Next() {
-		key := iter.Key()
-		if len(key) < 14 {
-			continue
-		}
-		pkBytes := key[6 : len(key)-8]
-		if len(lastPK) > 0 && bytes.Equal(pkBytes, lastPK) {
-			continue
-		}
-		ts, err := storage.ExtractTimestampFromKey(key)
-		if err != nil || !storage.IsVisible(ts, readTS) {
-			continue
-		}
-		lastPK = append(lastPK[:0], pkBytes...)
-
-		if pend, ok := pending[string(pkBytes)]; ok {
-			seen[string(pkBytes)] = struct{}{}
-			if pend.IsDelete {
-				continue
-			}
-			vals := make([]any, len(tbl.Columns))
-			if err := storage.DecodeRowSlotsInto(pend.Payload, slotToOut, vals); err == nil {
-				rows = append(rows, scannedRow{pkBytes: bytes.Clone(pkBytes), vals: vals})
-			}
-			continue
-		}
-
-		val := iter.Value()
-		if len(val) == 1 && val[0] == storage.TagTombstone {
-			continue
-		}
-		vals := make([]any, len(tbl.Columns))
-		if err := storage.DecodeRowSlotsInto(val, slotToOut, vals); err == nil {
-			rows = append(rows, scannedRow{pkBytes: bytes.Clone(pkBytes), vals: vals})
-		}
-	}
-
-	for pkStr, pend := range pending {
-		if _, ok := seen[pkStr]; ok || pend.IsDelete {
-			continue
-		}
-		vals := make([]any, len(tbl.Columns))
-		if err := storage.DecodeRowSlotsInto(pend.Payload, slotToOut, vals); err == nil {
-			rows = append(rows, scannedRow{pkBytes: bytes.Clone(pend.PKBytes), vals: vals})
-		}
-	}
-	return rows, nil
-}
-
 func encodeRowBySlots(tbl *catalog.Table, vals []any) []byte {
 	return encodeRowBySlotsInto(make([]byte, 0, tbl.SlotCount()*10+2), tbl, vals)
 }
@@ -154,45 +88,59 @@ func checkUniqueIndexConflict(tbl *catalog.Table, idx catalog.Index, idxBytes, m
 	if !idx.IsUnique || len(idxBytes) == 0 {
 		return false, nil, nil
 	}
-	if pendRows := tx.PendingTableRows(tbl.ID); len(pendRows) > 0 {
-		slotToOut := tbl.GetSlotToOut()
-		vals := make([]any, len(tbl.Columns))
-		for _, pend := range pendRows {
-			if pend.IsDelete || bytes.Equal(pend.PKBytes, myPK) {
-				continue
-			}
-			if err := storage.DecodeRowSlotsInto(pend.Payload, slotToOut, vals); err == nil {
-				if candB, ok := encodeIndexBytes(tbl, idx, vals); ok && bytes.Equal(candB, idxBytes) {
-					return true, bytes.Clone(pend.PKBytes), nil
-				}
-			}
+	var deletedPKs map[string]struct{}
+	if tx != nil {
+		var pendConflict []byte
+		pendConflict, deletedPKs = tx.LookupPendingIndex(tbl.ID, idx.ID, idxBytes, myPK)
+		if pendConflict != nil {
+			return true, pendConflict, nil
 		}
 	}
-	prefix := storage.EncodeIndexPrefix(tbl.ID, idx.ID, idxBytes)
-	upper := storage.PrefixUpperBound(prefix)
+	var pfxStack [96]byte
+	var upStack [96]byte
+	prefix := storage.EncodeIndexPrefixInto(pfxStack[:0], tbl.ID, idx.ID, idxBytes)
+	upper := storage.PrefixUpperBoundInto(upStack[:0], prefix)
 	iter, err := engine.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: upper})
 	if err != nil {
 		return false, nil, err
 	}
 	defer iter.Close()
 
-	seenPK := make(map[string]struct{})
+	var seenPK map[string]struct{}
+	var lastPK []byte
 	for iter.First(); iter.Valid(); iter.Next() {
 		key := iter.Key()
 		pk, err := storage.ExtractPKFromIndexKey(key)
 		if err != nil {
 			continue
 		}
-		if _, dup := seenPK[string(pk)]; dup {
+		if len(lastPK) > 0 && bytes.Equal(lastPK, pk) {
 			continue
+		}
+		if seenPK != nil {
+			if _, dup := seenPK[string(pk)]; dup {
+				continue
+			}
 		}
 		ts, err := storage.ExtractTimestampFromKey(key)
 		if err != nil || !storage.IsVisible(ts, tx.ReadTS) {
 			continue
 		}
-		seenPK[string(pk)] = struct{}{}
+		if len(lastPK) > 0 {
+			if seenPK == nil {
+				seenPK = make(map[string]struct{}, 4)
+				seenPK[string(lastPK)] = struct{}{}
+			}
+			seenPK[string(pk)] = struct{}{}
+		}
+		lastPK = append(lastPK[:0], pk...)
 		if bytes.Equal(pk, myPK) {
 			continue
+		}
+		if len(deletedPKs) > 0 {
+			if _, isDel := deletedPKs[string(pk)]; isDel {
+				continue
+			}
 		}
 		val := iter.Value()
 		if len(val) == 1 && val[0] == storage.TagTombstone {

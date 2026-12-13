@@ -2,6 +2,7 @@ package gosql
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"sync"
 
@@ -69,6 +70,10 @@ func (s *Stmt) execFastInsertBatchLocked(tbl *catalog.Table, ins *parser.InsertS
 		clear(sc.rows)
 		batchScratchPool.Put(sc)
 	}()
+
+	if s.fastCompile && !s.hasHNSW {
+		return s.execFastCompiledBatchLocked(tbl, batchArgs, sc)
+	}
 
 	var vals [32]any
 	var slotVals [32]any
@@ -149,6 +154,99 @@ func (s *Stmt) execFastInsertBatchLocked(tbl *catalog.Table, ins *parser.InsertS
 			executor.GlobalHNSW.UpsertRow(s.db.engine, tbl.ID, sc.rows[i].PKBytes, hnswRows[i])
 		}
 	}
+	affected := int64(len(sc.rows))
+	planner.GlobalStats.AdjustRowDelta(tbl.ID, affected)
+	return affected, nil
+}
+
+func (s *Stmt) execFastCompiledBatchLocked(tbl *catalog.Table, batchArgs [][]any, sc *batchScratch) (int64, error) {
+	if cap(sc.pkSlab) < len(batchArgs)*12 {
+		sc.pkSlab = make([]byte, 0, len(batchArgs)*12)
+	}
+	if cap(sc.plSlab) < len(batchArgs)*(2+s.slotCount*10) {
+		sc.plSlab = make([]byte, 0, len(batchArgs)*(2+s.slotCount*10))
+	}
+	for _, args := range batchArgs {
+		var pkVal any
+		switch s.slotMode[s.pkSlot] {
+		case 1:
+			pkVal = s.slotLit[s.pkSlot]
+			if s.slotSerial[s.pkSlot] {
+				if iv, ok := asInt64Val(pkVal); ok {
+					tbl.EnsureAutoIDAtLeast(iv)
+				}
+			}
+		case 2:
+			p := s.slotParam[s.pkSlot]
+			if p >= len(args) {
+				return 0, fmt.Errorf("missing parameter $%d", p+1)
+			}
+			pkVal = args[p]
+			if pkVal == nil && s.slotSerial[s.pkSlot] {
+				pkVal = tbl.NextAutoID()
+			} else if s.slotSerial[s.pkSlot] {
+				if iv, ok := asInt64Val(pkVal); ok {
+					tbl.EnsureAutoIDAtLeast(iv)
+				}
+			}
+		case 3:
+			pkVal = tbl.NextAutoID()
+		}
+		if pkVal == nil && !s.slotNullable[s.pkSlot] {
+			return 0, fmt.Errorf("null value violates primary key constraint")
+		}
+		pkStart := len(sc.pkSlab)
+		sc.pkSlab = encodeKeyTypedInto(sc.pkSlab, s.pkColType, pkVal)
+		pkLen := len(sc.pkSlab) - pkStart
+		if pkLen == 0 {
+			return 0, fmt.Errorf("failed to encode primary key")
+		}
+
+		plStart := len(sc.plSlab)
+		sc.plSlab = binary.BigEndian.AppendUint16(sc.plSlab, uint16(s.slotCount))
+		for sl := 0; sl < s.slotCount; sl++ {
+			if sl == s.pkSlot {
+				sc.plSlab = storage.AppendEncodedValue(sc.plSlab, pkVal)
+				continue
+			}
+			switch s.slotMode[sl] {
+			case 0:
+				sc.plSlab = append(sc.plSlab, storage.TagNull)
+			case 1:
+				sc.plSlab = storage.AppendEncodedValue(sc.plSlab, s.slotLit[sl])
+			case 2:
+				p := s.slotParam[sl]
+				if p >= len(args) {
+					return 0, fmt.Errorf("missing parameter $%d", p+1)
+				}
+				v := args[p]
+				if v == nil && !s.slotNullable[sl] {
+					if s.slotSerial[sl] {
+						v = tbl.NextAutoID()
+					} else {
+						return 0, fmt.Errorf("null value violates not-null constraint")
+					}
+				}
+				sc.plSlab = storage.AppendEncodedValue(sc.plSlab, v)
+			case 3:
+				sc.plSlab = storage.AppendEncodedValue(sc.plSlab, tbl.NextAutoID())
+			}
+		}
+		plLen := len(sc.plSlab) - plStart
+		sc.spans = append(sc.spans, batchSpan{pkOff: pkStart, pkLen: pkLen, plOff: plStart, plLen: plLen})
+	}
+	for i := range sc.spans {
+		sp := sc.spans[i]
+		sc.rows = append(sc.rows, storage.BatchRow{
+			PKBytes: sc.pkSlab[sp.pkOff : sp.pkOff+sp.pkLen],
+			Payload: sc.plSlab[sp.plOff : sp.plOff+sp.plLen],
+		})
+	}
+	prevSeq, newSeq, commitTS, err := s.db.engine.CommitDirectBatch(tbl.ID, sc.rows, true, s.db.clock)
+	if err != nil {
+		return 0, err
+	}
+	executor.GlobalColumnCache.AppendRawBatch(s.db.engine.ID(), tbl, prevSeq, newSeq, commitTS, sc.rows)
 	affected := int64(len(sc.rows))
 	planner.GlobalStats.AdjustRowDelta(tbl.ID, affected)
 	return affected, nil

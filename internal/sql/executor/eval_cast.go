@@ -2,13 +2,47 @@ package executor
 
 import (
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"gosql/internal/catalog"
 	"gosql/internal/sql/parser"
 )
+
+func valueToString(v any) string {
+	switch val := v.(type) {
+	case string:
+		return val
+	case int64:
+		return strconv.FormatInt(val, 10)
+	case int:
+		return strconv.Itoa(val)
+	case int32:
+		return strconv.FormatInt(int64(val), 10)
+	case float64:
+		return strconv.FormatFloat(val, 'g', -1, 64)
+	case float32:
+		return strconv.FormatFloat(float64(val), 'g', -1, 32)
+	case bool:
+		if val {
+			return "true"
+		}
+		return "false"
+	default:
+		return fmt.Sprintf("%v", v)
+	}
+}
+
+func asciiUpperFast(s string) string {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || c >= 0x80 {
+			return strings.ToUpper(s)
+		}
+	}
+	return s
+}
 
 func evalVectorArg(expr parser.Expression, schema []catalog.Column, row []any, ctx *EvalContext) ([]float64, error) {
 	val, err := EvalRowCtx(expr, schema, row, ctx)
@@ -22,7 +56,7 @@ func evalCast(v any, targetType string) any {
 	if v == nil {
 		return nil
 	}
-	upper := strings.ToUpper(targetType)
+	upper := asciiUpperFast(targetType)
 	if idx := strings.IndexByte(upper, '('); idx >= 0 {
 		upper = upper[:idx]
 	}
@@ -54,7 +88,7 @@ func evalCast(v any, targetType string) any {
 		b, _ := toBool(v)
 		return b
 	case "TEXT", "VARCHAR", "CHARACTER VARYING", "CHAR", "REGCLASS", "NAME":
-		return fmt.Sprintf("%v", v)
+		return valueToString(v)
 	case "VECTOR":
 		if vec, err := ToVector(v); err == nil {
 			return vec
@@ -152,25 +186,41 @@ func matchLike(str, pattern string) bool {
 	if strings.HasSuffix(pattern, "%") && !strings.ContainsRune(pattern[:len(pattern)-1], '%') && !strings.ContainsRune(pattern, '_') {
 		return strings.HasPrefix(str, pattern[:len(pattern)-1])
 	}
-	var sb strings.Builder
-	sb.WriteString("^")
-	for _, r := range pattern {
-		switch r {
-		case '%':
-			sb.WriteString(".*")
-		case '_':
-			sb.WriteByte('.')
-		default:
-			if strings.ContainsRune(`.+*?^$()[]{}|\`, r) {
-				sb.WriteByte('\\')
-			}
-			sb.WriteRune(r)
+	return matchLikeGeneral(str, pattern)
+}
+
+func matchLikeGeneral(s, p string) bool {
+	si, pi := 0, 0
+	starP, starS := -1, -1
+	for si < len(s) {
+		if pi < len(p) && p[pi] == '%' {
+			starP = pi
+			starS = si
+			pi++
+			continue
 		}
-	}
-	sb.WriteString("$")
-	re, err := regexp.Compile(sb.String())
-	if err != nil {
+		sr, sLen := utf8.DecodeRuneInString(s[si:])
+		if pi < len(p) {
+			pr, pLen := utf8.DecodeRuneInString(p[pi:])
+			if (pr == '_' && sr != '\n') || pr == sr {
+				si += sLen
+				pi += pLen
+				continue
+			}
+		}
+		if starP >= 0 {
+			starSr, starLen := utf8.DecodeRuneInString(s[starS:])
+			if starSr != '\n' {
+				starS += starLen
+				si = starS
+				pi = starP + 1
+				continue
+			}
+		}
 		return false
 	}
-	return re.MatchString(str)
+	for pi < len(p) && p[pi] == '%' {
+		pi++
+	}
+	return pi == len(p)
 }

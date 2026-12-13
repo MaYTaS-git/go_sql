@@ -42,7 +42,7 @@ func CompileVectorPredicate(expr parser.Expression, schema []catalog.Column) Vec
 				}
 			}
 		}
-		upperOp := strings.ToUpper(e.Op)
+		upperOp := asciiUpperFast(e.Op)
 		if upperOp == "AND" {
 			leftKernel := CompileVectorPredicate(e.Left, schema)
 			rightKernel := CompileVectorPredicate(e.Right, schema)
@@ -94,7 +94,7 @@ func (k *andVectorKernel) EvalVector(chunk *BatchChunk, outSel []uint16) int {
 	if count1 == 0 {
 		return 0
 	}
-	if count1 <= 256 {
+	if count1 <= 512 {
 		if sub, ok := k.right.(VectorSubsetPredicate); ok {
 			return sub.EvalSubset(chunk, leftSel[:], count1, outSel)
 		}
@@ -118,6 +118,37 @@ func (k *andVectorKernel) EvalVector(chunk *BatchChunk, outSel []uint16) int {
 		}
 	}
 	return finalCount
+}
+
+func (k *andVectorKernel) EvalSubset(chunk *BatchChunk, inSel []uint16, n int, outSel []uint16) int {
+	lSub, okL := k.left.(VectorSubsetPredicate)
+	rSub, okR := k.right.(VectorSubsetPredicate)
+	if okL && okR {
+		c1 := lSub.EvalSubset(chunk, inSel, n, outSel)
+		if c1 == 0 {
+			return 0
+		}
+		return rSub.EvalSubset(chunk, outSel, c1, outSel)
+	}
+	var full [DefaultBatchSize]uint16
+	fc := k.EvalVector(chunk, full[:])
+	if fc == 0 {
+		return 0
+	}
+	var bits [16]uint64
+	for i := range fc {
+		idx := full[i]
+		bits[idx>>6] |= 1 << (idx & 63)
+	}
+	cnt := 0
+	for i := range n {
+		idx := inSel[i]
+		if bits[idx>>6]&(1<<(idx&63)) != 0 {
+			outSel[cnt] = idx
+			cnt++
+		}
+	}
+	return cnt
 }
 
 type orVectorKernel struct {

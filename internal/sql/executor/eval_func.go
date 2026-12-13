@@ -1,18 +1,19 @@
 package executor
 
 import (
-	"fmt"
 	"math"
 	"math/rand"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"gosql/internal/catalog"
 	"gosql/internal/sql/parser"
 )
 
 func evalFuncCall(fn *parser.FuncCallExpr, schema []catalog.Column, row []any, ctx *EvalContext) (any, error) {
-	name := strings.ToUpper(fn.Name)
+	name := asciiUpperFast(fn.Name)
 	evalArg := func(idx int) (any, error) {
 		if idx >= len(fn.Args) {
 			return nil, nil
@@ -29,7 +30,7 @@ func evalFuncCall(fn *parser.FuncCallExpr, schema []catalog.Column, row []any, c
 		return "postgres", nil
 	case "CURRENT_SETTING":
 		arg, _ := evalArg(0)
-		switch strings.ToLower(fmt.Sprintf("%v", arg)) {
+		switch strings.ToLower(valueToString(arg)) {
 		case "server_version":
 			return "16.0", nil
 		case "server_version_num":
@@ -80,43 +81,54 @@ func evalFuncCall(fn *parser.FuncCallExpr, schema []catalog.Column, row []any, c
 		if v == nil {
 			return nil, nil
 		}
-		return strings.ToLower(fmt.Sprintf("%v", v)), nil
+		return strings.ToLower(valueToString(v)), nil
 	case "UPPER":
 		v, _ := evalArg(0)
 		if v == nil {
 			return nil, nil
 		}
-		return strings.ToUpper(fmt.Sprintf("%v", v)), nil
+		return strings.ToUpper(valueToString(v)), nil
 	case "TRIM", "BTRIM":
 		v, _ := evalArg(0)
 		if v == nil {
 			return nil, nil
 		}
-		return strings.TrimSpace(fmt.Sprintf("%v", v)), nil
+		return strings.TrimSpace(valueToString(v)), nil
 	case "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH":
 		v, _ := evalArg(0)
 		if v == nil {
 			return nil, nil
 		}
-		return int64(len([]rune(fmt.Sprintf("%v", v)))), nil
+		return int64(utf8.RuneCountInString(valueToString(v))), nil
 	case "REPLACE":
 		s, _ := evalArg(0)
 		oldStr, _ := evalArg(1)
 		newStr, _ := evalArg(2)
-		return strings.ReplaceAll(fmt.Sprintf("%v", s), fmt.Sprintf("%v", oldStr), fmt.Sprintf("%v", newStr)), nil
+		return strings.ReplaceAll(valueToString(s), valueToString(oldStr), valueToString(newStr)), nil
 	case "CONCAT":
 		var sb strings.Builder
+		var numBuf [32]byte
 		for _, a := range fn.Args {
 			v, _ := EvalRowCtx(a, schema, row, ctx)
-			if v != nil {
-				sb.WriteString(fmt.Sprintf("%v", v))
+			if v == nil {
+				continue
+			}
+			switch val := v.(type) {
+			case string:
+				sb.WriteString(val)
+			case int64:
+				sb.Write(strconv.AppendInt(numBuf[:0], val, 10))
+			case float64:
+				sb.Write(strconv.AppendFloat(numBuf[:0], val, 'g', -1, 64))
+			default:
+				sb.WriteString(valueToString(v))
 			}
 		}
 		return sb.String(), nil
 	case "SUBSTRING", "SUBSTR":
 		s, _ := evalArg(0)
 		posV, _ := evalArg(1)
-		str := fmt.Sprintf("%v", s)
+		str := valueToString(s)
 		startF, _ := toFloat64(posV)
 		start := max(int(startF)-1, 0)
 		if start >= len(str) {

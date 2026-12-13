@@ -18,6 +18,51 @@ func detectLittleEndian() bool {
 	return *(*byte)(unsafe.Pointer(&v)) == 1
 }
 
+func extendZeroBytes(buf []byte, n int) ([]byte, int) {
+	off := len(buf)
+	if n <= 0 {
+		return buf, off
+	}
+	if cap(buf)-off < n {
+		nb := make([]byte, off+n, max(cap(buf)*2, off+n))
+		copy(nb, buf)
+		return nb, off
+	}
+	buf = buf[:off+n]
+	clear(buf[off:])
+	return buf, off
+}
+
+func appendVecRawLE[T int64 | float64](buf []byte, vals []T, n int) []byte {
+	need := n * 8
+	buf, off := extendZeroBytes(buf, need)
+	if hostLittleEndian && n > 0 {
+		copy(buf[off:], unsafe.Slice((*byte)(unsafe.Pointer(&vals[0])), need))
+		return buf
+	}
+	for r := 0; r < n; r++ {
+		binary.LittleEndian.PutUint64(buf[off+r*8:], *(*uint64)(unsafe.Pointer(&vals[r])))
+	}
+	return buf
+}
+
+func decodeVecRawLE[T int64 | float64](buf []byte, pos, colEnd, n int) ([]T, int, bool) {
+	need := n * 8
+	if pos+need > colEnd {
+		return nil, pos, false
+	}
+	out := make([]T, n)
+	if hostLittleEndian && n > 0 {
+		copy(unsafe.Slice((*byte)(unsafe.Pointer(&out[0])), need), buf[pos:pos+need])
+		return out, pos + need, true
+	}
+	for r := 0; r < n; r++ {
+		u := binary.LittleEndian.Uint64(buf[pos+r*8:])
+		out[r] = *(*T)(unsafe.Pointer(&u))
+	}
+	return out, pos + need, true
+}
+
 func encodeSnapshotBinaryV2(snap *cachedTableSnapshot) ([]byte, [][]byte) {
 	hdr := make([]byte, 32+snap.numCols)
 	binary.BigEndian.PutUint32(hdr[0:4], colPersistMagicV2)
@@ -34,11 +79,26 @@ func encodeSnapshotBinaryV2(snap *cachedTableSnapshot) ([]byte, [][]byte) {
 	outChunks := make([][]byte, len(snap.published))
 	for ci := range snap.published {
 		ch := &snap.published[ci]
-		var buf []byte
-		buf = binary.BigEndian.AppendUint16(buf, uint16(ch.Length))
-		dirPos := len(buf)
-		buf = append(buf, make([]byte, len(snap.colValid)*4)...)
 		nullBytes := (ch.Length + 7) / 8
+		estCap := 2 + len(snap.colValid)*4
+		for colIdx, valid := range snap.colValid {
+			if !valid {
+				continue
+			}
+			v := &ch.Cols[colIdx]
+			estCap += 40 + nullBytes
+			switch {
+			case v.Bools != nil:
+				estCap += nullBytes
+			case v.Int64s != nil, v.Float64s != nil:
+				estCap += ch.Length * 8
+			case v.Strings != nil:
+				estCap += 4 + ch.Length*4 + len(v.StrArena)
+			}
+		}
+		buf := make([]byte, 2+len(snap.colValid)*4, estCap)
+		binary.BigEndian.PutUint16(buf[:2], uint16(ch.Length))
+		dirPos := 2
 
 		for colIdx, valid := range snap.colValid {
 			if !valid {
@@ -49,7 +109,7 @@ func encodeSnapshotBinaryV2(snap *cachedTableSnapshot) ([]byte, [][]byte) {
 			if v.Zone.Computed && !v.Zone.AnyNull {
 				hasAnyNull = false
 			}
-			// Per-column header (36 bytes): flags(1), computed(1), anyNull(1), allNull(1), padding(4), minI(8), maxI(8), minF(8), maxF(8) -> actually 40 bytes!
+			// Per-column header (40 bytes): flags(1), computed(1), anyNull(1), allNull(1), padding(4), minI(8), maxI(8), minF(8), maxF(8)
 			var meta [40]byte
 			if hasAnyNull {
 				meta[0] |= 1
@@ -70,8 +130,8 @@ func encodeSnapshotBinaryV2(snap *cachedTableSnapshot) ([]byte, [][]byte) {
 			buf = append(buf, meta[:]...)
 
 			if hasAnyNull {
-				off := len(buf)
-				buf = append(buf, make([]byte, nullBytes)...)
+				var off int
+				buf, off = extendZeroBytes(buf, nullBytes)
 				nb := buf[off:]
 				for r := 0; r < ch.Length; r++ {
 					if v.Nulls[r] {
@@ -82,8 +142,8 @@ func encodeSnapshotBinaryV2(snap *cachedTableSnapshot) ([]byte, [][]byte) {
 
 			switch {
 			case v.Bools != nil:
-				off := len(buf)
-				buf = append(buf, make([]byte, nullBytes)...)
+				var off int
+				buf, off = extendZeroBytes(buf, nullBytes)
 				bb := buf[off:]
 				for r := 0; r < ch.Length; r++ {
 					if v.Bools[r] {
@@ -91,29 +151,9 @@ func encodeSnapshotBinaryV2(snap *cachedTableSnapshot) ([]byte, [][]byte) {
 					}
 				}
 			case v.Int64s != nil:
-				need := ch.Length * 8
-				off := len(buf)
-				buf = append(buf, make([]byte, need)...)
-				if hostLittleEndian && ch.Length > 0 {
-					src := unsafe.Slice((*byte)(unsafe.Pointer(&v.Int64s[0])), need)
-					copy(buf[off:], src)
-				} else {
-					for r := 0; r < ch.Length; r++ {
-						binary.LittleEndian.PutUint64(buf[off+r*8:], uint64(v.Int64s[r]))
-					}
-				}
+				buf = appendVecRawLE(buf, v.Int64s, ch.Length)
 			case v.Float64s != nil:
-				need := ch.Length * 8
-				off := len(buf)
-				buf = append(buf, make([]byte, need)...)
-				if hostLittleEndian && ch.Length > 0 {
-					src := unsafe.Slice((*byte)(unsafe.Pointer(&v.Float64s[0])), need)
-					copy(buf[off:], src)
-				} else {
-					for r := 0; r < ch.Length; r++ {
-						binary.LittleEndian.PutUint64(buf[off+r*8:], math.Float64bits(v.Float64s[r]))
-					}
-				}
+				buf = appendVecRawLE(buf, v.Float64s, ch.Length)
 			case v.Strings != nil:
 				totalStr := 0
 				for r := 0; r < ch.Length; r++ {
@@ -199,35 +239,19 @@ func decodeCachedChunkV2(buf []byte, cols []catalog.Column, colValid, needed []b
 				dst.Bools[r] = (bb[r>>3] & (1 << (r & 7))) != 0
 			}
 		case catalog.TypeInt16, catalog.TypeInt32, catalog.TypeInt64, catalog.TypeTimestamp:
-			need := n * 8
-			if pos+need > colEnd {
+			vals, nextPos, ok := decodeVecRawLE[int64](buf, pos, colEnd, n)
+			if !ok {
 				return cachedChunk{}, false
 			}
-			dst.Int64s = make([]int64, n)
-			if hostLittleEndian && n > 0 {
-				dstBytes := unsafe.Slice((*byte)(unsafe.Pointer(&dst.Int64s[0])), need)
-				copy(dstBytes, buf[pos:pos+need])
-			} else {
-				for r := 0; r < n; r++ {
-					dst.Int64s[r] = int64(binary.LittleEndian.Uint64(buf[pos+r*8:]))
-				}
-			}
-			pos += need
+			dst.Int64s = vals
+			pos = nextPos
 		case catalog.TypeFloat32, catalog.TypeFloat64:
-			need := n * 8
-			if pos+need > colEnd {
+			vals, nextPos, ok := decodeVecRawLE[float64](buf, pos, colEnd, n)
+			if !ok {
 				return cachedChunk{}, false
 			}
-			dst.Float64s = make([]float64, n)
-			if hostLittleEndian && n > 0 {
-				dstBytes := unsafe.Slice((*byte)(unsafe.Pointer(&dst.Float64s[0])), need)
-				copy(dstBytes, buf[pos:pos+need])
-			} else {
-				for r := 0; r < n; r++ {
-					dst.Float64s[r] = math.Float64frombits(binary.LittleEndian.Uint64(buf[pos+r*8:]))
-				}
-			}
-			pos += need
+			dst.Float64s = vals
+			pos = nextPos
 		case catalog.TypeString, catalog.TypeJSON, catalog.TypeUUID, catalog.TypeNumeric:
 			if pos+4+n*4 > colEnd {
 				return cachedChunk{}, false

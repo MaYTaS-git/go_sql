@@ -4,10 +4,33 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"gosql/internal/catalog"
 	"gosql/internal/sql/parser"
 )
+
+var (
+	regexCache      sync.Map
+	regexCacheCount atomic.Int32
+)
+
+func getCompiledRegex(pat string) (*regexp.Regexp, error) {
+	if cached, ok := regexCache.Load(pat); ok {
+		return cached.(*regexp.Regexp), nil
+	}
+	re, err := regexp.Compile(pat)
+	if err != nil {
+		return nil, err
+	}
+	if regexCacheCount.Load() < 512 {
+		if _, loaded := regexCache.LoadOrStore(pat, re); !loaded {
+			regexCacheCount.Add(1)
+		}
+	}
+	return re, nil
+}
 
 func evalInExpr(e *parser.InExpr, schema []catalog.Column, row []any, ctx *EvalContext) (any, error) {
 	targetVal, err := EvalRowCtx(e.Expr, schema, row, ctx)
@@ -108,7 +131,7 @@ func evalCmpOp(op string, leftVal, rightVal any) bool {
 }
 
 func evalBinaryOp(e *parser.BinaryOpExpr, schema []catalog.Column, row []any, ctx *EvalContext) (any, error) {
-	op := strings.ToUpper(e.Op)
+	op := asciiUpperFast(e.Op)
 
 	if op == "AND" {
 		l, err := EvalRowCtx(e.Left, schema, row, ctx)
@@ -194,19 +217,19 @@ func evalBinaryOp(e *parser.BinaryOpExpr, schema []catalog.Column, row []any, ct
 	case "=", "!=", "<>", "<", "<=", ">", ">=":
 		return evalCmpOp(op, leftVal, rightVal), nil
 	case "LIKE":
-		return matchLike(fmt.Sprintf("%v", leftVal), fmt.Sprintf("%v", rightVal)), nil
+		return matchLike(valueToString(leftVal), valueToString(rightVal)), nil
 	case "ILIKE":
-		return matchLike(strings.ToLower(fmt.Sprintf("%v", leftVal)), strings.ToLower(fmt.Sprintf("%v", rightVal))), nil
+		return matchLike(strings.ToLower(valueToString(leftVal)), strings.ToLower(valueToString(rightVal))), nil
 	case "~", "~*", "!~", "!~*":
-		pat := fmt.Sprintf("%v", rightVal)
+		pat := valueToString(rightVal)
 		if strings.HasSuffix(op, "*") {
 			pat = "(?i)" + pat
 		}
-		re, err := regexp.Compile(pat)
+		re, err := getCompiledRegex(pat)
 		if err != nil {
 			return false, nil
 		}
-		matched := re.MatchString(fmt.Sprintf("%v", leftVal))
+		matched := re.MatchString(valueToString(leftVal))
 		if strings.HasPrefix(op, "!") {
 			return !matched, nil
 		}
@@ -215,7 +238,7 @@ func evalBinaryOp(e *parser.BinaryOpExpr, schema []catalog.Column, row []any, ct
 		if leftVal == nil || rightVal == nil {
 			return nil, nil
 		}
-		return fmt.Sprintf("%v%v", leftVal, rightVal), nil
+		return valueToString(leftVal) + valueToString(rightVal), nil
 	case "+":
 		return addValues(leftVal, rightVal)
 	case "-":

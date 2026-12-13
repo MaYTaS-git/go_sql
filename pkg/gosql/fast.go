@@ -11,6 +11,23 @@ import (
 )
 
 func (db *DB) tryFastExec(stmt parser.Statement, args []any) (int64, bool, error) {
+	if del, ok := stmt.(*parser.DeleteStmt); ok && len(del.Returning) == 0 && del.Where != nil {
+		tbl, err := db.cat.GetTable("postgres", del.TableName)
+		if err == nil && len(tbl.Indexes) == 0 && len(tbl.PrimaryKey) == 1 {
+			var pkBuf [64]byte
+			if pk := planner.ExtractSinglePKBytesParamsInto(pkBuf[:0], tbl, del.Where, args); pk != nil {
+				deleted, dErr := db.engine.DeleteCommittedRowIfExists(tbl.ID, pk, db.clock)
+				if dErr != nil {
+					return 0, true, dErr
+				}
+				if !deleted {
+					return 0, true, nil
+				}
+				planner.GlobalStats.AdjustRowDelta(tbl.ID, -1)
+				return 1, true, nil
+			}
+		}
+	}
 	ins, ok := stmt.(*parser.InsertStmt)
 	if !ok || ins.OnConflict != nil || len(ins.Returning) > 0 || len(ins.Values) != 1 {
 		return 0, false, nil
@@ -116,6 +133,22 @@ func (db *DB) tryPointQuery(sel *parser.SelectStmt, args []any) (*Rows, bool, er
 
 func sHasSelectDisqualifiers(sel *parser.SelectStmt) bool {
 	return sel.Offset != nil || sel.Distinct || (sel.FromSchema != "" && !strings.EqualFold(sel.FromSchema, "public"))
+}
+
+func (db *DB) execPointQueryCompiled(tbl *catalog.Table, outCols []catalog.Column, colIdx []int, items []parser.SelectItem, pk []byte) (*Rows, error) {
+	r := &Rows{rawTable: tbl, rawItems: items, cols: outCols, numCols: len(outCols)}
+	raw, found, err := db.engine.GetRawRowInto(tbl.ID, pk, db.clock.Last(), r.rawBuf[:0])
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		r.singleDone = true
+		return r, nil
+	}
+	r.rawPayload = raw
+	r.colIdx = colIdx
+	r.hasRaw = true
+	return r, nil
 }
 
 func (db *DB) execPointQueryTable(tbl *catalog.Table, items []parser.SelectItem, where parser.Expression, args []any) (*Rows, bool, error) {

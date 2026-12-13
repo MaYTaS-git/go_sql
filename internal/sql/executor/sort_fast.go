@@ -50,12 +50,19 @@ func (s *SortExecutor) initTypedOrTopK(schema []catalog.Column) (bool, error) {
 		return false, nil
 	}
 
+	if s.topK > 0 {
+		if isIntType(dt) {
+			return true, s.scanTopKInt(schema, colIdx, s.orderBy[0].Desc)
+		}
+		if isFloatType(dt) {
+			return true, s.scanTopKFloat(schema, colIdx, s.orderBy[0].Desc)
+		}
+		return true, s.scanTopKStr(schema, colIdx, s.orderBy[0].Desc)
+	}
+
 	desc := s.orderBy[0].Desc
 	better := func(a, b sortItem) bool { return typedBetter(a, b, dt, desc) }
 	var items []sortItem
-	if s.topK > 0 {
-		items = make([]sortItem, 0, min(s.topK, 1024))
-	}
 	var seq uint64
 	budget := QuerySpillBudget()
 	var usedBytes int64
@@ -163,6 +170,7 @@ func (s *SortExecutor) initGenericTopK(schema []catalog.Column) error {
 	items := make([]sortItem, 0, min(s.topK, 1024))
 	better := func(a, b sortItem) bool { return genericBetter(a, b, s.orderBy) }
 	rowBuf := make([]any, len(schema))
+	candKeys := make([]any, len(s.orderBy))
 	var seq uint64
 	for {
 		chunk, err := s.child.Next()
@@ -174,15 +182,17 @@ func (s *SortExecutor) initGenericTopK(schema []catalog.Column) error {
 		}
 		for i := 0; i < chunk.Length; i++ {
 			chunk.GetRow(i, rowBuf)
-			keys := make([]any, len(s.orderBy))
 			for oi, ord := range s.orderBy {
-				keys[oi], _ = EvalRow(ord.Expr, schema, rowBuf)
+				candKeys[oi], _ = EvalRow(ord.Expr, schema, rowBuf)
 			}
-			cand := sortItem{keys: keys, seq: seq}
+			cand := sortItem{keys: candKeys, seq: seq}
 			seq++
 			if len(items) == s.topK && !better(cand, items[0]) {
 				continue
 			}
+			keys := make([]any, len(candKeys))
+			copy(keys, candKeys)
+			cand.keys = keys
 			row := make([]any, len(schema))
 			copy(row, rowBuf)
 			CloneRowStrings(row)
@@ -267,34 +277,4 @@ func genericBetter(a, b sortItem, orderBy []parser.OrderByItem) bool {
 		}
 	}
 	return a.seq < b.seq
-}
-
-func siftUpHeap(h []sortItem, i int, better func(a, b sortItem) bool) {
-	for i > 0 {
-		p := (i - 1) / 2
-		if !better(h[p], h[i]) {
-			break
-		}
-		h[p], h[i] = h[i], h[p]
-		i = p
-	}
-}
-
-func siftDownHeap(h []sortItem, i int, better func(a, b sortItem) bool) {
-	n := len(h)
-	for {
-		l := 2*i + 1
-		if l >= n {
-			break
-		}
-		worst := l
-		if r := l + 1; r < n && better(h[worst], h[r]) {
-			worst = r
-		}
-		if !better(h[i], h[worst]) {
-			break
-		}
-		h[i], h[worst] = h[worst], h[i]
-		i = worst
-	}
 }

@@ -37,11 +37,26 @@ func gatherProbeCols(dst *BatchChunk, colOff int, src *BatchChunk, rows []uint16
 			}
 		case catalog.TypeString, catalog.TypeJSON, catalog.TypeUUID, catalog.TypeNumeric:
 			ss, ds := s.Strings, d.Strings
+			need := 0
+			for m := 0; m < n; m++ {
+				r := rows[m]
+				if !sn[r] {
+					need += len(ss[r])
+				}
+			}
+			if need > 0 && len(d.StrArena) == 0 && cap(d.StrArena) < need {
+				capNeed := max(need, DefaultBatchSize*24)
+				d.StrArena = make([]byte, 0, capNeed)
+			}
 			for m := 0; m < n; m++ {
 				r := rows[m]
 				dn[m] = sn[r]
 				if !sn[r] {
-					ds[m] = appendArenaStr(d, ss[r])
+					if len(d.StrArena)+len(ss[r]) > cap(d.StrArena) {
+						copyArenaStringCell(d, m, ss[r])
+					} else {
+						ds[m] = appendArenaStr(d, ss[r])
+					}
 				}
 			}
 		default:
@@ -119,6 +134,22 @@ func gatherBuildCols(dst *BatchChunk, colOff, buildWidth int, chunks []*BatchChu
 			}
 		case catalog.TypeString, catalog.TypeJSON, catalog.TypeUUID, catalog.TypeNumeric:
 			ds := d.Strings
+			need := 0
+			for m := 0; m < n; m++ {
+				ref := refs[m]
+				if ref == flatJoinNullRef {
+					continue
+				}
+				sc := &chunks[ref>>16].Columns[ci]
+				r := ref & 0xFFFF
+				if !sc.Nulls[r] {
+					need += len(sc.Strings[r])
+				}
+			}
+			if need > 0 && len(d.StrArena) == 0 && cap(d.StrArena) < need {
+				capNeed := max(need, DefaultBatchSize*24)
+				d.StrArena = make([]byte, 0, capNeed)
+			}
 			for m := 0; m < n; m++ {
 				ref := refs[m]
 				if ref == flatJoinNullRef {
@@ -129,7 +160,12 @@ func gatherBuildCols(dst *BatchChunk, colOff, buildWidth int, chunks []*BatchChu
 				r := ref & 0xFFFF
 				dn[m] = sc.Nulls[r]
 				if !sc.Nulls[r] {
-					ds[m] = appendArenaStr(d, sc.Strings[r])
+					sv := sc.Strings[r]
+					if len(d.StrArena)+len(sv) > cap(d.StrArena) {
+						copyArenaStringCell(d, m, sv)
+					} else {
+						ds[m] = appendArenaStr(d, sv)
+					}
 				}
 			}
 		default:

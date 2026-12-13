@@ -15,6 +15,12 @@ import (
 
 var nextEngineID atomic.Uint64
 
+type tpcLockShard struct {
+	mu sync.Mutex
+	m  map[string]string
+	_  [48]byte
+}
+
 // Engine wraps the Pebble LSM storage engine.
 type Engine struct {
 	id            uint64
@@ -36,8 +42,7 @@ type Engine struct {
 	cdc             *CDCLog
 	readOnlyReplica atomic.Bool
 	replHook        atomic.Pointer[func(uint32, bool)]
-	tpcMu           sync.Mutex
-	tpcLocks        map[string]string
+	tpcShards       [64]tpcLockShard
 	gcMu            sync.Mutex
 	gcActive      bool
 	gcLastBatch   int
@@ -257,6 +262,17 @@ func (e *Engine) NewBatch() *pebble.Batch {
 		return nil
 	}
 	return e.db.NewBatch()
+}
+
+// NewBatchWithSize creates a new atomic write batch with a pre-sized internal buffer.
+func (e *Engine) NewBatchWithSize(size int) *pebble.Batch {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	if e.closed {
+		return nil
+	}
+	return e.db.NewBatchWithSize(size)
 }
 
 // NewIndexedBatch creates a readable/iterable write batch for intra-txn visibility.

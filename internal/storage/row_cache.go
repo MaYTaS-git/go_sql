@@ -1,7 +1,5 @@
 package storage
 
-import "github.com/cockroachdb/pebble"
-
 const (
 	rowCacheShards     = 256
 	rowCacheWays       = 4
@@ -11,10 +9,14 @@ const (
 // ExistsRow checks whether a visible (non-tombstone) row exists at readTS without copying payload bytes.
 func (e *Engine) ExistsRow(tableID uint32, pkBytes []byte, readTS uint64) (bool, error) {
 	epoch := e.getTableEpoch(tableID)
+	return e.existsRowWithEpoch(tableID, pkBytes, epoch, readTS, true)
+}
+
+func (e *Engine) existsRowWithEpoch(tableID uint32, pkBytes []byte, epoch uint32, readTS uint64, fillCache bool) (bool, error) {
 	if found, hit := e.rowCache.Contains(tableID, pkBytes, readTS, epoch); hit {
 		return found, nil
 	}
-	_, found, err := e.scanRowAndCache(tableID, pkBytes, readTS, epoch, nil, false)
+	_, found, err := e.scanRowAndCache(tableID, pkBytes, readTS, epoch, nil, false, fillCache)
 	return found, err
 }
 
@@ -24,49 +26,76 @@ func (e *Engine) GetRawRowInto(tableID uint32, pkBytes []byte, readTS uint64, ds
 	if out, found, hit := e.rowCache.Get(tableID, pkBytes, readTS, epoch, dst); hit {
 		return out, found, nil
 	}
-	return e.scanRowAndCache(tableID, pkBytes, readTS, epoch, dst, true)
+	return e.scanRowAndCache(tableID, pkBytes, readTS, epoch, dst, true, true)
 }
 
-func (e *Engine) scanRowAndCache(tableID uint32, pkBytes []byte, readTS uint64, epoch uint32, dst []byte, copyVal bool) ([]byte, bool, error) {
+func (e *Engine) scanRowAndCache(tableID uint32, pkBytes []byte, readTS uint64, epoch uint32, dst []byte, copyVal, fillCache bool) ([]byte, bool, error) {
 	s := StripeForKey(tableID, pkBytes)
 	seq1 := e.stripes[s].seq.Load()
 
-	var prefixBuf [64]byte
-	var upperBuf [64]byte
-	var seekBuf [72]byte
-	prefix := EncodeRowPrefixInto(prefixBuf[:0], tableID, pkBytes)
-	upper := PrefixUpperBoundInto(upperBuf[:0], prefix)
+	sc := iterScratchPool.Get().(*iterScratch)
+	var prefix, upper []byte
+	if 6+len(pkBytes) <= len(sc.loBuf) {
+		prefix = EncodeRowPrefixInto(sc.loBuf[:0], tableID, pkBytes)
+		upper = PrefixUpperBoundInto(sc.hiBuf[:0], prefix)
+	} else {
+		prefix = EncodeRowPrefix(tableID, pkBytes)
+		upper = PrefixUpperBound(prefix)
+	}
+	sc.opts.LowerBound = prefix
+	sc.opts.UpperBound = upper
 
-	iter, err := e.NewIter(&pebble.IterOptions{
-		LowerBound: prefix,
-		UpperBound: upper,
-	})
+	iter, err := e.NewIter(&sc.opts)
 	if err != nil {
+		sc.release()
 		return nil, false, err
 	}
-	defer iter.Close()
 
-	seekKey := EncodeTableRowKeyInto(seekBuf[:0], tableID, pkBytes, readTS)
-	if !iter.SeekGE(seekKey) {
-		if seq1&1 == 0 && e.stripes[s].seq.Load() == seq1 && !iter.First() {
+	if !iter.First() {
+		_ = iter.Close()
+		sc.release()
+		if fillCache && seq1&1 == 0 && e.stripes[s].seq.Load() == seq1 {
 			e.rowCache.Put(tableID, pkBytes, 0, epoch, nil, true, true)
 		}
 		return nil, false, nil
 	}
 
-	val := iter.Value()
 	recTS, tsErr := ExtractTimestampFromKey(iter.Key())
+	if tsErr != nil || !IsVisible(recTS, readTS) {
+		var seekKey []byte
+		if 14+len(pkBytes) <= len(sc.seekBuf) {
+			seekKey = EncodeTableRowKeyInto(sc.seekBuf[:0], tableID, pkBytes, readTS)
+		} else {
+			seekKey = EncodeTableRowKey(tableID, pkBytes, readTS)
+		}
+		if !iter.SeekGE(seekKey) {
+			_ = iter.Close()
+			sc.release()
+			return nil, false, nil
+		}
+		recTS, tsErr = ExtractTimestampFromKey(iter.Key())
+	}
+
+	val := iter.Value()
 	isTombstone := len(val) == 1 && val[0] == TagTombstone
-	if tsErr == nil && seq1&1 == 0 && e.stripes[s].seq.Load() == seq1 {
+	if fillCache && tsErr == nil && seq1&1 == 0 && e.stripes[s].seq.Load() == seq1 {
 		e.rowCache.Put(tableID, pkBytes, recTS, epoch, val, isTombstone, true)
 	}
 	if isTombstone {
+		_ = iter.Close()
+		sc.release()
 		return nil, false, nil
 	}
+	var out []byte
+	if copyVal {
+		out = append(dst[:0], val...)
+	}
+	_ = iter.Close()
+	sc.release()
 	if !copyVal {
 		return nil, true, nil
 	}
-	return append(dst[:0], val...), true, nil
+	return out, true, nil
 }
 
 // PutCommittedRow atomically commits a single non-indexed row directly to Pebble and updates rowCache.
@@ -93,11 +122,13 @@ func (e *Engine) PutCommittedRowIfAbsentVer(tableID uint32, pkBytes, payload []b
 	if e.IsReadOnlyReplica() {
 		return 0, 0, 0, ErrReadOnlyReplica
 	}
-	guard := e.getPKGuard(tableID)
+	ts := e.getTableState(tableID)
+	guard := e.getPKGuardState(ts)
+	epoch := ts.epoch.Load()
 	s := StripeForKey(tableID, pkBytes)
 	e.lockStripe(s)
 	if guard == nil || !guard.isGuaranteedAbsent(pkBytes) {
-		if found, err := e.ExistsRow(tableID, pkBytes, clock.Last()); err != nil {
+		if found, err := e.existsRowWithEpoch(tableID, pkBytes, epoch, clock.Last(), false); err != nil {
 			e.unlockStripe(s)
 			return 0, 0, 0, err
 		} else if found {
@@ -105,12 +136,12 @@ func (e *Engine) PutCommittedRowIfAbsentVer(tableID uint32, pkBytes, payload []b
 			return 0, 0, 0, ErrDuplicateKey
 		}
 	}
-	newSeq, ts, err := e.writeCommittedRowLocked(s, tableID, pkBytes, payload, false, clock, guard)
+	newSeq, commitTS, err := e.writeCommittedRowLockedState(s, ts, pkBytes, payload, false, clock, guard)
 	e.unlockStripe(s)
 	if err != nil {
 		return 0, 0, 0, err
 	}
-	return newSeq - 1, newSeq, ts, nil
+	return newSeq - 1, newSeq, commitTS, nil
 }
 
 // DeleteCommittedRowIfExists atomically checks primary key existence and commits a tombstone under the stripe lock.
@@ -118,36 +149,47 @@ func (e *Engine) DeleteCommittedRowIfExists(tableID uint32, pkBytes []byte, cloc
 	if e.IsReadOnlyReplica() {
 		return false, ErrReadOnlyReplica
 	}
+	ts := e.getTableState(tableID)
+	epoch := ts.epoch.Load()
 	s := StripeForKey(tableID, pkBytes)
 	e.lockStripe(s)
-	if found, err := e.ExistsRow(tableID, pkBytes, clock.Last()); err != nil {
+	if found, err := e.existsRowWithEpoch(tableID, pkBytes, epoch, clock.Last(), false); err != nil {
 		e.unlockStripe(s)
 		return false, err
 	} else if !found {
 		e.unlockStripe(s)
 		return false, nil
 	}
-	_, _, err := e.writeCommittedRowLocked(s, tableID, pkBytes, TombstoneValue, true, clock, nil)
+	_, _, err := e.writeCommittedRowLockedState(s, ts, pkBytes, TombstoneValue, true, clock, nil)
 	e.unlockStripe(s)
 	return err == nil, err
 }
 
 func (e *Engine) writeCommittedRowLocked(s uint32, tableID uint32, pkBytes, val []byte, deleted bool, clock *Clock, guard *pkTableGuard) (uint64, uint64, error) {
+	return e.writeCommittedRowLockedState(s, e.getTableState(tableID), pkBytes, val, deleted, clock, guard)
+}
+
+func (e *Engine) writeCommittedRowLockedState(s uint32, ts *tableState, pkBytes, val []byte, deleted bool, clock *Clock, guard *pkTableGuard) (uint64, uint64, error) {
 	e.stripes[s].seq.Add(1)
-	e.markColSnapDirty(tableID)
+	e.markColSnapDirtyState(ts)
 	commitTS := clock.Now()
 	var keyBuf [72]byte
-	k := EncodeTableRowKeyInto(keyBuf[:0], tableID, pkBytes, commitTS)
+	var k []byte
+	if 14+len(pkBytes) <= len(keyBuf) {
+		k = EncodeTableRowKeyInto(keyBuf[:0], ts.id, pkBytes, commitTS)
+	} else {
+		k = EncodeTableRowKey(ts.id, pkBytes, commitTS)
+	}
 	err := e.commitSingleKey(k, val)
 	var newSeq uint64
 	if err == nil {
-		epoch := e.getTableEpoch(tableID)
-		e.rowCache.Put(tableID, pkBytes, commitTS, epoch, val, deleted, false)
+		epoch := ts.epoch.Load()
+		e.rowCache.Put(ts.id, pkBytes, commitTS, epoch, val, deleted, false)
 		if guard != nil && !deleted {
 			guard.observeKey(pkBytes)
 		}
-		newSeq = e.noteTableWrite(tableID, commitTS)
-		e.recordCDC(tableID, pkBytes, val, deleted, commitTS)
+		newSeq = ts.noteWrite(commitTS)
+		e.recordCDC(ts.id, pkBytes, val, deleted, commitTS)
 	}
 	e.stripes[s].seq.Add(1)
 	return newSeq, commitTS, err

@@ -2,7 +2,6 @@ package executor
 
 import (
 	"slices"
-	"strings"
 	"sync"
 
 	"gosql/internal/catalog"
@@ -153,14 +152,8 @@ func (p *ParallelTopKSortExecutor) scanWorkerChunks(chunks []cachedChunk, sIdx, 
 	heap := make([]topKHit, 0, min(p.topK, 1024))
 	var chunk *BatchChunk
 	if p.filter != nil {
-		chunk = &BatchChunk{
-			Capacity:  DefaultBatchSize,
-			Columns:   make([]ColumnVector, len(p.table.Columns)),
-			SelVector: make([]uint16, DefaultBatchSize),
-		}
-		for i, col := range p.table.Columns {
-			chunk.Columns[i].Type = col.Type
-		}
+		chunk = allocBorrowChunk(p.table.Columns)
+		defer freeBorrowChunk(chunk)
 	}
 	order := make([]int, eIdx-sIdx)
 	for i := range order {
@@ -226,38 +219,46 @@ func canPruneTopKZone(z colZoneStats, worst topKHit, dt catalog.DataType, desc b
 	return z.MinS > worst.keyS
 }
 
-func (p *ParallelTopKSortExecutor) materializeHits(chunks []cachedChunk, hits []topKHit) {
-	row := make([]any, len(p.projCols))
-	for off := 0; off < len(hits); off += DefaultBatchSize {
-		end := off + DefaultBatchSize
-		if end > len(hits) {
-			end = len(hits)
+func copyTopKHitsCol[T bool | int64 | float64](dst []T, nulls []bool, chunks []cachedChunk, ci int, batch []topKHit, get func(*cachedColVec) []T) {
+	for dstRow, h := range batch {
+		cv := &chunks[h.chunkIdx].Cols[ci]
+		r := h.rowIdx
+		if nulls[dstRow] = cv.Nulls[r]; !cv.Nulls[r] {
+			dst[dstRow] = get(cv)[r]
 		}
+	}
+}
+
+func (p *ParallelTopKSortExecutor) materializeHits(chunks []cachedChunk, hits []topKHit) {
+	for off := 0; off < len(hits); off += DefaultBatchSize {
+		end := min(off+DefaultBatchSize, len(hits))
 		out := AllocChunk(p.outSchema)
-		for _, h := range hits[off:end] {
-			src := chunks[h.chunkIdx]
-			r := h.rowIdx
-			for oi, ci := range p.projCols {
-				cv := src.Cols[ci]
-				if cv.Nulls[r] {
-					row[oi] = nil
-					continue
+		cnt := end - off
+		batch := hits[off:end]
+		for oi, ci := range p.projCols {
+			d := &out.Columns[oi]
+			switch p.outSchema[oi].Type {
+			case catalog.TypeBool:
+				copyTopKHitsCol(d.Bools, d.Nulls, chunks, ci, batch, func(cv *cachedColVec) []bool { return cv.Bools })
+			case catalog.TypeInt16, catalog.TypeInt32, catalog.TypeInt64, catalog.TypeTimestamp:
+				copyTopKHitsCol(d.Int64s, d.Nulls, chunks, ci, batch, func(cv *cachedColVec) []int64 { return cv.Int64s })
+			case catalog.TypeFloat32, catalog.TypeFloat64:
+				copyTopKHitsCol(d.Float64s, d.Nulls, chunks, ci, batch, func(cv *cachedColVec) []float64 { return cv.Float64s })
+			case catalog.TypeString, catalog.TypeJSON, catalog.TypeUUID, catalog.TypeNumeric:
+				for dstRow, h := range batch {
+					cv := &chunks[h.chunkIdx].Cols[ci]
+					r := h.rowIdx
+					if d.Nulls[dstRow] = cv.Nulls[r]; !cv.Nulls[r] {
+						copyArenaStringCell(d, dstRow, cv.Strings[r])
+					}
 				}
-				switch p.outSchema[oi].Type {
-				case catalog.TypeBool:
-					row[oi] = cv.Bools[r]
-				case catalog.TypeInt16, catalog.TypeInt32, catalog.TypeInt64, catalog.TypeTimestamp:
-					row[oi] = cv.Int64s[r]
-				case catalog.TypeFloat32, catalog.TypeFloat64:
-					row[oi] = cv.Float64s[r]
-				case catalog.TypeString, catalog.TypeJSON, catalog.TypeUUID, catalog.TypeNumeric:
-					row[oi] = strings.Clone(cv.Strings[r])
-				default:
-					row[oi] = nil
+			default:
+				for dstRow := range cnt {
+					d.Nulls[dstRow] = true
 				}
 			}
-			out.AppendRow(row)
 		}
+		out.Length, out.RawLen = cnt, cnt
 		p.outChunks = append(p.outChunks, out)
 	}
 }

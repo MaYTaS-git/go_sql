@@ -47,22 +47,7 @@ func (e *Engine) TableVersion(tableID uint32) (commitSeq uint64, maxTS uint64) {
 }
 
 func (e *Engine) noteTableWrite(tableID uint32, commitTS uint64) uint64 {
-	ts := e.getTableState(tableID)
-	if commitTS > 0 {
-		for {
-			cur := ts.maxTS.Load()
-			if cur >= commitTS || ts.maxTS.CompareAndSwap(cur, commitTS) {
-				break
-			}
-		}
-		for {
-			cur := e.maxSeenTS.Load()
-			if cur >= commitTS || e.maxSeenTS.CompareAndSwap(cur, commitTS) {
-				break
-			}
-		}
-	}
-	return ts.commitSeq.Add(1)
+	return e.getTableState(tableID).noteWrite(commitTS)
 }
 
 func (e *Engine) commitSingleKey(key, val []byte) error {
@@ -118,32 +103,33 @@ func (e *Engine) enqueueGroupCommit(req *gcRequest) {
 		return
 	}
 	e.gcActive = true
-	e.gcMu.Unlock()
 
 	for {
 		us := e.groupCommitUs.Load()
-		e.gcMu.Lock()
 		nPend := len(e.gcPending)
-		wasContended := e.gcLastBatch > 1
-		e.gcMu.Unlock()
-
-		// On >=1ms windows, sleep briefly when contended; for sub-ms windows pipeline back-to-back without OS timer stalls.
-		if us >= 1000 && (wasContended || nPend > 1) {
-			wait := time.Duration(us) * time.Microsecond
-			if wait > 2*time.Millisecond {
-				wait = 2 * time.Millisecond
-			}
-			time.Sleep(wait)
-		}
-
-		e.gcMu.Lock()
-		reqs := e.gcPending
-		if len(reqs) == 0 {
+		if nPend == 0 {
 			e.gcLastBatch = 0
 			e.gcActive = false
 			e.gcMu.Unlock()
 			return
 		}
+		// On >=1ms windows, sleep briefly when contended; for sub-ms windows pipeline back-to-back without OS timer stalls.
+		if us >= 1000 && (e.gcLastBatch > 1 || nPend > 1) {
+			e.gcMu.Unlock()
+			wait := time.Duration(us) * time.Microsecond
+			if wait > 2*time.Millisecond {
+				wait = 2 * time.Millisecond
+			}
+			time.Sleep(wait)
+			e.gcMu.Lock()
+			if len(e.gcPending) == 0 {
+				e.gcLastBatch = 0
+				e.gcActive = false
+				e.gcMu.Unlock()
+				return
+			}
+		}
+		reqs := e.gcPending
 		e.gcPending = e.gcFlushBuf[:0]
 		e.gcLastBatch = len(reqs)
 		e.gcMu.Unlock()
@@ -153,9 +139,9 @@ func (e *Engine) enqueueGroupCommit(req *gcRequest) {
 			r.done <- err
 		}
 		clear(reqs)
+
 		e.gcMu.Lock()
 		e.gcFlushBuf = reqs
-		e.gcMu.Unlock()
 	}
 }
 
@@ -173,28 +159,21 @@ func (e *Engine) flushGroupBatch(reqs []*gcRequest) error {
 		return e.db.Set(reqs[0].key, reqs[0].val, pebble.Sync)
 	}
 
-	merged := e.db.NewBatch()
+	totalSz := 16
+	for _, r := range reqs {
+		if r.batch != nil {
+			totalSz += r.batch.Len()
+		} else {
+			totalSz += len(r.key) + len(r.val) + 8
+		}
+	}
+	merged := e.db.NewBatchWithSize(totalSz)
 	defer merged.Close()
 
 	for _, r := range reqs {
 		if r.batch != nil {
-			reader := r.batch.Reader()
-			for {
-				kind, ukey, val, ok, err := reader.Next()
-				if err != nil {
-					return err
-				}
-				if !ok {
-					break
-				}
-				switch kind {
-				case pebble.InternalKeyKindSet:
-					_ = merged.Set(ukey, val, nil)
-				case pebble.InternalKeyKindDelete:
-					_ = merged.Delete(ukey, nil)
-				case pebble.InternalKeyKindRangeDelete:
-					_ = merged.DeleteRange(ukey, val, nil)
-				}
+			if err := merged.Apply(r.batch, nil); err != nil {
+				return err
 			}
 		} else {
 			_ = merged.Set(r.key, r.val, nil)

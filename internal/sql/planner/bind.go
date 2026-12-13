@@ -17,7 +17,7 @@ func MaxParamIndex(stmt parser.Statement) int {
 	return maxIdx
 }
 
-// BindStatementParams returns a shallow-cloned Statement with ParamExpr nodes replaced by LiteralExprs.
+// BindStatementParams returns a copy-on-write cloned Statement with ParamExpr nodes replaced by LiteralExprs.
 func BindStatementParams(stmt parser.Statement, params []any) (parser.Statement, error) {
 	if len(params) == 0 && MaxParamIndex(stmt) == 0 {
 		return stmt, nil
@@ -28,215 +28,217 @@ func BindStatementParams(stmt parser.Statement, params []any) (parser.Statement,
 func bindStmt(stmt parser.Statement, params []any) (parser.Statement, error) {
 	switch s := stmt.(type) {
 	case *parser.SelectStmt:
-		cp := *s
-		var err error
-		if s.Where != nil {
-			if cp.Where, err = bindExpr(s.Where, params); err != nil {
-				return nil, err
-			}
-		}
-		if s.Having != nil {
-			if cp.Having, err = bindExpr(s.Having, params); err != nil {
-				return nil, err
-			}
-		}
-		if s.Limit != nil {
-			if cp.Limit, err = bindExpr(s.Limit, params); err != nil {
-				return nil, err
-			}
-		}
-		if s.Offset != nil {
-			if cp.Offset, err = bindExpr(s.Offset, params); err != nil {
-				return nil, err
-			}
-		}
-		if len(s.Items) > 0 {
-			cp.Items = make([]parser.SelectItem, len(s.Items))
-			for i, it := range s.Items {
-				cp.Items[i] = it
-				if it.Expr != nil {
-					if cp.Items[i].Expr, err = bindExpr(it.Expr, params); err != nil {
-						return nil, err
-					}
-				}
-			}
-		}
-		if len(s.OrderBy) > 0 {
-			cp.OrderBy = make([]parser.OrderByItem, len(s.OrderBy))
-			for i, o := range s.OrderBy {
-				cp.OrderBy[i] = o
-				if o.Expr != nil {
-					if cp.OrderBy[i].Expr, err = bindExpr(o.Expr, params); err != nil {
-						return nil, err
-					}
-				}
-			}
-		}
-		if len(s.Joins) > 0 {
-			cp.Joins = make([]parser.JoinClause, len(s.Joins))
-			for i, j := range s.Joins {
-				cp.Joins[i] = j
-				if j.On != nil {
-					if cp.Joins[i].On, err = bindExpr(j.On, params); err != nil {
-						return nil, err
-					}
-				}
-			}
-		}
-		return &cp, nil
-
+		return bindSelectStmt(s, params)
 	case *parser.InsertStmt:
-		cp := *s
-		cp.Values = make([][]parser.Expression, len(s.Values))
-		for i, row := range s.Values {
-			cp.Values[i] = make([]parser.Expression, len(row))
-			for j, ex := range row {
-				var err error
-				if cp.Values[i][j], err = bindExpr(ex, params); err != nil {
-					return nil, err
-				}
-			}
-		}
-		if s.OnConflict != nil {
-			uc := *s.OnConflict
-			uc.Assignments = make([]parser.Assignment, len(s.OnConflict.Assignments))
-			for i, a := range s.OnConflict.Assignments {
-				uc.Assignments[i] = a
-				var err error
-				if uc.Assignments[i].Value, err = bindExpr(a.Value, params); err != nil {
-					return nil, err
-				}
-			}
-			cp.OnConflict = &uc
-		}
-		return &cp, nil
-
+		return bindInsertStmt(s, params)
 	case *parser.UpdateStmt:
-		cp := *s
-		cp.Assignments = make([]parser.Assignment, len(s.Assignments))
-		for i, a := range s.Assignments {
-			cp.Assignments[i] = a
-			var err error
-			if cp.Assignments[i].Value, err = bindExpr(a.Value, params); err != nil {
-				return nil, err
-			}
-		}
-		if s.Where != nil {
-			var err error
-			if cp.Where, err = bindExpr(s.Where, params); err != nil {
-				return nil, err
-			}
-		}
-		return &cp, nil
-
+		return bindUpdateStmt(s, params)
 	case *parser.DeleteStmt:
-		cp := *s
-		if s.Where != nil {
-			var err error
-			if cp.Where, err = bindExpr(s.Where, params); err != nil {
-				return nil, err
-			}
+		if s.Where == nil {
+			return s, nil
 		}
+		w, changed, err := bindExprCOW(s.Where, params)
+		if err != nil {
+			return nil, err
+		}
+		if !changed {
+			return s, nil
+		}
+		cp := *s
+		cp.Where = w
 		return &cp, nil
-
 	default:
 		return stmt, nil
 	}
 }
 
-func bindExpr(expr parser.Expression, params []any) (parser.Expression, error) {
+func bindSelectStmt(s *parser.SelectStmt, params []any) (parser.Statement, error) {
+	cp := *s
+	changed := false
+	var err error
+	if s.Where != nil {
+		var wc bool
+		if cp.Where, wc, err = bindExprCOW(s.Where, params); err != nil {
+			return nil, err
+		}
+		changed = changed || wc
+	}
+	if s.Having != nil {
+		var hc bool
+		if cp.Having, hc, err = bindExprCOW(s.Having, params); err != nil {
+			return nil, err
+		}
+		changed = changed || hc
+	}
+	if s.Limit != nil {
+		var lc bool
+		if cp.Limit, lc, err = bindExprCOW(s.Limit, params); err != nil {
+			return nil, err
+		}
+		changed = changed || lc
+	}
+	if s.Offset != nil {
+		var oc bool
+		if cp.Offset, oc, err = bindExprCOW(s.Offset, params); err != nil {
+			return nil, err
+		}
+		changed = changed || oc
+	}
+	if len(s.Items) > 0 {
+		itemsCopied := false
+		for i, it := range s.Items {
+			if it.Expr == nil {
+				continue
+			}
+			ex, ic, err := bindExprCOW(it.Expr, params)
+			if err != nil {
+				return nil, err
+			}
+			if ic {
+				if !itemsCopied {
+					cp.Items = make([]parser.SelectItem, len(s.Items))
+					copy(cp.Items, s.Items)
+					itemsCopied = true
+					changed = true
+				}
+				cp.Items[i].Expr = ex
+			}
+		}
+	}
+	if len(s.OrderBy) > 0 {
+		ordCopied := false
+		for i, o := range s.OrderBy {
+			if o.Expr == nil {
+				continue
+			}
+			ex, oc, err := bindExprCOW(o.Expr, params)
+			if err != nil {
+				return nil, err
+			}
+			if oc {
+				if !ordCopied {
+					cp.OrderBy = make([]parser.OrderByItem, len(s.OrderBy))
+					copy(cp.OrderBy, s.OrderBy)
+					ordCopied = true
+					changed = true
+				}
+				cp.OrderBy[i].Expr = ex
+			}
+		}
+	}
+	if len(s.Joins) > 0 {
+		joinCopied := false
+		for i, j := range s.Joins {
+			if j.On == nil {
+				continue
+			}
+			on, jc, err := bindExprCOW(j.On, params)
+			if err != nil {
+				return nil, err
+			}
+			if jc {
+				if !joinCopied {
+					cp.Joins = make([]parser.JoinClause, len(s.Joins))
+					copy(cp.Joins, s.Joins)
+					joinCopied = true
+					changed = true
+				}
+				cp.Joins[i].On = on
+			}
+		}
+	}
+	if !changed {
+		return s, nil
+	}
+	return &cp, nil
+}
+
+func bindExprCOW(expr parser.Expression, params []any) (parser.Expression, bool, error) {
 	if expr == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 	switch e := expr.(type) {
 	case *parser.ParamExpr:
 		if e.Index < 1 || e.Index > len(params) {
-			return nil, fmt.Errorf("there is no parameter $%d", e.Index)
+			return nil, false, fmt.Errorf("there is no parameter $%d", e.Index)
 		}
-		return &parser.LiteralExpr{Value: params[e.Index-1]}, nil
+		return &parser.LiteralExpr{Value: params[e.Index-1]}, true, nil
 	case *parser.BinaryOpExpr:
-		l, err := bindExpr(e.Left, params)
+		l, lc, err := bindExprCOW(e.Left, params)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		r, err := bindExpr(e.Right, params)
+		r, rc, err := bindExprCOW(e.Right, params)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		return &parser.BinaryOpExpr{Left: l, Op: e.Op, Right: r}, nil
+		if !lc && !rc {
+			return expr, false, nil
+		}
+		return &parser.BinaryOpExpr{Left: l, Op: e.Op, Right: r}, true, nil
 	case *parser.UnaryOpExpr:
-		sub, err := bindExpr(e.Expr, params)
-		if err != nil {
-			return nil, err
+		sub, c, err := bindExprCOW(e.Expr, params)
+		if err != nil || !c {
+			return expr, false, err
 		}
-		return &parser.UnaryOpExpr{Op: e.Op, Expr: sub}, nil
+		return &parser.UnaryOpExpr{Op: e.Op, Expr: sub}, true, nil
 	case *parser.CastExpr:
-		sub, err := bindExpr(e.Expr, params)
-		if err != nil {
-			return nil, err
+		sub, c, err := bindExprCOW(e.Expr, params)
+		if err != nil || !c {
+			return expr, false, err
 		}
-		return &parser.CastExpr{Expr: sub, TargetType: e.TargetType}, nil
+		return &parser.CastExpr{Expr: sub, TargetType: e.TargetType}, true, nil
 	case *parser.AnyAllExpr:
-		l, err := bindExpr(e.Left, params)
+		l, lc, err := bindExprCOW(e.Left, params)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		r, err := bindExpr(e.Right, params)
+		r, rc, err := bindExprCOW(e.Right, params)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		return &parser.AnyAllExpr{Left: l, Op: e.Op, Right: r, IsAll: e.IsAll}, nil
+		if !lc && !rc {
+			return expr, false, nil
+		}
+		return &parser.AnyAllExpr{Left: l, Op: e.Op, Right: r, IsAll: e.IsAll}, true, nil
 	case *parser.IsNullExpr:
-		sub, err := bindExpr(e.Expr, params)
-		if err != nil {
-			return nil, err
+		sub, c, err := bindExprCOW(e.Expr, params)
+		if err != nil || !c {
+			return expr, false, err
 		}
-		return &parser.IsNullExpr{Expr: sub, Not: e.Not}, nil
+		return &parser.IsNullExpr{Expr: sub, Not: e.Not}, true, nil
 	case *parser.BetweenExpr:
-		ex, err := bindExpr(e.Expr, params)
+		ex, ec, err := bindExprCOW(e.Expr, params)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		lo, err := bindExpr(e.Low, params)
+		lo, lc, err := bindExprCOW(e.Low, params)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		hi, err := bindExpr(e.High, params)
+		hi, hc, err := bindExprCOW(e.High, params)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		return &parser.BetweenExpr{Expr: ex, Low: lo, High: hi, Not: e.Not}, nil
+		if !ec && !lc && !hc {
+			return expr, false, nil
+		}
+		return &parser.BetweenExpr{Expr: ex, Low: lo, High: hi, Not: e.Not}, true, nil
 	case *parser.InExpr:
-		ex, err := bindExpr(e.Expr, params)
-		if err != nil {
-			return nil, err
-		}
-		vals := make([]parser.Expression, len(e.Values))
-		for i, v := range e.Values {
-			if vals[i], err = bindExpr(v, params); err != nil {
-				return nil, err
-			}
-		}
-		return &parser.InExpr{Expr: ex, Values: vals, Subquery: e.Subquery, Not: e.Not}, nil
+		return bindInExprCOW(e, params)
 	case *parser.FuncCallExpr:
-		args := make([]parser.Expression, len(e.Args))
-		for i, a := range e.Args {
-			var err error
-			if args[i], err = bindExpr(a, params); err != nil {
-				return nil, err
-			}
+		args, copied, err := bindExprSliceCOW(e.Args, params)
+		if err != nil || !copied {
+			return expr, false, err
 		}
-		return &parser.FuncCallExpr{Schema: e.Schema, Name: e.Name, Distinct: e.Distinct, Args: args, IsStar: e.IsStar}, nil
+		return &parser.FuncCallExpr{Schema: e.Schema, Name: e.Name, Distinct: e.Distinct, Args: args, IsStar: e.IsStar}, true, nil
 	case *parser.ArrayExpr:
-		elems := make([]parser.Expression, len(e.Elements))
-		for i, el := range e.Elements {
-			var err error
-			if elems[i], err = bindExpr(el, params); err != nil {
-				return nil, err
-			}
+		elems, copied, err := bindExprSliceCOW(e.Elements, params)
+		if err != nil || !copied {
+			return expr, false, err
 		}
-		return &parser.ArrayExpr{Elements: elems}, nil
+		return &parser.ArrayExpr{Elements: elems}, true, nil
 	default:
-		return expr, nil
+		return expr, false, nil
 	}
 }

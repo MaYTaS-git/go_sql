@@ -174,6 +174,9 @@ func tryFastPointUpdateParams(w io.Writer, stmt *parser.UpdateStmt, tbl *catalog
 	if !found {
 		return true, WriteCommandComplete(w, "UPDATE 0")
 	}
+	if handled, spliced, sErr := trySpliceFastPointUpdate(w, stmt, tbl, params, raw, pkBytes, session); spliced {
+		return handled, sErr
+	}
 
 	var oldStack [32]any
 	var newStack [32]any

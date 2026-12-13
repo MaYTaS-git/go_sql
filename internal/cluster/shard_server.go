@@ -118,6 +118,7 @@ func (s *ShardServer) serveConn(conn net.Conn) {
 	}
 	br := bufio.NewReaderSize(conn, 64*1024)
 	bw := bufio.NewWriterSize(conn, 64*1024)
+	respBuf := make([]byte, 0, 512)
 
 	for {
 		op, reqHLC, payload, err := readRPCFrame(br)
@@ -131,7 +132,8 @@ func (s *ShardServer) serveConn(conn net.Conn) {
 		if s.clock != nil {
 			res.HLC = s.clock.Now()
 		}
-		if err := writeRPCFrame(bw, op, res.HLC, encodeShardResult(res)); err != nil {
+		respBuf = encodeShardResultInto(respBuf[:0], res)
+		if err := writeRPCFrame(bw, op, res.HLC, respBuf); err != nil {
 			return
 		}
 		if err := bw.Flush(); err != nil {
@@ -209,21 +211,32 @@ func (s *ShardServer) dispatchRPC(op uint8, reqHLC uint64, pay []byte) ShardResu
 	}
 }
 
-// shardConnPool maintains pooled persistent TCP connections per shard node address.
+type pooledShardConn struct {
+	conn net.Conn
+	br   *bufio.Reader
+	bw   *bufio.Writer
+}
+
 type shardConnPool struct {
-	mu    sync.Mutex
-	pools map[string]chan net.Conn
+	mu    sync.RWMutex
+	pools map[string]chan *pooledShardConn
 }
 
 func newShardConnPool() *shardConnPool {
-	return &shardConnPool{pools: make(map[string]chan net.Conn)}
+	return &shardConnPool{pools: make(map[string]chan *pooledShardConn)}
 }
 
-func (p *shardConnPool) getPool(addr string) chan net.Conn {
-	p.mu.Lock()
+func (p *shardConnPool) getPool(addr string) chan *pooledShardConn {
+	p.mu.RLock()
 	ch := p.pools[addr]
+	p.mu.RUnlock()
+	if ch != nil {
+		return ch
+	}
+	p.mu.Lock()
+	ch = p.pools[addr]
 	if ch == nil {
-		ch = make(chan net.Conn, 16)
+		ch = make(chan *pooledShardConn, 16)
 		p.pools[addr] = ch
 	}
 	p.mu.Unlock()
@@ -233,12 +246,11 @@ func (p *shardConnPool) getPool(addr string) chan net.Conn {
 func (p *shardConnPool) call(addr string, op uint8, hlc uint64, payload []byte) (ShardResult, error) {
 	ch := p.getPool(addr)
 	for attempt := 0; attempt < 2; attempt++ {
-		var conn net.Conn
+		var pc *pooledShardConn
 		select {
-		case conn = <-ch:
+		case pc = <-ch:
 		default:
-			var err error
-			conn, err = net.DialTimeout("tcp", addr, 2*time.Second)
+			conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
 			if err != nil {
 				return ShardResult{}, err
 			}
@@ -249,22 +261,23 @@ func (p *shardConnPool) call(addr string, op uint8, hlc uint64, payload []byte) 
 				_ = conn.Close()
 				return ShardResult{}, err
 			}
+			pc = &pooledShardConn{conn: conn, br: bufio.NewReaderSize(conn, 64*1024), bw: bufio.NewWriterSize(conn, 64*1024)}
 		}
-		_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
-		if err := writeRPCFrame(conn, op, hlc, payload); err != nil {
-			_ = conn.Close()
+		_ = pc.conn.SetDeadline(time.Now().Add(30 * time.Second))
+		if err := writeRPCFrame(pc.bw, op, hlc, payload); err != nil || pc.bw.Flush() != nil {
+			_ = pc.conn.Close()
 			continue
 		}
-		_, respHLC, respPay, err := readRPCFrame(conn)
+		_, respHLC, respPay, err := readRPCFrame(pc.br)
 		if err != nil {
-			_ = conn.Close()
+			_ = pc.conn.Close()
 			continue
 		}
-		_ = conn.SetDeadline(time.Time{})
+		_ = pc.conn.SetDeadline(time.Time{})
 		select {
-		case ch <- conn:
+		case ch <- pc:
 		default:
-			_ = conn.Close()
+			_ = pc.conn.Close()
 		}
 		return decodeShardResult(respPay, respHLC)
 	}
@@ -275,8 +288,8 @@ func (p *shardConnPool) closeAll() {
 	p.mu.Lock()
 	for _, ch := range p.pools {
 		close(ch)
-		for c := range ch {
-			_ = c.Close()
+		for pc := range ch {
+			_ = pc.conn.Close()
 		}
 	}
 	clear(p.pools)

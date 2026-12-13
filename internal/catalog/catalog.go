@@ -19,6 +19,7 @@ type Catalog struct {
 	mu                sync.RWMutex
 	epoch             atomic.Uint64
 	mayHaveHNSW       atomic.Bool
+	snap              atomic.Pointer[catalogSnapshot]
 	NextGlobalTableID uint32               `json:"next_global_table_id,omitempty"`
 	Databases         map[string]*Database `json:"databases"`
 }
@@ -30,6 +31,9 @@ func (c *Catalog) Epoch() uint64 {
 
 // MarkChanged increments the catalog DDL epoch after external metadata mutations.
 func (c *Catalog) MarkChanged() {
+	c.mu.Lock()
+	c.publishSnapshotLocked()
+	c.mu.Unlock()
 	c.epoch.Add(1)
 }
 
@@ -44,6 +48,7 @@ func NewCatalog() *Catalog {
 		Tables:      make(map[string]*Table),
 		NextTableID: 1000,
 	}
+	c.publishSnapshotLocked()
 	return c
 }
 
@@ -85,6 +90,7 @@ func (c *Catalog) CreateDatabase(dbName string) error {
 		Tables:      make(map[string]*Table),
 		NextTableID: c.NextGlobalTableID,
 	}
+	c.publishSnapshotLocked()
 	c.epoch.Add(1)
 	return nil
 }
@@ -101,14 +107,28 @@ func (c *Catalog) DropDatabase(dbName string) error {
 		return fmt.Errorf("database %q does not exist", dbName)
 	}
 	delete(c.Databases, lower)
+	c.publishSnapshotLocked()
 	c.epoch.Add(1)
 	return nil
 }
 
 // GetTable retrieves a table by database name and table name.
 func (c *Catalog) GetTable(dbName, tableName string) (*Table, error) {
-	lowerDB := strings.ToLower(dbName)
-	lowerTbl := strings.ToLower(tableName)
+	lowerDB := toLowerASCIIFast(dbName)
+	lowerTbl := toLowerASCIIFast(tableName)
+	if snap := c.snap.Load(); snap != nil {
+		db, ok := snap.dbs[lowerDB]
+		if !ok {
+			return nil, fmt.Errorf("database %q does not exist", dbName)
+		}
+		tbl, ok := db.tables[lowerTbl]
+		if !ok {
+			return nil, fmt.Errorf("table %q does not exist", tableName)
+		}
+		if tbl.ColMap != nil {
+			return tbl, nil
+		}
+	}
 	c.mu.RLock()
 	db, ok := c.Databases[lowerDB]
 	if !ok {
@@ -171,6 +191,7 @@ func (c *Catalog) CreateTable(dbName string, tbl *Table) error {
 	tbl.NumSlots = len(tbl.Columns)
 	tbl.InitRuntime()
 	db.Tables[lowered] = tbl
+	c.publishSnapshotLocked()
 	c.epoch.Add(1)
 	return nil
 }
@@ -237,6 +258,7 @@ func (c *Catalog) CreateIndexTypedReturning(dbName, tableName, indexName string,
 	if newIdx.Method == "hnsw" {
 		c.mayHaveHNSW.Store(true)
 	}
+	c.publishSnapshotLocked()
 	c.epoch.Add(1)
 	return &cp.Indexes[len(cp.Indexes)-1], nil
 }
@@ -255,34 +277,7 @@ func (c *Catalog) DropTable(dbName, tableName string) error {
 		return fmt.Errorf("table %q does not exist", tableName)
 	}
 	delete(db.Tables, lowered)
+	c.publishSnapshotLocked()
 	c.epoch.Add(1)
 	return nil
-}
-
-// ListDatabases returns all registered database names.
-func (c *Catalog) ListDatabases() []string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	names := make([]string, 0, len(c.Databases))
-	for name := range c.Databases {
-		names = append(names, name)
-	}
-	return names
-}
-
-// ListTables returns all table names in a database.
-func (c *Catalog) ListTables(dbName string) ([]string, error) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
-	db, ok := c.Databases[strings.ToLower(dbName)]
-	if !ok {
-		return nil, fmt.Errorf("database %q does not exist", dbName)
-	}
-
-	names := make([]string, 0, len(db.Tables))
-	for name := range db.Tables {
-		names = append(names, name)
-	}
-	return names, nil
 }

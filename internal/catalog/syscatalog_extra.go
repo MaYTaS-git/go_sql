@@ -19,8 +19,8 @@ func (c *Catalog) buildPGDatabase() *VirtualTable {
 	return &VirtualTable{Columns: cols, Rows: rows}
 }
 
-func (c *Catalog) buildPGSettings() *VirtualTable {
-	return &VirtualTable{
+var (
+	vtPGSettings = &VirtualTable{
 		Columns: []Column{
 			{ID: 1, Name: "name", Type: TypeString},
 			{ID: 2, Name: "setting", Type: TypeString},
@@ -35,7 +35,25 @@ func (c *Catalog) buildPGSettings() *VirtualTable {
 			{"transaction_isolation", "repeatable read"},
 		},
 	}
-}
+	vtPGRange = &VirtualTable{
+		Columns: []Column{
+			{ID: 1, Name: "rngtypid", Type: TypeInt32},
+			{ID: 2, Name: "rngsubtype", Type: TypeInt32},
+			{ID: 3, Name: "rngcollation", Type: TypeInt32},
+			{ID: 4, Name: "rngsubopc", Type: TypeInt32},
+			{ID: 5, Name: "rngcanonical", Type: TypeString},
+			{ID: 6, Name: "rngsubdiff", Type: TypeString},
+		},
+	}
+	vtPGDescription = &VirtualTable{
+		Columns: []Column{
+			{ID: 1, Name: "objoid", Type: TypeInt32},
+			{ID: 2, Name: "classoid", Type: TypeInt32},
+			{ID: 3, Name: "objsubid", Type: TypeInt32},
+			{ID: 4, Name: "description", Type: TypeString},
+		},
+	}
+)
 
 func (c *Catalog) buildPGTables(dbName string) *VirtualTable {
 	cols := []Column{
@@ -48,28 +66,4 @@ func (c *Catalog) buildPGTables(dbName string) *VirtualTable {
 		rows = append(rows, []any{"public", tbl.Name, "postgres"})
 	}
 	return &VirtualTable{Columns: cols, Rows: rows}
-}
-
-func (c *Catalog) buildPGRange() *VirtualTable {
-	return &VirtualTable{
-		Columns: []Column{
-			{ID: 1, Name: "rngtypid", Type: TypeInt32},
-			{ID: 2, Name: "rngsubtype", Type: TypeInt32},
-			{ID: 3, Name: "rngcollation", Type: TypeInt32},
-			{ID: 4, Name: "rngsubopc", Type: TypeInt32},
-			{ID: 5, Name: "rngcanonical", Type: TypeString},
-			{ID: 6, Name: "rngsubdiff", Type: TypeString},
-		},
-	}
-}
-
-func (c *Catalog) buildPGDescription() *VirtualTable {
-	return &VirtualTable{
-		Columns: []Column{
-			{ID: 1, Name: "objoid", Type: TypeInt32},
-			{ID: 2, Name: "classoid", Type: TypeInt32},
-			{ID: 3, Name: "objsubid", Type: TypeInt32},
-			{ID: 4, Name: "description", Type: TypeString},
-		},
-	}
 }

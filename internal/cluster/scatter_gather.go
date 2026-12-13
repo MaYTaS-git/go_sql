@@ -1,9 +1,11 @@
 package cluster
 
 import (
+	"encoding/binary"
 	"fmt"
-	"sort"
-	"strings"
+	"math"
+	"slices"
+	"unsafe"
 
 	"gosql/internal/catalog"
 	"gosql/internal/sql/executor"
@@ -97,11 +99,15 @@ func (c *Coordinator) execScatterScan(db, rawSQL string, sel *parser.SelectStmt,
 	}
 
 	var cols []catalog.Column
-	var allRows [][]any
+	totalRows := 0
 	for _, r := range results {
 		if len(cols) == 0 && len(r.Cols) > 0 {
 			cols = r.Cols
 		}
+		totalRows += len(r.Rows)
+	}
+	allRows := make([][]any, 0, totalRows)
+	for _, r := range results {
 		allRows = append(allRows, r.Rows...)
 	}
 
@@ -139,21 +145,52 @@ func (c *Coordinator) execScatterScan(db, rawSQL string, sel *parser.SelectStmt,
 	return ShardResult{Cols: cols, Rows: allRows, Tag: fmt.Sprintf("SELECT %d", len(allRows))}, nil
 }
 
+func appendClusterKey(buf []byte, vals []any) []byte {
+	for _, v := range vals {
+		if v == nil {
+			buf = append(buf, 0)
+			continue
+		}
+		switch x := v.(type) {
+		case bool:
+			if x {
+				buf = append(buf, 1, 1)
+			} else {
+				buf = append(buf, 1, 0)
+			}
+		case int64:
+			buf = append(buf, 2)
+			buf = binary.LittleEndian.AppendUint64(buf, uint64(x))
+		case int:
+			buf = append(buf, 2)
+			buf = binary.LittleEndian.AppendUint64(buf, uint64(int64(x)))
+		case float64:
+			buf = append(buf, 3)
+			buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(x))
+		case string:
+			buf = append(buf, 4)
+			buf = binary.LittleEndian.AppendUint32(buf, uint32(len(x)))
+			buf = append(buf, x...)
+		default:
+			s := fmt.Sprint(x)
+			buf = append(buf, 5)
+			buf = binary.LittleEndian.AppendUint32(buf, uint32(len(s)))
+			buf = append(buf, s...)
+		}
+	}
+	return buf
+}
+
 func dedupClusterRows(cols []catalog.Column, rows [][]any) [][]any {
 	seen := make(map[string]struct{}, len(rows))
 	out := make([][]any, 0, len(rows))
 	_ = cols
+	kb := make([]byte, 0, 64)
 	for _, r := range rows {
-		var sb strings.Builder
-		for i, v := range r {
-			if i > 0 {
-				sb.WriteByte(0x1F)
-			}
-			sb.WriteString(fmt.Sprint(v))
-		}
-		k := sb.String()
-		if _, ok := seen[k]; !ok {
-			seen[k] = struct{}{}
+		kb = appendClusterKey(kb[:0], r)
+		kv := unsafe.String(unsafe.SliceData(kb), len(kb))
+		if _, ok := seen[kv]; !ok {
+			seen[string(kb)] = struct{}{}
 			out = append(out, r)
 		}
 	}
@@ -161,30 +198,32 @@ func dedupClusterRows(cols []catalog.Column, rows [][]any) [][]any {
 }
 
 func sortClusterRows(cols []catalog.Column, rows [][]any, orderBy []parser.OrderByItem) {
+	nObs := len(orderBy)
 	type keyed struct {
 		row  []any
 		keys []any
 	}
+	keySlab := make([]any, len(rows)*nObs)
 	items := make([]keyed, len(rows))
 	for i, r := range rows {
-		ks := make([]any, len(orderBy))
+		ks := keySlab[i*nObs : (i+1)*nObs]
 		for oi, ob := range orderBy {
 			v, _ := executor.EvalRow(ob.Expr, cols, r)
 			ks[oi] = v
 		}
 		items[i] = keyed{row: r, keys: ks}
 	}
-	sort.SliceStable(items, func(i, j int) bool {
+	slices.SortStableFunc(items, func(a, b keyed) int {
 		for oi, ob := range orderBy {
-			cmp := executor.CompareValues(items[i].keys[oi], items[j].keys[oi])
+			cmp := executor.CompareValues(a.keys[oi], b.keys[oi])
 			if cmp != 0 {
 				if ob.Desc {
-					return cmp > 0
+					return -cmp
 				}
-				return cmp < 0
+				return cmp
 			}
 		}
-		return false
+		return 0
 	})
 	for i := range items {
 		rows[i] = items[i].row

@@ -7,24 +7,32 @@ import (
 
 // Parser parses SQL token streams into AST nodes.
 type Parser struct {
+	lex        Lexer
 	lexer      *Lexer
 	cur        Token
 	autoParam  int
 	parseError error
 }
 
+func (p *Parser) init(input string) {
+	p.lex = Lexer{input: input}
+	p.lexer = &p.lex
+	p.autoParam = 0
+	p.parseError = nil
+	p.nextToken()
+}
+
 // NewParser creates a new Parser for the SQL input.
 func NewParser(input string) *Parser {
-	p := &Parser{
-		lexer: NewLexer(input),
-	}
-	p.nextToken()
+	p := &Parser{}
+	p.init(input)
 	return p
 }
 
 // ParseSQL parses a single SQL statement.
 func ParseSQL(sql string) (Statement, error) {
-	p := NewParser(sql)
+	var p Parser
+	p.init(sql)
 	if p.parseError != nil {
 		return nil, p.parseError
 	}
@@ -33,7 +41,8 @@ func ParseSQL(sql string) (Statement, error) {
 
 // ParseAllSQL parses one or more semicolon-separated SQL statements.
 func ParseAllSQL(sql string) ([]Statement, error) {
-	p := NewParser(sql)
+	var p Parser
+	p.init(sql)
 	if p.parseError != nil {
 		return nil, p.parseError
 	}

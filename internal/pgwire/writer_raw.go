@@ -89,18 +89,34 @@ func WriteDataRowFromRawPayload(
 		}
 	}
 
-	var local [512]byte
-	var buf []byte
-	if scratch != nil {
-		buf = (*scratch)[:0]
-	} else {
-		buf = local[:0]
+	if scratch == nil {
+		var local [512]byte
+		buf := appendRawDataRow(local[:0], raw, tbl, outCols, colIdx, formats, slotCount, &slotTags, &slotStart, &slotEnd)
+		_, err := w.Write(buf)
+		return true, err
 	}
+	buf := appendRawDataRow((*scratch)[:0], raw, tbl, outCols, colIdx, formats, slotCount, &slotTags, &slotStart, &slotEnd)
+	*scratch = buf
+	_, err := w.Write(buf)
+	return true, err
+}
 
+func appendRawDataRow(
+	buf []byte,
+	raw []byte,
+	tbl *catalog.Table,
+	outCols []catalog.Column,
+	colIdx []int,
+	formats []int16,
+	slotCount int,
+	slotTags *[32]byte,
+	slotStart, slotEnd *[32]int32,
+) []byte {
+	start := len(buf)
 	buf = append(buf, TypeDataRow, 0, 0, 0, 0)
 	buf = binary.BigEndian.AppendUint16(buf, uint16(len(outCols)))
 	var tmp [64]byte
-	var vecTmp [128]byte
+	allText := len(formats) == 0 || (len(formats) == 1 && formats[0] == 0)
 
 	for i := range outCols {
 		tblCol := i
@@ -115,8 +131,14 @@ func WriteDataRowFromRawPayload(
 
 		tag := slotTags[slot]
 		valRaw := raw[slotStart[slot]:slotEnd[slot]]
-		fmtCode := pickColFormat(formats, i)
-		oid := outCols[i].Type.OID()
+		var fmtCode int16
+		var oid catalog.OID
+		if !allText {
+			fmtCode = pickColFormat(formats, i)
+			if fmtCode == 1 {
+				oid = outCols[i].Type.OID()
+			}
+		}
 
 		switch tag {
 		case storage.TagBoolFalse, storage.TagBoolTrue:
@@ -163,26 +185,21 @@ func WriteDataRowFromRawPayload(
 			buf = binary.BigEndian.AppendUint32(buf, uint32(len(valRaw)))
 			buf = append(buf, valRaw...)
 		case storage.TagVector:
-			vb := vecTmp[:0]
-			vb = append(vb, '[')
+			lenPos := len(buf)
+			buf = append(buf, 0, 0, 0, 0, '[')
 			dim := len(valRaw) / 8
 			for d := 0; d < dim; d++ {
 				if d > 0 {
-					vb = append(vb, ',')
+					buf = append(buf, ',')
 				}
 				f := math.Float64frombits(binary.BigEndian.Uint64(valRaw[d*8 : d*8+8]))
-				vb = strconv.AppendFloat(vb, f, 'g', -1, 64)
+				buf = strconv.AppendFloat(buf, f, 'g', -1, 64)
 			}
-			vb = append(vb, ']')
-			buf = binary.BigEndian.AppendUint32(buf, uint32(len(vb)))
-			buf = append(buf, vb...)
+			buf = append(buf, ']')
+			binary.BigEndian.PutUint32(buf[lenPos:lenPos+4], uint32(len(buf)-lenPos-4))
 		}
 	}
 
-	binary.BigEndian.PutUint32(buf[1:5], uint32(len(buf)-1))
-	if scratch != nil {
-		*scratch = buf
-	}
-	_, err := w.Write(buf)
-	return true, err
+	binary.BigEndian.PutUint32(buf[start+1:start+5], uint32(len(buf)-start-1))
+	return buf
 }

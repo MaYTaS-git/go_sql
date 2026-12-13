@@ -6,7 +6,8 @@ import (
 )
 
 func (p *Parser) parseInsertValuesFast() ([][]Expression, [][]any, error) {
-	rawSlab := make([]any, 0, 1024)
+	var rawStack [64]any
+	rawSlab := rawStack[:0]
 	rowCount := 0
 	colCount := -1
 

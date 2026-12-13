@@ -46,6 +46,8 @@ type Table struct {
 	NumSlots     int            `json:"num_slots"`
 	AutoIncr     int64          `json:"auto_incr"`
 	SlotToOut    []int          `json:"-"`
+	pkColIdx     int            `json:"-"`
+	pkIdxReady   bool           `json:"-"`
 	autoSeq      atomic.Int64   `json:"-"`
 }
 
@@ -72,7 +74,23 @@ func (t *Table) InitRuntime() {
 		t.NumSlots = len(t.Columns)
 	}
 	t.rebuildSlotToOut()
+	t.rebuildPKColIndex()
 	t.autoSeq.Store(t.AutoIncr)
+}
+
+func (t *Table) rebuildPKColIndex() {
+	idx := -1
+	if len(t.PrimaryKey) == 1 {
+		pkID := t.PrimaryKey[0]
+		for i := range t.Columns {
+			if t.Columns[i].ID == pkID {
+				idx = i
+				break
+			}
+		}
+	}
+	t.pkColIdx = idx
+	t.pkIdxReady = true
 }
 
 func (t *Table) rebuildSlotToOut() {
@@ -104,14 +122,23 @@ func (t *Table) RebuildColMap() {
 	for i, col := range t.Columns {
 		t.ColMap[strings.ToLower(col.Name)] = i
 	}
+	t.rebuildPKColIndex()
 }
 
 // GetColumn returns the column by name (case-insensitive) and its active slice index.
 func (t *Table) GetColumn(name string) (*Column, int, bool) {
+	if len(t.Columns) <= 12 {
+		for i := range t.Columns {
+			if strings.EqualFold(t.Columns[i].Name, name) {
+				return &t.Columns[i], i, true
+			}
+		}
+		return nil, -1, false
+	}
 	if t.ColMap == nil {
 		t.RebuildColMap()
 	}
-	idx, ok := t.ColMap[strings.ToLower(name)]
+	idx, ok := t.ColMap[toLowerASCIIFast(name)]
 	if !ok || idx < 0 || idx >= len(t.Columns) {
 		return nil, -1, false
 	}
@@ -149,6 +176,9 @@ func (t *Table) GetSlot(i int) int {
 
 // PKColIndex returns the active slice index of the single primary key column, or -1.
 func (t *Table) PKColIndex() int {
+	if t.pkIdxReady {
+		return t.pkColIdx
+	}
 	if len(t.PrimaryKey) != 1 {
 		return -1
 	}

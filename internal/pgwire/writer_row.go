@@ -6,7 +6,6 @@ import (
 	"io"
 	"math"
 	"strconv"
-	"strings"
 
 	"gosql/internal/catalog"
 )
@@ -16,16 +15,8 @@ func WriteDataRow(w io.Writer, vals []any) error {
 	return WriteDataRowFormats(w, vals, nil, nil, nil)
 }
 
-// WriteDataRowFormats writes a single DataRow ('D') supporting text/binary formats and reusable scratch buffer.
-func WriteDataRowFormats(w io.Writer, vals []any, cols []catalog.Column, formats []int16, scratch *[]byte) error {
-	var local [512]byte
-	var buf []byte
-	if scratch != nil {
-		buf = (*scratch)[:0]
-	} else {
-		buf = local[:0]
-	}
-
+func appendDataRowFormats(buf []byte, vals []any, cols []catalog.Column, formats []int16) []byte {
+	start := len(buf)
 	buf = append(buf, TypeDataRow, 0, 0, 0, 0)
 	buf = binary.BigEndian.AppendUint16(buf, uint16(len(vals)))
 	var tmp [64]byte
@@ -47,10 +38,20 @@ func WriteDataRowFormats(w io.Writer, vals []any, cols []catalog.Column, formats
 		}
 	}
 
-	binary.BigEndian.PutUint32(buf[1:5], uint32(len(buf)-1))
-	if scratch != nil {
-		*scratch = buf
+	binary.BigEndian.PutUint32(buf[start+1:start+5], uint32(len(buf)-start-1))
+	return buf
+}
+
+// WriteDataRowFormats writes a single DataRow ('D') supporting text/binary formats and reusable scratch buffer.
+func WriteDataRowFormats(w io.Writer, vals []any, cols []catalog.Column, formats []int16, scratch *[]byte) error {
+	if scratch == nil {
+		var local [512]byte
+		buf := appendDataRowFormats(local[:0], vals, cols, formats)
+		_, err := w.Write(buf)
+		return err
 	}
+	buf := appendDataRowFormats((*scratch)[:0], vals, cols, formats)
+	*scratch = buf
 	_, err := w.Write(buf)
 	return err
 }
@@ -97,9 +98,7 @@ func appendTextValue(buf []byte, v any, tmp []byte) []byte {
 		buf = binary.BigEndian.AppendUint32(buf, 1)
 		return append(buf, ch)
 	case []float64:
-		s := formatVectorText(val)
-		buf = binary.BigEndian.AppendUint32(buf, uint32(len(s)))
-		return append(buf, s...)
+		return appendVectorTextWire(buf, val)
 	default:
 		s := fmt.Sprintf("%v", v)
 		buf = binary.BigEndian.AppendUint32(buf, uint32(len(s)))
@@ -153,15 +152,16 @@ func appendBinaryValue(buf []byte, v any, oid catalog.OID) []byte {
 	}
 }
 
-func formatVectorText(vec []float64) string {
-	var sb strings.Builder
-	sb.WriteByte('[')
+func appendVectorTextWire(buf []byte, vec []float64) []byte {
+	lenPos := len(buf)
+	buf = append(buf, 0, 0, 0, 0, '[')
 	for i, f := range vec {
 		if i > 0 {
-			sb.WriteByte(',')
+			buf = append(buf, ',')
 		}
-		sb.WriteString(strconv.FormatFloat(f, 'g', -1, 64))
+		buf = strconv.AppendFloat(buf, f, 'g', -1, 64)
 	}
-	sb.WriteByte(']')
-	return sb.String()
+	buf = append(buf, ']')
+	binary.BigEndian.PutUint32(buf[lenPos:lenPos+4], uint32(len(buf)-lenPos-4))
+	return buf
 }

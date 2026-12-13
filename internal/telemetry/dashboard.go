@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"runtime"
+	"sync"
 	"time"
 
 	"gosql/internal/catalog"
@@ -17,21 +18,20 @@ func HandleDashboardUI(w http.ResponseWriter, r *http.Request) {
 
 // HandleAPIStats returns live JSON telemetry metrics.
 func HandleAPIStats(w http.ResponseWriter, r *http.Request) {
-	var mem runtime.MemStats
-	runtime.ReadMemStats(&mem)
+	mem := readMemSnapshot()
 
 	data := map[string]any{
-		"engine":           EngineName,
-		"version":          EngineVersion,
-		"uptime_seconds":   time.Since(StartTime).Seconds(),
-		"uptime_human":     time.Since(StartTime).Round(time.Second).String(),
-		"total_queries":    TotalQueries.Load(),
-		"active_sessions":  ActiveSessions.Load(),
-		"alloc_mb":         float64(mem.Alloc) / (1024 * 1024),
-		"sys_mb":           float64(mem.Sys) / (1024 * 1024),
-		"num_gc":           mem.NumGC,
-		"num_goroutines":   runtime.NumGoroutine(),
-		"arch":             runtime.GOOS + "/" + runtime.GOARCH,
+		"engine":          EngineName,
+		"version":         EngineVersion,
+		"uptime_seconds":  time.Since(StartTime).Seconds(),
+		"uptime_human":    time.Since(StartTime).Round(time.Second).String(),
+		"total_queries":   TotalQueries.Load(),
+		"active_sessions": ActiveSessions.Load(),
+		"alloc_mb":        float64(mem.allocBytes) / (1024 * 1024),
+		"sys_mb":          float64(mem.sysBytes) / (1024 * 1024),
+		"num_gc":          mem.numGC,
+		"num_goroutines":  runtime.NumGoroutine(),
+		"arch":            runtime.GOOS + "/" + runtime.GOARCH,
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -40,15 +40,31 @@ func HandleAPIStats(w http.ResponseWriter, r *http.Request) {
 
 // HandleAPITables returns database schema information in JSON.
 func HandleAPITables(cat *catalog.Catalog) http.HandlerFunc {
+	type TableInfo struct {
+		Name    string           `json:"name"`
+		Columns []catalog.Column `json:"columns"`
+		Indexes []catalog.Index  `json:"indexes"`
+	}
+	var (
+		mu          sync.RWMutex
+		cachedEpoch uint64
+		cachedJSON  []byte
+		hasCached   bool
+	)
 	return func(w http.ResponseWriter, r *http.Request) {
-		tables, _ := cat.ListTables("postgres")
-		type TableInfo struct {
-			Name    string           `json:"name"`
-			Columns []catalog.Column `json:"columns"`
-			Indexes []catalog.Index  `json:"indexes"`
+		epoch := cat.Epoch()
+		mu.RLock()
+		if hasCached && cachedEpoch == epoch {
+			payload := cachedJSON
+			mu.RUnlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(payload)
+			return
 		}
+		mu.RUnlock()
 
-		var list []TableInfo
+		tables, _ := cat.ListTables("postgres")
+		list := make([]TableInfo, 0, len(tables))
 		for _, name := range tables {
 			tbl, err := cat.GetTable("postgres", name)
 			if err != nil {
@@ -60,9 +76,16 @@ func HandleAPITables(cat *catalog.Catalog) http.HandlerFunc {
 				Indexes: tbl.Indexes,
 			})
 		}
+		payload, _ := json.Marshal(map[string]any{"tables": list})
+
+		mu.Lock()
+		cachedEpoch = epoch
+		cachedJSON = payload
+		hasCached = true
+		mu.Unlock()
 
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"tables": list})
+		_, _ = w.Write(payload)
 	}
 }
 

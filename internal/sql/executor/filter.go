@@ -66,6 +66,15 @@ func (f *FilterExecutor) Next() (*BatchChunk, error) {
 				chunk.HasSel = true
 				return chunk, nil
 			}
+			if sub, ok := f.vectorKernel.(VectorSubsetPredicate); ok {
+				finalCount := sub.EvalSubset(chunk, chunk.SelVector[:chunk.Length], chunk.Length, chunk.SelVector[:])
+				if finalCount == 0 {
+					continue
+				}
+				chunk.Length = finalCount
+				chunk.HasSel = true
+				return chunk, nil
+			}
 			rawLen := chunk.RawLen
 			if rawLen <= 0 {
 				rawLen = chunk.Capacity

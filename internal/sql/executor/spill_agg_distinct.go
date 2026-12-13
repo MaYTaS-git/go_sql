@@ -39,7 +39,7 @@ func newGroupAggSpill(numCols int) (*groupAggSpillState, error) {
 }
 
 func (gs *groupAggSpillState) writeRawRow(key string, row []any) error {
-	p := hashKeyBucket([]byte(key))
+	p := hashKeyString(key)
 	rec := make([]any, 0, len(row)+1)
 	rec = append(rec, key)
 	rec = append(rec, row...)

@@ -1,18 +1,13 @@
 package storage
 
 import (
-	"bytes"
 	"encoding/binary"
-	"slices"
 	"sync"
 	"sync/atomic"
-
-	"github.com/cockroachdb/pebble"
 )
 
 const (
 	pkBloomWords = 8192
-	pkBloomMask  = uint64(pkBloomWords*64 - 1)
 )
 
 type pkTableGuard struct {
@@ -22,8 +17,10 @@ type pkTableGuard struct {
 	tracked atomic.Bool
 	only8   atomic.Bool
 	hasMax8 atomic.Bool
+	_       [40]byte
 	max8    atomic.Uint64
-	bloom   [pkBloomWords]atomic.Uint64
+	_       [56]byte
+	bloom   *[pkBloomWords]atomic.Uint64
 }
 
 func (e *Engine) resetPKGuard(tableID uint32) {
@@ -33,7 +30,11 @@ func (e *Engine) resetPKGuard(tableID uint32) {
 }
 
 func (e *Engine) getPKGuard(tableID uint32) *pkTableGuard {
-	ts := e.getTableState(tableID)
+	return e.getPKGuardState(e.getTableState(tableID))
+}
+
+func (e *Engine) getPKGuardState(ts *tableState) *pkTableGuard {
+	tableID := ts.id
 	g := ts.pkGuard.Load()
 	if g == nil {
 		cand := &pkTableGuard{tableID: tableID}
@@ -63,6 +64,7 @@ func (e *Engine) getPKGuard(tableID uint32) *pkTableGuard {
 	}
 	empty, ok := e.isTableEmptyOnDisk(tableID)
 	if ok && empty {
+		g.bloom = new([pkBloomWords]atomic.Uint64)
 		g.only8.Store(true)
 		g.tracked.Store(true)
 	}
@@ -74,19 +76,23 @@ func (e *Engine) getPKGuard(tableID uint32) *pkTableGuard {
 }
 
 func (e *Engine) isTableEmptyOnDisk(tableID uint32) (bool, bool) {
-	var prefBuf [6]byte
-	var upBuf [6]byte
-	prefBuf[0] = 't'
-	binary.BigEndian.PutUint32(prefBuf[1:5], tableID)
-	upBuf[0] = 't'
-	binary.BigEndian.PutUint32(upBuf[1:5], tableID)
-	upBuf[5] = 1
-	iter, err := e.NewIter(&pebble.IterOptions{LowerBound: prefBuf[:5], UpperBound: upBuf[:6]})
+	sc := iterScratchPool.Get().(*iterScratch)
+	binary.BigEndian.PutUint32(sc.loBuf[1:5], tableID)
+	sc.loBuf[0] = 't'
+	binary.BigEndian.PutUint32(sc.hiBuf[1:5], tableID)
+	sc.hiBuf[0] = 't'
+	sc.hiBuf[5] = 1
+	sc.opts.LowerBound = sc.loBuf[:5]
+	sc.opts.UpperBound = sc.hiBuf[:6]
+	iter, err := e.NewIter(&sc.opts)
 	if err != nil {
+		sc.release()
 		return false, false
 	}
-	defer iter.Close()
-	return !iter.First(), true
+	empty := !iter.First()
+	_ = iter.Close()
+	sc.release()
+	return empty, true
 }
 
 func hashPKDual(pk []byte) (uint64, uint64) {
@@ -108,17 +114,21 @@ func hashPKDual(pk []byte) (uint64, uint64) {
 }
 
 func (g *pkTableGuard) mightContain(pk []byte) bool {
+	if g.bloom == nil {
+		return true
+	}
 	h1, h2 := hashPKDual(pk)
-	b1 := h1 & pkBloomMask
-	if (g.bloom[b1>>6].Load() & (uint64(1) << (b1 & 63))) == 0 {
+	blk := ((h1 >> 9) & uint64(pkBloomWords/8-1)) << 3
+	b0 := h1 & 511
+	if (g.bloom[blk+(b0>>6)].Load() & (uint64(1) << (b0 & 63))) == 0 {
 		return false
 	}
-	b2 := (h1 + h2) & pkBloomMask
-	if (g.bloom[b2>>6].Load() & (uint64(1) << (b2 & 63))) == 0 {
+	b1 := (h1 + h2) & 511
+	if (g.bloom[blk+(b1>>6)].Load() & (uint64(1) << (b1 & 63))) == 0 {
 		return false
 	}
-	b3 := (h1 + 2*h2) & pkBloomMask
-	return (g.bloom[b3>>6].Load() & (uint64(1) << (b3 & 63))) != 0
+	b2 := (h1 + 2*h2) & 511
+	return (g.bloom[blk+(b2>>6)].Load() & (uint64(1) << (b2 & 63))) != 0
 }
 
 func (g *pkTableGuard) isGuaranteedAbsent(pk []byte) bool {
@@ -133,43 +143,88 @@ func (g *pkTableGuard) isGuaranteedAbsent(pk []byte) bool {
 	return !g.mightContain(pk)
 }
 
+func (g *pkTableGuard) updateMax8(u uint64) {
+	if !g.hasMax8.Load() {
+		for {
+			cur := g.max8.Load()
+			if cur >= u && g.hasMax8.Load() {
+				break
+			}
+			if g.max8.CompareAndSwap(cur, u) {
+				g.hasMax8.Store(true)
+				break
+			}
+		}
+		return
+	}
+	for {
+		cur := g.max8.Load()
+		if cur >= u || g.max8.CompareAndSwap(cur, u) {
+			break
+		}
+	}
+}
+
+func (g *pkTableGuard) setBloom(pk []byte) {
+	if g.bloom == nil {
+		return
+	}
+	h1, h2 := hashPKDual(pk)
+	blk := ((h1 >> 9) & uint64(pkBloomWords/8-1)) << 3
+	b0 := h1 & 511
+	b1 := (h1 + h2) & 511
+	b2 := (h1 + 2*h2) & 511
+	w0, m0 := blk+(b0>>6), uint64(1)<<(b0&63)
+	if (g.bloom[w0].Load() & m0) == 0 {
+		g.bloom[w0].Or(m0)
+	}
+	w1, m1 := blk+(b1>>6), uint64(1)<<(b1&63)
+	if (g.bloom[w1].Load() & m1) == 0 {
+		g.bloom[w1].Or(m1)
+	}
+	w2, m2 := blk+(b2>>6), uint64(1)<<(b2&63)
+	if (g.bloom[w2].Load() & m2) == 0 {
+		g.bloom[w2].Or(m2)
+	}
+}
+
 func (g *pkTableGuard) observeKey(pk []byte) {
 	if g == nil || !g.tracked.Load() {
 		return
 	}
 	if len(pk) == 8 && g.only8.Load() {
-		u := binary.BigEndian.Uint64(pk)
-		if !g.hasMax8.Load() {
-			for {
-				cur := g.max8.Load()
-				if cur >= u && g.hasMax8.Load() {
-					break
-				}
-				if g.max8.CompareAndSwap(cur, u) {
-					g.hasMax8.Store(true)
-					break
-				}
-			}
-		} else {
-			for {
-				cur := g.max8.Load()
-				if cur >= u || g.max8.CompareAndSwap(cur, u) {
-					break
-				}
-			}
-		}
+		g.updateMax8(binary.BigEndian.Uint64(pk))
 	} else if len(pk) != 8 && g.only8.Load() {
 		g.only8.Store(false)
 	}
+	g.setBloom(pk)
+}
 
-	h1, h2 := hashPKDual(pk)
-	for k := uint64(0); k < 3; k++ {
-		bitIdx := (h1 + k*h2) & pkBloomMask
-		word := bitIdx >> 6
-		mask := uint64(1) << (bitIdx & 63)
-		if (g.bloom[word].Load() & mask) == 0 {
-			g.bloom[word].Or(mask)
+func (g *pkTableGuard) observeBatch(rows []BatchRow) {
+	if g == nil || !g.tracked.Load() || len(rows) == 0 {
+		return
+	}
+	only8 := g.only8.Load()
+	var localMax uint64
+	has8 := false
+	for i := range rows {
+		pk := rows[i].PKBytes
+		if only8 {
+			if len(pk) == 8 {
+				u := binary.BigEndian.Uint64(pk)
+				if !has8 || u > localMax {
+					localMax = u
+					has8 = true
+				}
+			} else {
+				only8 = false
+				g.only8.Store(false)
+			}
 		}
+		g.setBloom(pk)
+	}
+	if has8 {
+		g.updateMax8(localMax)
 	}
 }
 
@@ -191,54 +246,4 @@ func (g *pkTableGuard) all8BatchStrictAscAbsent(rows []BatchRow) bool {
 		prev = u
 	}
 	return true
-}
-
-func checkBatchUniqueOnly(rows []BatchRow) error {
-	if len(rows) <= 1 {
-		return nil
-	}
-	var idxStack [64]int
-	idxs := idxStack[:0]
-	for i := range rows {
-		idxs = append(idxs, i)
-	}
-	slices.SortFunc(idxs, func(a, b int) int {
-		return bytes.Compare(rows[a].PKBytes, rows[b].PKBytes)
-	})
-	for k := 1; k < len(idxs); k++ {
-		if bytes.Equal(rows[idxs[k-1]].PKBytes, rows[idxs[k]].PKBytes) {
-			return ErrDuplicateKey
-		}
-	}
-	return nil
-}
-
-// MaxTableInt64PK seeks the highest persisted 8-byte integer PK for tableID, if any.
-func (e *Engine) MaxTableInt64PK(tableID uint32) (int64, bool) {
-	if e == nil {
-		return 0, false
-	}
-	prefix := EncodeTablePrefix(tableID)
-	upper := EncodeTableUpperBound(tableID)
-	iter, err := e.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: upper})
-	if err != nil {
-		return 0, false
-	}
-	defer iter.Close()
-	if !iter.Last() {
-		return 0, false
-	}
-	key := iter.Key()
-	if len(key) < 14 {
-		return 0, false
-	}
-	pk := key[6 : len(key)-8]
-	if len(pk) != 8 {
-		return 0, false
-	}
-	v, _, err := DecodeInt64(pk)
-	if err != nil {
-		return 0, false
-	}
-	return v, true
 }

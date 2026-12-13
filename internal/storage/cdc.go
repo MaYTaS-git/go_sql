@@ -3,8 +3,6 @@ package storage
 import (
 	"bytes"
 	"encoding/binary"
-	"sync"
-	"sync/atomic"
 
 	"github.com/cockroachdb/pebble"
 )
@@ -25,18 +23,6 @@ type CDCEntry struct {
 	IsDelete bool
 	CommitTS uint64
 	Op       uint8
-}
-
-// CDCLog persists committed mutations in Pebble under prefix 'r'/0/{seq} with an in-memory hot tail cache.
-type CDCLog struct {
-	mu       sync.RWMutex
-	entries  []CDCEntry
-	memCap   int
-	cap      int
-	minSeq   uint64
-	nextSeq  atomic.Uint64
-	notifyMu sync.Mutex
-	notifyCh chan struct{}
 }
 
 func encodeCDCSeqKey(dst []byte, seq uint64) []byte {
@@ -70,72 +56,6 @@ func (e *Engine) EnableCDC(capacity int) {
 	e.mu.Unlock()
 }
 
-func (c *CDCLog) restoreFromDB(db *pebble.DB) {
-	iter, err := db.NewIter(&pebble.IterOptions{
-		LowerBound: []byte{'r', 0x00},
-		UpperBound: cdcSeqUpperBound(),
-	})
-	if err != nil {
-		return
-	}
-	defer iter.Close()
-
-	if iter.First() {
-		if k := iter.Key(); len(k) == 10 {
-			c.minSeq = binary.BigEndian.Uint64(k[2:10])
-		}
-	}
-	if iter.Last() {
-		if k := iter.Key(); len(k) == 10 {
-			maxSeq := binary.BigEndian.Uint64(k[2:10])
-			c.nextSeq.Store(maxSeq)
-		}
-		var tail []CDCEntry
-		for valid := iter.Valid(); valid && len(tail) < c.memCap; valid = iter.Prev() {
-			if entry, ok := UnmarshalCDCEntry(iter.Value()); ok {
-				tail = append(tail, entry)
-			}
-		}
-		// Reverse descending scan back to ascending Seq order.
-		for l, r := 0, len(tail)-1; l < r; l, r = l+1, r-1 {
-			tail[l], tail[r] = tail[r], tail[l]
-		}
-		c.entries = tail
-	}
-}
-
-// CDCNextSeq returns the highest sequence number recorded in the CDC log.
-func (e *Engine) CDCNextSeq() uint64 {
-	if e.cdc == nil {
-		return 0
-	}
-	return e.cdc.nextSeq.Load()
-}
-
-// CDCWaitChan returns a notification channel closed whenever new CDC entries arrive.
-func (e *Engine) CDCWaitChan() <-chan struct{} {
-	if e.cdc == nil {
-		return nil
-	}
-	c := e.cdc
-	c.notifyMu.Lock()
-	if c.notifyCh == nil {
-		c.notifyCh = make(chan struct{})
-	}
-	ch := c.notifyCh
-	c.notifyMu.Unlock()
-	return ch
-}
-
-func (c *CDCLog) signalWaiters() {
-	c.notifyMu.Lock()
-	if c.notifyCh != nil {
-		close(c.notifyCh)
-		c.notifyCh = nil
-	}
-	c.notifyMu.Unlock()
-}
-
 // ReadCDC returns committed CDC entries strictly after afterSeq up to limit entries.
 func (e *Engine) ReadCDC(afterSeq uint64, limit int) []CDCEntry {
 	entries, _ := e.ReadCDCChecked(afterSeq, limit)
@@ -152,28 +72,42 @@ func (e *Engine) ReadCDCChecked(afterSeq uint64, limit int) (entries []CDCEntry,
 	}
 	c := e.cdc
 	c.mu.RLock()
-	defer c.mu.RUnlock()
 
 	if c.minSeq > 1 && afterSeq < c.minSeq-1 {
+		c.mu.RUnlock()
 		return nil, true
 	}
 	topSeq := c.nextSeq.Load()
 	if afterSeq >= topSeq {
+		c.mu.RUnlock()
 		return nil, false
 	}
 
-	if len(c.entries) > 0 && afterSeq+1 >= c.entries[0].Seq {
-		out := make([]CDCEntry, 0, min(limit, len(c.entries)))
-		for i := range c.entries {
-			if c.entries[i].Seq > afterSeq {
-				out = append(out, c.entries[i])
-				if len(out) >= limit {
-					break
-				}
+	if n := len(c.ring); n > 0 && afterSeq+1 >= c.ringAt(0).Seq {
+		lo, hi := 0, n
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if c.ringAt(mid).Seq <= afterSeq {
+				lo = mid + 1
+			} else {
+				hi = mid
 			}
 		}
+		avail := n - lo
+		if avail > limit {
+			avail = limit
+		}
+		var out []CDCEntry
+		if avail > 0 {
+			out = make([]CDCEntry, avail)
+			for k := 0; k < avail; k++ {
+				out[k] = c.ringAt(lo + k)
+			}
+		}
+		c.mu.RUnlock()
 		return out, false
 	}
+	c.mu.RUnlock()
 
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -233,12 +167,7 @@ func (e *Engine) recordCDCEntries(items []CDCEntry) {
 			encBuf = marshalCDCEntryInto(encBuf[:0], eItem)
 			_ = batch.Set(encodeCDCSeqKey(kbuf[:0], seq), encBuf, nil)
 		}
-		if len(c.entries) < c.memCap {
-			c.entries = append(c.entries, eItem)
-		} else if c.memCap > 0 {
-			copy(c.entries, c.entries[1:])
-			c.entries[len(c.entries)-1] = eItem
-		}
+		c.ringPush(eItem)
 	}
 
 	topSeq := c.nextSeq.Load()

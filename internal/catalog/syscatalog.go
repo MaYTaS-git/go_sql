@@ -16,9 +16,9 @@ func (c *Catalog) LookupVirtualTable(dbName, schema, table string) (*VirtualTabl
 	if s == "pg_catalog" || s == "" {
 		switch t {
 		case "pg_type":
-			return c.buildPGType(), true
+			return vtPGType, true
 		case "pg_namespace":
-			return c.buildPGNamespace(), true
+			return vtPGNamespace, true
 		case "pg_class":
 			return c.buildPGClass(dbName), true
 		case "pg_attribute":
@@ -32,26 +32,15 @@ func (c *Catalog) LookupVirtualTable(dbName, schema, table string) (*VirtualTabl
 		case "pg_database":
 			return c.buildPGDatabase(), true
 		case "pg_settings":
-			return c.buildPGSettings(), true
+			return vtPGSettings, true
 		case "pg_tables":
 			return c.buildPGTables(dbName), true
 		case "pg_range":
-			return c.buildPGRange(), true
+			return vtPGRange, true
 		case "pg_description":
-			return c.buildPGDescription(), true
+			return vtPGDescription, true
 		case "pg_am":
-			return &VirtualTable{
-				Columns: []Column{
-					{ID: 1, Name: "oid", Type: TypeInt32},
-					{ID: 2, Name: "amname", Type: TypeString},
-					{ID: 3, Name: "amtype", Type: TypeString},
-				},
-				Rows: [][]any{
-					{int64(403), "btree", "i"},
-					{int64(405), "hash", "i"},
-					{int64(2), "heap", "t"},
-				},
-			}, true
+			return vtPGAM, true
 		}
 	}
 
@@ -61,7 +50,35 @@ func (c *Catalog) LookupVirtualTable(dbName, schema, table string) (*VirtualTabl
 	return nil, false
 }
 
-func (c *Catalog) buildPGType() *VirtualTable {
+var (
+	vtPGType      = initVTPGType()
+	vtPGNamespace = &VirtualTable{
+		Columns: []Column{
+			{ID: 1, Name: "oid", Type: TypeInt32},
+			{ID: 2, Name: "nspname", Type: TypeString},
+			{ID: 3, Name: "nspowner", Type: TypeInt32},
+		},
+		Rows: [][]any{
+			{int64(11), "pg_catalog", int64(10)},
+			{int64(2200), "public", int64(10)},
+			{int64(13000), "information_schema", int64(10)},
+		},
+	}
+	vtPGAM = &VirtualTable{
+		Columns: []Column{
+			{ID: 1, Name: "oid", Type: TypeInt32},
+			{ID: 2, Name: "amname", Type: TypeString},
+			{ID: 3, Name: "amtype", Type: TypeString},
+		},
+		Rows: [][]any{
+			{int64(403), "btree", "i"},
+			{int64(405), "hash", "i"},
+			{int64(2), "heap", "t"},
+		},
+	}
+)
+
+func initVTPGType() *VirtualTable {
 	cols := []Column{
 		{ID: 1, Name: "oid", Type: TypeInt32},
 		{ID: 2, Name: "typname", Type: TypeString},
@@ -102,22 +119,18 @@ func (c *Catalog) buildPGType() *VirtualTable {
 	return &VirtualTable{Columns: cols, Rows: rows}
 }
 
-func (c *Catalog) buildPGNamespace() *VirtualTable {
-	return &VirtualTable{
-		Columns: []Column{
-			{ID: 1, Name: "oid", Type: TypeInt32},
-			{ID: 2, Name: "nspname", Type: TypeString},
-			{ID: 3, Name: "nspowner", Type: TypeInt32},
-		},
-		Rows: [][]any{
-			{int64(11), "pg_catalog", int64(10)},
-			{int64(2200), "public", int64(10)},
-			{int64(13000), "information_schema", int64(10)},
-		},
-	}
-}
-
 func (c *Catalog) snapshotTables(dbName string) []*Table {
+	if snap := c.snap.Load(); snap != nil {
+		db, ok := snap.dbs[toLowerASCIIFast(dbName)]
+		if !ok {
+			return nil
+		}
+		list := make([]*Table, 0, len(db.tables))
+		for _, tbl := range db.tables {
+			list = append(list, tbl)
+		}
+		return list
+	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	db, ok := c.Databases[strings.ToLower(dbName)]

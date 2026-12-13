@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"sync"
 	"time"
 
 	"gosql/internal/catalog"
@@ -31,6 +32,15 @@ func handleConnectionWithServer(conn net.Conn, srv *Server) {
 	runConnection(conn, srv.catalog, srv.engine, srv.clock, srv.cfg, srv)
 }
 
+var (
+	bufioReaderPool = sync.Pool{
+		New: func() any { return bufio.NewReaderSize(nil, 64*1024) },
+	}
+	bufioWriterPool = sync.Pool{
+		New: func() any { return bufio.NewWriterSize(nil, 64*1024) },
+	}
+)
+
 type flushableWriter struct {
 	io.Writer
 	flushFn func() error
@@ -50,8 +60,16 @@ func runConnection(conn net.Conn, cat *catalog.Catalog, engine *storage.Engine, 
 		_ = conn.Close()
 	}()
 
-	reader := bufio.NewReaderSize(conn, 64*1024)
-	writer := bufio.NewWriterSize(conn, 64*1024)
+	reader := bufioReaderPool.Get().(*bufio.Reader)
+	reader.Reset(conn)
+	writer := bufioWriterPool.Get().(*bufio.Writer)
+	writer.Reset(conn)
+	defer func() {
+		reader.Reset(nil)
+		bufioReaderPool.Put(reader)
+		writer.Reset(nil)
+		bufioWriterPool.Put(writer)
+	}()
 	fw := flushableWriter{Writer: writer, flushFn: writer.Flush}
 
 	hasTimeout := cfg != nil && cfg.ConnectionTimeout > 0
@@ -75,8 +93,8 @@ func runConnection(conn net.Conn, cat *catalog.Catalog, engine *storage.Engine, 
 				return
 			}
 			conn = tlsConn
-			reader = bufio.NewReaderSize(conn, 64*1024)
-			writer = bufio.NewWriterSize(conn, 64*1024)
+			reader.Reset(conn)
+			writer.Reset(conn)
 			fw = flushableWriter{Writer: writer, flushFn: writer.Flush}
 		} else {
 			_, _ = conn.Write([]byte{'N'})
@@ -177,9 +195,14 @@ func runConnection(conn net.Conn, cat *catalog.Catalog, engine *storage.Engine, 
 	_ = fw.Flush()
 
 	var msgBuf []byte
+	var nextRDeadline time.Time
 	for {
 		if hasTimeout && reader.Buffered() == 0 {
-			_ = conn.SetReadDeadline(time.Now().Add(cfg.ConnectionTimeout))
+			now := time.Now()
+			if now.After(nextRDeadline) {
+				_ = conn.SetReadDeadline(now.Add(cfg.ConnectionTimeout))
+				nextRDeadline = now.Add(cfg.ConnectionTimeout / 4)
+			}
 		}
 		msgType, frameBuf, err := ReadMessageBuffered(reader, &msgBuf)
 		if err != nil {

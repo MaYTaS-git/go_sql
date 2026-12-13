@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"slices"
 )
 
 // ValueTag represents the data type byte tag in the row payload.
@@ -66,14 +67,17 @@ func AppendEncodedValue(buf []byte, v any) []byte {
 		buf = append(buf, TagFloat64)
 		return binary.BigEndian.AppendUint64(buf, math.Float64bits(val))
 	case string:
+		buf = slices.Grow(buf, 5+len(val))
 		buf = append(buf, TagString)
 		buf = binary.BigEndian.AppendUint32(buf, uint32(len(val)))
 		return append(buf, val...)
 	case []byte:
+		buf = slices.Grow(buf, 5+len(val))
 		buf = append(buf, TagBytes)
 		buf = binary.BigEndian.AppendUint32(buf, uint32(len(val)))
 		return append(buf, val...)
 	case []float64:
+		buf = slices.Grow(buf, 5+len(val)*8)
 		buf = append(buf, TagVector)
 		buf = binary.BigEndian.AppendUint32(buf, uint32(len(val)))
 		for _, f := range val {
@@ -81,6 +85,7 @@ func AppendEncodedValue(buf []byte, v any) []byte {
 		}
 		return buf
 	case []float32:
+		buf = slices.Grow(buf, 5+len(val)*8)
 		buf = append(buf, TagVector)
 		buf = binary.BigEndian.AppendUint32(buf, uint32(len(val)))
 		for _, f := range val {
@@ -261,4 +266,29 @@ func skipRowValue(data []byte, pos int, tag byte) (int, error) {
 	default:
 		return pos, fmt.Errorf("unknown value tag: %d", tag)
 	}
+}
+
+// FindRowSlotSpans scans binary row slot offsets [start, end) without decoding cell values.
+func FindRowSlotSpans(data []byte, dst [][2]int) ([][2]int, error) {
+	if len(data) < 2 {
+		return nil, fmt.Errorf("row payload too short")
+	}
+	slotCount := int(binary.BigEndian.Uint16(data[:2]))
+	pos := 2
+	dst = dst[:0]
+	for slot := 0; slot < slotCount; slot++ {
+		if pos >= len(data) {
+			return nil, fmt.Errorf("unexpected end of row data at slot %d", slot)
+		}
+		start := pos
+		tag := data[pos]
+		pos++
+		var err error
+		pos, err = skipRowValue(data, pos, tag)
+		if err != nil {
+			return nil, err
+		}
+		dst = append(dst, [2]int{start, pos})
+	}
+	return dst, nil
 }

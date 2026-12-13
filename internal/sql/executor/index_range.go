@@ -132,6 +132,9 @@ func (ix *IndexRangeScanExecutor) openCurrentRange() error {
 	return nil
 }
 
+func (ix *IndexRangeScanExecutor) Index() catalog.Index    { return ix.index }
+func (ix *IndexRangeScanExecutor) Ranges() []IndexKeyRange { return ix.ranges }
+
 func (ix *IndexRangeScanExecutor) Schema() []catalog.Column {
 	return ix.table.Columns
 }

@@ -3,7 +3,7 @@ package executor
 import (
 	"encoding/binary"
 	"math"
-	"strings"
+	"unsafe"
 
 	"gosql/internal/catalog"
 )
@@ -14,6 +14,7 @@ type DistinctExecutor struct {
 	seen     map[string]struct{}
 	seenInt  map[int64]struct{}
 	seenStr  map[string]struct{}
+	strSlab  []byte
 	sawNull  bool
 	outChunk *BatchChunk
 	rowBuf   []any
@@ -37,6 +38,7 @@ func (d *DistinctExecutor) Init() error {
 	d.seen = make(map[string]struct{})
 	d.seenInt = make(map[int64]struct{})
 	d.seenStr = make(map[string]struct{})
+	d.strSlab = nil
 	d.sawNull = false
 	return d.child.Init()
 }
@@ -147,7 +149,7 @@ func (d *DistinctExecutor) dedupStrCol(chunk *BatchChunk) {
 		if _, ok := d.seenStr[v]; ok {
 			continue
 		}
-		vc := strings.Clone(v)
+		vc := allocDistinctStr(&d.strSlab, v)
 		d.seenStr[vc] = struct{}{}
 		outCol.Nulls[outN] = false
 		outCol.Strings[outN] = vc
@@ -155,6 +157,24 @@ func (d *DistinctExecutor) dedupStrCol(chunk *BatchChunk) {
 	}
 	d.outChunk.Length = outN
 	d.outChunk.RawLen = outN
+}
+
+func allocDistinctStr(slab *[]byte, s string) string {
+	if len(s) == 0 {
+		return ""
+	}
+	cur := *slab
+	if len(cur)+len(s) > cap(cur) {
+		newCap := 16384
+		if len(s) > newCap {
+			newCap = len(s)
+		}
+		cur = make([]byte, 0, newCap)
+	}
+	start := len(cur)
+	cur = append(cur, s...)
+	*slab = cur
+	return unsafe.String(&cur[start], len(s))
 }
 
 func (d *DistinctExecutor) Close() error {

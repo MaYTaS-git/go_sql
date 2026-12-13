@@ -2,7 +2,6 @@ package executor
 
 import (
 	"fmt"
-	"hash/fnv"
 	"io"
 	"os"
 	"path/filepath"
@@ -20,9 +19,29 @@ type distinctSpillState struct {
 }
 
 func hashKeyBucket(k []byte) int {
-	h := fnv.New64a()
-	_, _ = h.Write(k)
-	return int(h.Sum64() & (hashSpillParts - 1))
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for _, b := range k {
+		h ^= uint64(b)
+		h *= prime64
+	}
+	return int(h & (hashSpillParts - 1))
+}
+
+func hashKeyString(k string) int {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for i := 0; i < len(k); i++ {
+		h ^= uint64(k[i])
+		h *= prime64
+	}
+	return int(h & (hashSpillParts - 1))
 }
 
 func initDistinctSpill(d *DistinctExecutor, firstPending *BatchChunk, rowIdx int) (*distinctSpillState, error) {
@@ -79,7 +98,7 @@ func initDistinctSpill(d *DistinctExecutor, firstPending *BatchChunk, rowIdx int
 		}
 	}
 	for k := range d.seen {
-		p := hashKeyBucket([]byte(k))
+		p := hashKeyString(k)
 		if err := writers[p].writeRow([]any{int64(2), k}); err != nil {
 			return nil, err
 		}

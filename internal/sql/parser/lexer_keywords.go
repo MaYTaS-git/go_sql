@@ -1,11 +1,12 @@
 package parser
 
 func lookupKeyword(s string) (string, bool) {
-	if len(s) < 2 || len(s) > 12 {
+	n := len(s)
+	if n < 2 || n > 11 {
 		return "", false
 	}
-	var upperBuf [16]byte
-	for i := 0; i < len(s); i++ {
+	var upperBuf [12]byte
+	for i := 0; i < n; i++ {
 		c := s[i]
 		if c >= 'a' && c <= 'z' {
 			c -= 'a' - 'A'
@@ -14,29 +15,232 @@ func lookupKeyword(s string) (string, bool) {
 		}
 		upperBuf[i] = c
 	}
-	canon, ok := keywords[string(upperBuf[:len(s)])]
-	return canon, ok
-}
-
-var keywords = map[string]string{
-	"SELECT": "SELECT", "FROM": "FROM", "WHERE": "WHERE", "INSERT": "INSERT", "INTO": "INTO",
-	"VALUES": "VALUES", "CREATE": "CREATE", "TABLE": "TABLE", "DROP": "DROP", "UPDATE": "UPDATE",
-	"SET": "SET", "DELETE": "DELETE", "AND": "AND", "OR": "OR", "NOT": "NOT",
-	"ORDER": "ORDER", "BY": "BY", "ASC": "ASC", "DESC": "DESC", "LIMIT": "LIMIT",
-	"OFFSET": "OFFSET", "GROUP": "GROUP", "HAVING": "HAVING", "AS": "AS", "DISTINCT": "DISTINCT",
-	"PRIMARY": "PRIMARY", "KEY": "KEY", "NULL": "NULL", "TRUE": "TRUE", "FALSE": "FALSE",
-	"IS": "IS", "LIKE": "LIKE", "ILIKE": "ILIKE", "BEGIN": "BEGIN", "COMMIT": "COMMIT", "ROLLBACK": "ROLLBACK",
-	"START": "START", "TRANSACTION": "TRANSACTION", "SHOW": "SHOW", "IF": "IF", "EXISTS": "EXISTS",
-	"JOIN": "JOIN", "INNER": "INNER", "LEFT": "LEFT", "RIGHT": "RIGHT", "FULL": "FULL",
-	"OUTER": "OUTER", "ON": "ON", "CROSS": "CROSS", "INDEX": "INDEX", "ALTER": "ALTER",
-	"ADD": "ADD", "COLUMN": "COLUMN", "IN": "IN", "BETWEEN": "BETWEEN", "UNIQUE": "UNIQUE",
-	"SAVEPOINT": "SAVEPOINT", "RELEASE": "RELEASE", "TO": "TO", "VECTOR": "VECTOR",
-	"MIN": "MIN", "MAX": "MAX", "AVG": "AVG", "SUM": "SUM", "COUNT": "COUNT",
-	"WITH": "WITH", "RECURSIVE": "RECURSIVE", "UNION": "UNION", "ALL": "ALL", "ANY": "ANY",
-	"CASE": "CASE", "WHEN": "WHEN", "THEN": "THEN", "ELSE": "ELSE", "END": "END",
-	"CAST": "CAST", "RETURNING": "RETURNING", "CONFLICT": "CONFLICT", "DO": "DO", "NOTHING": "NOTHING",
-	"DEFAULT": "DEFAULT", "CONSTRAINT": "CONSTRAINT", "FOREIGN": "FOREIGN", "REFERENCES": "REFERENCES",
-	"CHECK": "CHECK", "TRUNCATE": "TRUNCATE", "DATABASE": "DATABASE", "EXPLAIN": "EXPLAIN",
-	"DISCARD": "DISCARD", "DEALLOCATE": "DEALLOCATE", "ARRAY": "ARRAY", "NULLS": "NULLS",
-	"FIRST": "FIRST", "LAST": "LAST", "USING": "USING", "COPY": "COPY", "STDIN": "STDIN", "STDOUT": "STDOUT",
+	switch n {
+	case 2:
+		switch string(upperBuf[:2]) {
+		case "AS":
+			return "AS", true
+		case "BY":
+			return "BY", true
+		case "DO":
+			return "DO", true
+		case "IF":
+			return "IF", true
+		case "IN":
+			return "IN", true
+		case "IS":
+			return "IS", true
+		case "ON":
+			return "ON", true
+		case "OR":
+			return "OR", true
+		case "TO":
+			return "TO", true
+		}
+	case 3:
+		switch string(upperBuf[:3]) {
+		case "ADD":
+			return "ADD", true
+		case "ALL":
+			return "ALL", true
+		case "AND":
+			return "AND", true
+		case "ANY":
+			return "ANY", true
+		case "ASC":
+			return "ASC", true
+		case "AVG":
+			return "AVG", true
+		case "END":
+			return "END", true
+		case "KEY":
+			return "KEY", true
+		case "MAX":
+			return "MAX", true
+		case "MIN":
+			return "MIN", true
+		case "NOT":
+			return "NOT", true
+		case "SET":
+			return "SET", true
+		case "SUM":
+			return "SUM", true
+		}
+	case 4:
+		switch string(upperBuf[:4]) {
+		case "CASE":
+			return "CASE", true
+		case "CAST":
+			return "CAST", true
+		case "COPY":
+			return "COPY", true
+		case "DESC":
+			return "DESC", true
+		case "DROP":
+			return "DROP", true
+		case "ELSE":
+			return "ELSE", true
+		case "FROM":
+			return "FROM", true
+		case "FULL":
+			return "FULL", true
+		case "INTO":
+			return "INTO", true
+		case "JOIN":
+			return "JOIN", true
+		case "LAST":
+			return "LAST", true
+		case "LEFT":
+			return "LEFT", true
+		case "LIKE":
+			return "LIKE", true
+		case "NULL":
+			return "NULL", true
+		case "SHOW":
+			return "SHOW", true
+		case "THEN":
+			return "THEN", true
+		case "TRUE":
+			return "TRUE", true
+		case "WHEN":
+			return "WHEN", true
+		case "WITH":
+			return "WITH", true
+		}
+	case 5:
+		switch string(upperBuf[:5]) {
+		case "ALTER":
+			return "ALTER", true
+		case "ARRAY":
+			return "ARRAY", true
+		case "BEGIN":
+			return "BEGIN", true
+		case "CHECK":
+			return "CHECK", true
+		case "COUNT":
+			return "COUNT", true
+		case "CROSS":
+			return "CROSS", true
+		case "FALSE":
+			return "FALSE", true
+		case "FIRST":
+			return "FIRST", true
+		case "GROUP":
+			return "GROUP", true
+		case "ILIKE":
+			return "ILIKE", true
+		case "INDEX":
+			return "INDEX", true
+		case "INNER":
+			return "INNER", true
+		case "LIMIT":
+			return "LIMIT", true
+		case "NULLS":
+			return "NULLS", true
+		case "ORDER":
+			return "ORDER", true
+		case "OUTER":
+			return "OUTER", true
+		case "RIGHT":
+			return "RIGHT", true
+		case "START":
+			return "START", true
+		case "STDIN":
+			return "STDIN", true
+		case "TABLE":
+			return "TABLE", true
+		case "UNION":
+			return "UNION", true
+		case "USING":
+			return "USING", true
+		case "WHERE":
+			return "WHERE", true
+		}
+	case 6:
+		switch string(upperBuf[:6]) {
+		case "COLUMN":
+			return "COLUMN", true
+		case "COMMIT":
+			return "COMMIT", true
+		case "CREATE":
+			return "CREATE", true
+		case "DELETE":
+			return "DELETE", true
+		case "EXISTS":
+			return "EXISTS", true
+		case "HAVING":
+			return "HAVING", true
+		case "INSERT":
+			return "INSERT", true
+		case "OFFSET":
+			return "OFFSET", true
+		case "SELECT":
+			return "SELECT", true
+		case "STDOUT":
+			return "STDOUT", true
+		case "UNIQUE":
+			return "UNIQUE", true
+		case "UPDATE":
+			return "UPDATE", true
+		case "VALUES":
+			return "VALUES", true
+		case "VECTOR":
+			return "VECTOR", true
+		}
+	case 7:
+		switch string(upperBuf[:7]) {
+		case "BETWEEN":
+			return "BETWEEN", true
+		case "DEFAULT":
+			return "DEFAULT", true
+		case "DISCARD":
+			return "DISCARD", true
+		case "EXPLAIN":
+			return "EXPLAIN", true
+		case "FOREIGN":
+			return "FOREIGN", true
+		case "NOTHING":
+			return "NOTHING", true
+		case "PRIMARY":
+			return "PRIMARY", true
+		case "RELEASE":
+			return "RELEASE", true
+		}
+	case 8:
+		switch string(upperBuf[:8]) {
+		case "CONFLICT":
+			return "CONFLICT", true
+		case "DATABASE":
+			return "DATABASE", true
+		case "DISTINCT":
+			return "DISTINCT", true
+		case "ROLLBACK":
+			return "ROLLBACK", true
+		case "TRUNCATE":
+			return "TRUNCATE", true
+		}
+	case 9:
+		switch string(upperBuf[:9]) {
+		case "RECURSIVE":
+			return "RECURSIVE", true
+		case "RETURNING":
+			return "RETURNING", true
+		case "SAVEPOINT":
+			return "SAVEPOINT", true
+		}
+	case 10:
+		switch string(upperBuf[:10]) {
+		case "CONSTRAINT":
+			return "CONSTRAINT", true
+		case "DEALLOCATE":
+			return "DEALLOCATE", true
+		case "REFERENCES":
+			return "REFERENCES", true
+		}
+	case 11:
+		if string(upperBuf[:11]) == "TRANSACTION" {
+			return "TRANSACTION", true
+		}
+	}
+	return "", false
 }

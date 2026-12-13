@@ -209,7 +209,7 @@ func handleSelectStmt(w io.Writer, stmt *parser.SelectStmt, resultFormats []int1
 			return err
 		}
 	}
-	return WriteCommandComplete(w, fmt.Sprintf("SELECT %d", rowCount))
+	return WriteCommandCompleteCount(w, "SELECT", rowCount)
 }
 
 func handleSyntaxError(w io.Writer, query string, err error) error {
